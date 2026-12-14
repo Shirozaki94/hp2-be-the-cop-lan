@@ -98,6 +98,7 @@ PLACE_ROADBLOCK_CAR = 0x0A6380
 SET_ACTOR_ENABLED = 0x0CC920
 SET_ACTOR_ENABLED_RETURN = 0x0CC94E
 VEHICLE_RENDER_CALLS = {0x0D8882: 0x0D8887, 0x0D88E8: 0x0D88ED}
+LAN_PLAYER_BUSTED = 0x103EE0             # the LAN race's own routine: record the arrest, end the race if it was the last one
 SIMULATION_STEP = 0x3221DC                # counts the steps of 1 / 60 s; the world stands still between them
 BODY_VELOCITY = 0x08                      # world axes, metres a second
 # The arrest: with fewer than two people on this PC the game shows its single-player scene and switches off
@@ -376,6 +377,8 @@ class RaceSetupTrace:
         self.remote_patrols = {}
         self.paired_pursuit = False
         self.step_offset = None
+        self.bust_told = False
+        self.remote_busts = deque()
         self.lan_setup_ms, self.lan_setup_logged, self.lan_setup_players = LAN_SETUP_MILLISECONDS, None, None
         self.local_patrol_slots = set()
         self.foreign_patrols = set()
@@ -453,6 +456,8 @@ class RaceSetupTrace:
         self.sync_config = 0
         self.sync_cars = ()
         self.sync_actors.clear()
+        self.bust_told = False
+        self.remote_busts.clear()
         self.vehicle_render_poses.clear()
         self.authoritative_vehicle_samples.clear()
         self.physical_patrols = False
@@ -928,6 +933,37 @@ class RaceSetupTrace:
             self.step_offset += (offset - self.step_offset) * 0.02
         return step / 60 + self.step_offset, step % 2 == 0
 
+    def _race_record(self, handle, base: int, state: int, slot: int) -> tuple[int, int]:
+        manager, = read_words(handle, state + 0x5C, 1) or (0,)
+        race, = (read_words(handle, manager + 4, 1) if manager else None) or (0,)
+        if not race or read_words(handle, race, 1) != (base + LAN_RACE_VTABLE,):
+            return 0, 0
+        return race, race + 0x248 + slot * 0x3DC
+
+    def _tell_own_arrest(self, handle, base: int, state: int) -> None:
+        """The stock LAN game has no police and no message for an arrest: the others would wait for this player."""
+        client, = read_words(handle, state + 0x70, 1) or (0,)
+        identity, = (read_words(handle, client + 0x178, 1) if client else None) or (0xFFFFFFFF,)
+        slot = identity >> 16
+        if self.bust_told or slot >= LAN_MAX_HUMANS:
+            return
+        _, record = self._race_record(handle, base, state, slot)
+        flags, = (read_words(handle, record + 0x3AC, 1) if record else None) or (0,)
+        if flags & 0xFF and read_words(handle, record + 0x20, 1) not in (None, (0,)):
+            self.bust_told = True
+            self.sync.note(BUSTED, slot)
+            if self.sync.hosting:
+                self._display_sync_event(self.sync.events[-1], monotonic())
+
+    def _next_remote_arrest(self, handle, base: int, state: int):
+        while self.remote_busts:
+            slot = self.remote_busts[0]
+            race, record = self._race_record(handle, base, state, slot)
+            words = read_words(handle, record + 0x374, 1) if record else None
+            if words and words[0] >= 0x80000000:
+                return LAN_PLAYER_BUSTED, race, (0xFFFFFFFF, slot), None, ("arrested", slot, race, 0)
+            self.remote_busts.popleft()         # it is in the record now
+
     def _sync_tick(self, handle, base: int):
         if self.sync is None:
             return
@@ -960,6 +996,8 @@ class RaceSetupTrace:
         playing = phase == 5 or continuing
         rendering = playing or (phase == 6 and not self.sync.hosting)
         now = monotonic()
+        if playing:
+            self._tell_own_arrest(handle, base, state)
         world_time, settled = self._world_time(handle, base, now)
         if playing and not self.wheel_fx_world and self.native_lan_police and self.shared_police:
             self._arm(handle, base, FLAT_TIRE_SPARK_CALL)
@@ -1299,6 +1337,8 @@ class RaceSetupTrace:
                                                  bank, offset, clip, play_at))
                 continue
             self._display_sync_event(event, now)
+            if event[1] == BUSTED and event[2] < LAN_MAX_HUMANS:
+                self.remote_busts.append(event[2])
             if playing and not self.sync.hosting and event[1] in PROJECTILE_EVENTS:
                 shake_at = self._accept_projectile_effect(event, now)
                 if shake_at is not None:
@@ -1362,7 +1402,8 @@ class RaceSetupTrace:
             with self.report.open("a", encoding="utf-8") as file:
                 file.write(json.dumps({"probe": "lan_sync_active", "applied_poses": applied,
                                        "peer_count": len(self.sync.peers)}) + "\n")
-        return action or seed_action
+        arrest = self._next_remote_arrest(handle, base, state) if playing and action is None else None
+        return action or arrest or seed_action
 
     @staticmethod
     def _projectile_velocity(handle, body: int):
@@ -3127,7 +3168,6 @@ class RaceSetupTrace:
         elif name in {"native_busted_overlay", "race_end_scheduled", "race_results_window"}:
             if name == "native_busted_overlay":
                 self.busted = True
-                self._sync_event(handle, base, BUSTED)
                 if self._active_lan_guest(handle, base):
                     self.observer_ticks = LAN_OBSERVER_MAX_TICKS
                     self._arm(handle, base, LAN_CLIENT_TICK)
