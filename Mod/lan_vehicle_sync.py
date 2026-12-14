@@ -11,7 +11,7 @@ from pathlib import Path
 from secrets import randbits
 from socket import AF_INET, SOCK_DGRAM, socket
 from struct import Struct
-from time import monotonic, time_ns
+from time import perf_counter as monotonic, time_ns  # monotonic() moves in steps of 15.6 ms on Windows: half a metre at speed
 
 
 PORT = 47852
@@ -105,11 +105,11 @@ EVENT_HISTORY = 256
 SESSION_TIMEOUT = 4.0
 PING_INTERVAL = 0.5
 SNAPSHOT_INTERVAL = 0.05
-PURSUIT_INTERVAL = 0.1
+PURSUIT_INTERVAL = SNAPSHOT_INTERVAL
 EXTRAPOLATION_TIME = 0.10
 PLAYBACK_DELAY = 0.18
 MAX_POSE_AGE = 0.35
-PLAYBACK_INTERVAL = 1 / 60
+PLAYBACK_INTERVAL = 1 / 250  # every drawn frame: 1 / 60 skips some at 60 fps
 
 
 RADMIN_NETWORK = IPv4Network("26.0.0.0/8")
@@ -309,6 +309,7 @@ class PoseBuffer:
         self.last_arrival = None
         self.last_playback = float("-inf")
         self.last_target = float("-inf")
+        self.velocities = {}        # slot -> metres a second, of the poses that playback() gave last
 
     def push(self, captured: float, arrived: float, actors: list, sequence_steps: int) -> None:
         if self.samples:
@@ -324,6 +325,12 @@ class PoseBuffer:
         self.last_arrival = arrived
         self.samples.append((captured, actors))
 
+    def _measure(self, older, newer, gap: float) -> None:
+        for slot, kind, model, first in older:
+            second = newer.get((slot, kind, model))
+            if second and dist(first[:3], second[:3]) <= 115.0 * gap:
+                self.velocities[slot] = tuple((b - a) / gap for a, b in zip(first[:3], second[:3]))
+
     def playback(self, now: float, host_now: float) -> list:
         if not self.samples or now - self.last_playback < PLAYBACK_INTERVAL:
             return []
@@ -331,16 +338,18 @@ class PoseBuffer:
                 or host_now - self.samples[-1][0] > MAX_POSE_AGE):
             return []
         self.last_playback = now
+        self.velocities = {}
         target = max(self.last_target, host_now - PLAYBACK_DELAY)
         self.last_target = target
         older_time, older = self.samples[0]
         for newer_time, newer in self.samples:
             if newer_time >= target and newer_time > older_time:
                 fraction = max(0.0, (target - older_time) / (newer_time - older_time))
-                if fraction == 1:
-                    return newer
                 gap = newer_time - older_time
                 newer_slots = {row[:3]: row[3] for row in newer}
+                self._measure(older, newer_slots, gap)
+                if fraction == 1:
+                    return newer
                 frames = []
                 for slot, kind, model, first in older:
                     second = newer_slots.get((slot, kind, model))
@@ -358,6 +367,7 @@ class PoseBuffer:
         if not 0 < gap <= MAX_POSE_AGE or not elapsed:
             return older
         preceding = {row[:3]: row[3] for row in previous}
+        self._measure(previous, {row[:3]: row[3] for row in older}, gap)
         frames = []
         for slot, kind, model, pose in older:
             earlier = preceding.get((slot, kind, model))
@@ -649,7 +659,7 @@ class LanVehicleSync:
             if magic == MAGIC and signature == self.signature:
                 yield opcode, nonce, sequence, data[HEADER.size:], address
 
-    def _snapshot_for_peer(self, actor_payload, acknowledged, now):
+    def _snapshot_for_peer(self, actor_payload, acknowledged, now, captured):
         masks = self.tire_masks.copy()
         for number, kind, slot, *data in reversed(self.events):
             if number <= acknowledged:
@@ -658,7 +668,7 @@ class LanVehicleSync:
                 # The event delivers fresh damage and its pop together.
                 masks[slot] &= ~data[0]
         tires = bytes(masks[i] | masks[i + 1] << 4 for i in range(0, VEHICLE_SLOT_COUNT, 2))
-        return STREAM_ID.pack(self.stream) + CLOCK.pack(now) + tires + actor_payload
+        return STREAM_ID.pack(self.stream) + CLOCK.pack(captured) + tires + actor_payload
 
     def _send_race_events(self, now):
         for address, (nonce, _, acknowledged) in self.peers.items():
@@ -702,14 +712,18 @@ class LanVehicleSync:
 
     def _accept_guest_pursuit(self, address, nonce, sequence, body, now):
         peer = self.peers.get(address)
-        if (not peer or peer[0] != nonce or len(body) <= STREAM_ID.size
+        start = STREAM_ID.size + CLOCK.size
+        if (not peer or peer[0] != nonce or len(body) <= start
                 or STREAM_ID.unpack_from(body)[0] != self.stream):
             return
+        captured, = CLOCK.unpack_from(body, STREAM_ID.size)
+        if not isfinite(captured) or abs(now - captured) > 1.0:
+            captured = now
         previous = self.guest_pursuit
         if previous is not None and now - previous[3] < SESSION_TIMEOUT:
             if previous[:2] != (address, nonce) or sequence <= previous[2]:
                 return
-        decoded = _decode_snapshot(body[STREAM_ID.size:])
+        decoded = _decode_snapshot(body[start:])
         if decoded is None or decoded[1] or any(row[1] not in PURSUIT_ACTORS for row in decoded[0]):
             return
         same_sender = previous and previous[:2] == (address, nonce)
@@ -717,18 +731,31 @@ class LanVehicleSync:
             self.guest_pursuit_buffer = PoseBuffer()
         steps = sequence - previous[2] if same_sender else 1
         self.guest_pursuit = address, nonce, sequence, now
-        self.guest_pursuit_buffer.push(now, now, decoded[0], steps)
+        samples = self.guest_pursuit_buffer.samples
+        if not samples or captured > samples[-1][0]:
+            self.guest_pursuit_buffer.push(captured, now, decoded[0], steps)
 
-    def _send_guest_pursuit(self, now, read_actors):
-        if not self.stream or read_actors is None or now - self.guest_pursuit_sent < PURSUIT_INTERVAL:
+    @staticmethod
+    def _due(elapsed: float, settled: bool) -> bool:
+        """A little early when the distant cars have just moved, else one frame later."""
+        return elapsed >= SNAPSHOT_INTERVAL + (-0.006 if settled else 0.015)
+
+    def _send_guest_pursuit(self, now, read_actors, captured, settled):
+        if not self.stream or read_actors is None or not self._due(now - self.guest_pursuit_sent, settled):
             return
         poses = tuple(row for row in read_actors() if row[1] in PURSUIT_ACTORS)
         self.guest_pursuit_number += 1
         self.guest_pursuit_sent = now
-        payload = STREAM_ID.pack(self.stream) + _encode_snapshot(poses, (), now)
+        # In the host's time, as the host cannot know this PC's clock.
+        payload = (STREAM_ID.pack(self.stream) + CLOCK.pack(max(0.0, self.pose_host_time(captured)))
+                   + _encode_snapshot(poses, (), now))
         self._send(GUEST_PURSUIT, self.nonce, self.guest_pursuit_number, payload, self.host)
 
-    def tick(self, now: float, read_actors=None, validate_tire_slot=None, guest_pursuit=False) -> tuple[list, list]:
+    def tick(self, now: float, read_actors=None, validate_tire_slot=None, guest_pursuit=False,
+             captured: float | None = None, settled: bool = True) -> tuple[list, list]:
+        """captured: the time of the world's last simulation step, for the poses read now.  settled: that step
+        moved the distant cars too (the game does so in every other step)."""
+        captured = now if captured is None else captured
         fresh = []
         latest = []
         if self.hosting:
@@ -785,13 +812,13 @@ class LanVehicleSync:
                         self.guest_reported.add(slot)
                         self.note(BUSTED, slot)
                         fresh.append(self.events[-1])
-            if self.peers and now - self.last_send >= SNAPSHOT_INTERVAL:
+            if self.peers and self._due(now - self.last_send, settled):
                 self.last_send = now
                 self.sequence += 1
                 actors = read_actors()[:MAX_ACTORS]
                 actor_payload = _encode_snapshot(actors, (), now)
                 for address, (nonce, _, acknowledged) in self.peers.items():
-                    body = self._snapshot_for_peer(actor_payload, acknowledged, now)
+                    body = self._snapshot_for_peer(actor_payload, acknowledged, now, captured)
                     self._send(SNAPSHOT, nonce, self.sequence, body, address)
                     self._send_skid_history(address, nonce, self.skid_previous.get(address, 0))
             self._send_race_events(now)
@@ -883,6 +910,6 @@ class LanVehicleSync:
                 self._send(GUEST_BUSTED, self.nonce, 0, payload, self.host)
         self._send_guest_radio(now)
         if guest_pursuit:
-            self._send_guest_pursuit(now, read_actors)
+            self._send_guest_pursuit(now, read_actors, captured, settled)
         self._send_wheel_effects(now)
         return latest, fresh

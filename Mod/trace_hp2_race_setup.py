@@ -11,7 +11,7 @@ from math import cos, dist, isfinite, sin, tau
 from pathlib import Path, PureWindowsPath
 from random import Random
 from struct import pack, pack_into, unpack
-from time import monotonic
+from time import perf_counter as monotonic  # monotonic() moves in steps of 15.6 ms on Windows: half a metre at speed
 from zlib import crc32
 
 from capture_hp2_crash import (
@@ -49,7 +49,7 @@ ADVANCED_DIFFICULTY = 2
 WORLD_GRID_BUILD = 0x01B290
 LAN_SETUP_TIMER = 0x0F71F5
 LAN_SERVER_DEFAULTS = 0x0F8506
-LAN_SETUP_MILLISECONDS = 10_000
+LAN_SETUP_MILLISECONDS = 30_000           # after the host is ready, as long as nobody else is in the lobby
 LAN_SHARED_SETUP_MILLISECONDS = 120_000
 TRAFFIC_SPAWN = 0x0C907B
 TRAFFIC_CREATED = 0x0C9086
@@ -97,7 +97,16 @@ PLACE_SPIKE = 0x0C7390
 PLACE_ROADBLOCK_CAR = 0x0A6380
 SET_ACTOR_ENABLED = 0x0CC920
 SET_ACTOR_ENABLED_RETURN = 0x0CC94E
-VEHICLE_RENDER_CALLS = {0x0D8882: 0x0D8887, 0x0D88E8: 0x0D88ED}
+# The cars have made their step (the next instruction arms it again). The game moves the replicas too, distant ones every
+# second step at a speed of their own: put back here they are in place for everything that follows, drawn or not.
+VEHICLE_RENDER_CALLS = {0x0D021C: 0x0D021E}
+LAN_PLAYER_BUSTED = 0x103EE0             # the LAN race's own routine: record the arrest, end the race if it was the last one
+SIMULATION_STEP = 0x3221DC                # counts the steps of 1 / 60 s; the world stands still between them
+BODY_VELOCITY = 0x08                      # world axes, metres a second
+# The arrest: with fewer than two people on this PC the game shows its single-player scene and switches off
+# every computer car for good (the race is over there). A network race goes on for the others, so it takes
+# the branch of the split-screen game: jg -> jmp.
+ARREST_SCENE = 0x0AC417, b"\x0f\x8f\x07\x01\x00\x00", b"\x90\xe9\x07\x01\x00\x00"
 PLACE_POLICE_RETURN = 0x0A642A
 SPIKE_VTABLE = 0x263638
 HELICOPTER_VTABLE = 0x2629D0
@@ -237,8 +246,8 @@ for offset, (_, after) in PROJECTILE_AUDIO_PROBES.items():
 PROJECTILE_REARM = {after: offset for offset, (_, after) in PROJECTILE_AUDIO_PROBES.items()}
 VEHICLE_RENDER_REARMS = {after: call for call, after in VEHICLE_RENDER_CALLS.items()}
 for call, after in VEHICLE_RENDER_CALLS.items():
-    VEHICLE_PROBES[call] = (b"\xe8", "replica_vehicle_render")
-    VEHICLE_PROBES[after] = (b"\xa1", "replica_vehicle_render_next")
+    VEHICLE_PROBES[call] = (b"\x84", "replica_vehicle_render")
+    VEHICLE_PROBES[after] = (b"\x74", "replica_vehicle_render_next")
 POLICE_SELECTOR_REARMS = {end: entry for entry, (end, _, _) in POLICE_POOL_SELECTORS.items()}
 for entry, (end, opcode, _) in POLICE_POOL_SELECTORS.items():
     VEHICLE_PROBES[entry] = (opcode, "police_replica_pool")
@@ -369,6 +378,10 @@ class RaceSetupTrace:
         self.physical_patrols = False
         self.remote_patrols = {}
         self.paired_pursuit = False
+        self.step_offset = None
+        self.bust_told = False
+        self.remote_busts = deque()
+        self.lan_setup_ms, self.lan_setup_logged, self.lan_setup_players = LAN_SETUP_MILLISECONDS, None, None
         self.local_patrol_slots = set()
         self.foreign_patrols = set()
         self.last_pursuit_replicas = ()
@@ -428,6 +441,7 @@ class RaceSetupTrace:
         self.sync_cars = ()
         self.sync_actors = {}
         self.vehicle_render_poses = {}
+        self.world_step = 0
         self.authoritative_vehicle_samples = {}
         self.sync_notices = deque(maxlen=3)
         self.sync_reported = False
@@ -445,6 +459,8 @@ class RaceSetupTrace:
         self.sync_config = 0
         self.sync_cars = ()
         self.sync_actors.clear()
+        self.bust_told = False
+        self.remote_busts.clear()
         self.vehicle_render_poses.clear()
         self.authoritative_vehicle_samples.clear()
         self.physical_patrols = False
@@ -552,6 +568,7 @@ class RaceSetupTrace:
                 if 0 <= slot < 24 and row[15] < 38:
                     self.sync_actors[slot] = kind, row[15]
         self._arm(handle, base, LAN_CLIENT_TICK)
+        self._patch(handle, base, ARREST_SCENE, True)
         if self.physical_patrols and (not hosting or self.paired_pursuit):
             self._arm(handle, base, PLACE_ROADBLOCK_CAR)
             self._arm(handle, base, SET_ACTOR_ENABLED)
@@ -908,6 +925,49 @@ class RaceSetupTrace:
             elif (slot, (HELICOPTER_OBJECT, 0)) not in active_slots:
                 return SET_ACTOR_ENABLED, heli, (0,), None, ("unheli", slot, heli, 0)
 
+    def _world_time(self, handle, base: int, now: float) -> tuple[float, bool]:
+        """The time of the world's last step on this PC's clock, even from step to step, and whether that step
+        moved the distant cars."""
+        step, = read_words(handle, base + SIMULATION_STEP, 1) or (0,)
+        self.world_step = step
+        offset = now - step / 60
+        if self.step_offset is None or abs(offset - self.step_offset) > 0.25:
+            self.step_offset = offset
+        else:
+            self.step_offset += (offset - self.step_offset) * 0.02
+        return step / 60 + self.step_offset, step % 2 == 0
+
+    def _race_record(self, handle, base: int, state: int, slot: int) -> tuple[int, int]:
+        manager, = read_words(handle, state + 0x5C, 1) or (0,)
+        race, = (read_words(handle, manager + 4, 1) if manager else None) or (0,)
+        if not race or read_words(handle, race, 1) != (base + LAN_RACE_VTABLE,):
+            return 0, 0
+        return race, race + 0x248 + slot * 0x3DC
+
+    def _tell_own_arrest(self, handle, base: int, state: int) -> None:
+        """The stock LAN game has no police and no message for an arrest: the others would wait for this player."""
+        client, = read_words(handle, state + 0x70, 1) or (0,)
+        identity, = (read_words(handle, client + 0x178, 1) if client else None) or (0xFFFFFFFF,)
+        slot = identity >> 16
+        if self.bust_told or slot >= LAN_MAX_HUMANS:
+            return
+        _, record = self._race_record(handle, base, state, slot)
+        flags, = (read_words(handle, record + 0x3AC, 1) if record else None) or (0,)
+        if flags & 0xFF and read_words(handle, record + 0x20, 1) not in (None, (0,)):
+            self.bust_told = True
+            self.sync.note(BUSTED, slot)
+            if self.sync.hosting:
+                self._display_sync_event(self.sync.events[-1], monotonic())
+
+    def _next_remote_arrest(self, handle, base: int, state: int):
+        while self.remote_busts:
+            slot = self.remote_busts[0]
+            race, record = self._race_record(handle, base, state, slot)
+            words = read_words(handle, record + 0x374, 1) if record else None
+            if words and words[0] >= 0x80000000:
+                return LAN_PLAYER_BUSTED, race, (0xFFFFFFFF, slot), None, ("arrested", slot, race, 0)
+            self.remote_busts.popleft()         # it is in the record now
+
     def _sync_tick(self, handle, base: int):
         if self.sync is None:
             return
@@ -940,6 +1000,9 @@ class RaceSetupTrace:
         playing = phase == 5 or continuing
         rendering = playing or (phase == 6 and not self.sync.hosting)
         now = monotonic()
+        if playing:
+            self._tell_own_arrest(handle, base, state)
+        world_time, settled = self._world_time(handle, base, now)
         if playing and not self.wheel_fx_world and self.native_lan_police and self.shared_police:
             self._arm(handle, base, FLAT_TIRE_SPARK_CALL)
         self.wheel_fx_world = world if playing else 0
@@ -1049,7 +1112,8 @@ class RaceSetupTrace:
                                     if slot in self.sync_actors and self.sync_actors[slot][0] == POLICE
                                     and slot not in self.local_patrol_slots}
         _, notices = self.sync.tick(now, capture_actors, validate_slot,
-                                    guest_pursuit=self.paired_pursuit and playing)
+                                    guest_pursuit=self.paired_pursuit and playing,
+                                    captured=world_time, settled=settled)
         if not self.shared_police:
             notices = [event for event in notices if event[1] in (BUSTED, POLICE_RADIO)]
         if previous_stream != self.sync.stream:
@@ -1093,11 +1157,11 @@ class RaceSetupTrace:
         if rendering and (not self.sync.hosting or self.paired_pursuit):
             if self.sync.hosting:
                 buffer = self.sync.guest_pursuit_buffer
-                source_time = now
+                source_time = world_time
                 received = buffer.last_arrival
             else:
                 buffer = self.sync.pose_buffer
-                source_time = self.sync.pose_host_time(now)
+                source_time = self.sync.pose_host_time(world_time)
                 received = self.sync.last_received
             last_playback = buffer.last_playback
             frames = buffer.playback(now, source_time)
@@ -1241,8 +1305,9 @@ class RaceSetupTrace:
                     rotation = pose[3:]
                     inverse = (*rotation[0::3], *rotation[1::3], *rotation[2::3])
                     try:
-                        if kind in (RACER, TRAFFIC) and not self.sync.hosting:
-                            self.vehicle_render_poses[body] = now, pose
+                        if kind in (RACER, TRAFFIC, POLICE) and (not self.sync.hosting or self.paired_pursuit):
+                            self.vehicle_render_poses[body] = (now, pose, self.world_step,
+                                                               buffer.velocities.get(slot, (0.0, 0.0, 0.0)))
                         if kind == TRAFFIC:
                             raw = read_words(handle, body + 0x2A8, 3)
                             if raw is not None:
@@ -1252,6 +1317,11 @@ class RaceSetupTrace:
                                         self.traffic_correction_max, dist(local, pose[:3]))
                         _write_data(handle, body + 0x2A8, pack("<12f", *pose))
                         _write_data(handle, body + 0x48, pack("<9f", *inverse))
+                        if kind in (RACER, TRAFFIC, POLICE):
+                            # Without its speed the car falls behind in every physics step, spins its
+                            # wheels on the spot and hits others as if it stood still.
+                            _write_data(handle, body + BODY_VELOCITY,
+                                        pack("<3f", *buffer.velocities.get(slot, (0.0, 0.0, 0.0))))
                         if kind in (HELICOPTER_OBJECT, PROJECTILE_OBJECT):
                             # Native 0x433870 maps the physics matrix into the render cache.
                             visual_pose = tuple(-value if i in (2, 5, 8, 9, 10) else value
@@ -1272,6 +1342,8 @@ class RaceSetupTrace:
                                                  bank, offset, clip, play_at))
                 continue
             self._display_sync_event(event, now)
+            if event[1] == BUSTED and event[2] < LAN_MAX_HUMANS:
+                self.remote_busts.append(event[2])
             if playing and not self.sync.hosting and event[1] in PROJECTILE_EVENTS:
                 shake_at = self._accept_projectile_effect(event, now)
                 if shake_at is not None:
@@ -1335,7 +1407,8 @@ class RaceSetupTrace:
             with self.report.open("a", encoding="utf-8") as file:
                 file.write(json.dumps({"probe": "lan_sync_active", "applied_poses": applied,
                                        "peer_count": len(self.sync.peers)}) + "\n")
-        return action or seed_action
+        arrest = self._next_remote_arrest(handle, base, state) if playing and action is None else None
+        return action or arrest or seed_action
 
     @staticmethod
     def _projectile_velocity(handle, body: int):
@@ -1998,19 +2071,22 @@ class RaceSetupTrace:
             return ()
         return client, race + 0x248 + slot * 0x3DC, slot
 
-    def _before_vehicle_render(self, handle, visual: int) -> None:
-        body, = (read_words(handle, visual + 0x50, 1) if visual else None) or (0,)
-        entry = self.vehicle_render_poses.get(body)
-        if entry is None or monotonic() - entry[0] > 0.25:
-            return
-        pose = entry[1]
-        rotation = pose[3:]
-        inverse = (*rotation[0::3], *rotation[1::3], *rotation[2::3])
-        try:
-            _write_data(handle, body + 0x2A8, pack("<12f", *pose))
-            _write_data(handle, body + 0x48, pack("<9f", *inverse))
-        except OSError:
-            return
+    def _after_vehicle_step(self, handle, base: int) -> None:
+        now = monotonic()
+        step, = read_words(handle, base + SIMULATION_STEP, 1) or (0,)
+        for body, (written, pose, at_step, velocity) in self.vehicle_render_poses.items():
+            if now - written > 0.25:
+                continue
+            # The playback may miss a step when the game makes two for one picture: on at the car's speed.
+            missed = min(max(step - at_step, 0), 6) / 60
+            pose = (*(place + speed * missed for place, speed in zip(pose, velocity)), *pose[3:])
+            rotation = pose[3:]
+            inverse = (*rotation[0::3], *rotation[1::3], *rotation[2::3])
+            try:
+                _write_data(handle, body + 0x2A8, pack("<12f", *pose))
+                _write_data(handle, body + 0x48, pack("<9f", *inverse))
+            except OSError:
+                return
 
     def _invoke_hazard(self, handle, base, address, tid, context, action):
         routine, native, args, pose, completion = action
@@ -2436,6 +2512,17 @@ class RaceSetupTrace:
                          "player_car_selections": car_ids,
                          "starting_positions": points if self.bot_rows else []}
 
+    @staticmethod
+    def _patch(handle, base: int, patch, on: bool) -> None:
+        offset, stock, changed = patch
+        size = len(stock)
+        actual = C.create_string_buffer(size)
+        require(read_process(handle, base + offset, actual, size, None))
+        if actual.raw not in (stock, changed):
+            return
+        _write_data(handle, base + offset, changed if on else stock)
+        require(flush_instruction_cache(handle, base + offset, size))
+
     def _arm(self, handle, base: int, offset: int) -> None:
         if offset == GRID_COMPLETE:
             probe = (b"\x8a", "grid_complete")
@@ -2578,7 +2665,7 @@ class RaceSetupTrace:
             if name == "replica_vehicle_render":
                 self._arm(handle, base, VEHICLE_RENDER_CALLS[address - base])
                 if self.vehicle_render_poses:
-                    self._before_vehicle_render(handle, context.ecx)
+                    self._after_vehicle_step(handle, base)
             elif name == "replica_vehicle_render_next":
                 if self.vehicle_render_poses:
                     self._arm(handle, base, VEHICLE_RENDER_REARMS[address - base])
@@ -2650,16 +2737,24 @@ class RaceSetupTrace:
             self.last_pending_finish = pending_finish
             payload.update(deferred=bool(pending_finish), still_racing=list(pending_finish))
         elif name == "lan_setup_timer":
-            # The active host reads both deadlines from this same server object.
-            _write_data(handle, context.esi + 0xA0, pack("<2I", LAN_SETUP_MILLISECONDS,
-                                                       LAN_SETUP_MILLISECONDS))
-            payload.update(max_setup_ms=LAN_SETUP_MILLISECONDS, countdown_ms=LAN_SETUP_MILLISECONDS)
+            # The active host reads both deadlines from this same server object. 0: no limit on the
+            # whole setup phase, which would start the race while a player still picks a car.
+            _write_data(handle, context.esi + 0xA0, pack("<2I", 0, self.lan_setup_ms))
+            if self.lan_setup_logged == self.lan_setup_ms:
+                self._arm(handle, base, LAN_SERVER_DEFAULTS)
+                self._arm(handle, base, LAN_CONNECTED_COUNT)
+                return
+            self.lan_setup_logged = self.lan_setup_ms
+            payload.update(max_setup_ms=0, countdown_ms=self.lan_setup_ms)
+            self._arm(handle, base, LAN_CONNECTED_COUNT)
             self._arm(handle, base, LAN_SERVER_DEFAULTS)
             if self.native_lan_bot:
                 self._arm(handle, base, WORLD_GRID_BUILD)
                 self._arm(handle, base, LAN_CONNECTED_COUNT)
                 self._arm(handle, base, LAN_NETWORK_ROSTER)
         elif name == "lan_server_defaults":
+            self.lan_setup_ms, self.lan_setup_logged = LAN_SETUP_MILLISECONDS, None
+            self.lan_setup_players = None
             self._arm(handle, base, LAN_SETUP_TIMER)
         elif name == "lan_ai_tune":
             payload.update(self._set_advanced_difficulty(handle, base))
@@ -2670,9 +2765,14 @@ class RaceSetupTrace:
                 payload.update(connected_players=connected, ready_players=ready,
                                bot_slots_available=_lan_bot_allowance(connected))
                 if connected > 1 and ready < connected:
-                    _write_data(handle, context.esi + 0xA0,
-                                pack("<2I", LAN_SHARED_SETUP_MILLISECONDS, LAN_SHARED_SETUP_MILLISECONDS))
+                    self.lan_setup_ms = LAN_SHARED_SETUP_MILLISECONDS
+                    _write_data(handle, context.esi + 0xA0, pack("<2I", 0, LAN_SHARED_SETUP_MILLISECONDS))
                     payload["selection_window_ms"] = LAN_SHARED_SETUP_MILLISECONDS
+                # Looked at again every server step: a player may join while the countdown runs.
+                self._arm(handle, base, LAN_SETUP_TIMER)
+                if self.lan_setup_players == (connected, ready):
+                    return
+                self.lan_setup_players = connected, ready
         elif name == "lan_network_roster":
             race = read_words(handle, context.eax + 0x94, 8)
             if race is not None and race[:2] == (5, 0):
@@ -2760,6 +2860,7 @@ class RaceSetupTrace:
                 self._arm(handle, base, LAN_AI_TUNE)
         elif name == "vehicle_budget":
             self._close_sync()
+            self._patch(handle, base, ARREST_SCENE, False)
             self.netstats_bots.clear()
             self.netstats_logged = False
             for offset in NETSTATS_PROBES:
@@ -3075,7 +3176,6 @@ class RaceSetupTrace:
         elif name in {"native_busted_overlay", "race_end_scheduled", "race_results_window"}:
             if name == "native_busted_overlay":
                 self.busted = True
-                self._sync_event(handle, base, BUSTED)
                 if self._active_lan_guest(handle, base):
                     self.observer_ticks = LAN_OBSERVER_MAX_TICKS
                     self._arm(handle, base, LAN_CLIENT_TICK)
