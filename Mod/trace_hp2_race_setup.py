@@ -97,7 +97,9 @@ PLACE_SPIKE = 0x0C7390
 PLACE_ROADBLOCK_CAR = 0x0A6380
 SET_ACTOR_ENABLED = 0x0CC920
 SET_ACTOR_ENABLED_RETURN = 0x0CC94E
-VEHICLE_RENDER_CALLS = {0x0D8882: 0x0D8887, 0x0D88E8: 0x0D88ED}
+# The cars have made their step (the next instruction arms it again). The game moves the replicas too, distant ones every
+# second step at a speed of their own: put back here they are in place for everything that follows, drawn or not.
+VEHICLE_RENDER_CALLS = {0x0D021C: 0x0D021E}
 LAN_PLAYER_BUSTED = 0x103EE0             # the LAN race's own routine: record the arrest, end the race if it was the last one
 SIMULATION_STEP = 0x3221DC                # counts the steps of 1 / 60 s; the world stands still between them
 BODY_VELOCITY = 0x08                      # world axes, metres a second
@@ -244,8 +246,8 @@ for offset, (_, after) in PROJECTILE_AUDIO_PROBES.items():
 PROJECTILE_REARM = {after: offset for offset, (_, after) in PROJECTILE_AUDIO_PROBES.items()}
 VEHICLE_RENDER_REARMS = {after: call for call, after in VEHICLE_RENDER_CALLS.items()}
 for call, after in VEHICLE_RENDER_CALLS.items():
-    VEHICLE_PROBES[call] = (b"\xe8", "replica_vehicle_render")
-    VEHICLE_PROBES[after] = (b"\xa1", "replica_vehicle_render_next")
+    VEHICLE_PROBES[call] = (b"\x84", "replica_vehicle_render")
+    VEHICLE_PROBES[after] = (b"\x74", "replica_vehicle_render_next")
 POLICE_SELECTOR_REARMS = {end: entry for entry, (end, _, _) in POLICE_POOL_SELECTORS.items()}
 for entry, (end, opcode, _) in POLICE_POOL_SELECTORS.items():
     VEHICLE_PROBES[entry] = (opcode, "police_replica_pool")
@@ -439,6 +441,7 @@ class RaceSetupTrace:
         self.sync_cars = ()
         self.sync_actors = {}
         self.vehicle_render_poses = {}
+        self.world_step = 0
         self.authoritative_vehicle_samples = {}
         self.sync_notices = deque(maxlen=3)
         self.sync_reported = False
@@ -926,6 +929,7 @@ class RaceSetupTrace:
         """The time of the world's last step on this PC's clock, even from step to step, and whether that step
         moved the distant cars."""
         step, = read_words(handle, base + SIMULATION_STEP, 1) or (0,)
+        self.world_step = step
         offset = now - step / 60
         if self.step_offset is None or abs(offset - self.step_offset) > 0.25:
             self.step_offset = offset
@@ -1302,7 +1306,8 @@ class RaceSetupTrace:
                     inverse = (*rotation[0::3], *rotation[1::3], *rotation[2::3])
                     try:
                         if kind in (RACER, TRAFFIC, POLICE) and (not self.sync.hosting or self.paired_pursuit):
-                            self.vehicle_render_poses[body] = now, pose
+                            self.vehicle_render_poses[body] = (now, pose, self.world_step,
+                                                               buffer.velocities.get(slot, (0.0, 0.0, 0.0)))
                         if kind == TRAFFIC:
                             raw = read_words(handle, body + 0x2A8, 3)
                             if raw is not None:
@@ -2066,19 +2071,22 @@ class RaceSetupTrace:
             return ()
         return client, race + 0x248 + slot * 0x3DC, slot
 
-    def _before_vehicle_render(self, handle, visual: int) -> None:
-        body, = (read_words(handle, visual + 0x50, 1) if visual else None) or (0,)
-        entry = self.vehicle_render_poses.get(body)
-        if entry is None or monotonic() - entry[0] > 0.25:
-            return
-        pose = entry[1]
-        rotation = pose[3:]
-        inverse = (*rotation[0::3], *rotation[1::3], *rotation[2::3])
-        try:
-            _write_data(handle, body + 0x2A8, pack("<12f", *pose))
-            _write_data(handle, body + 0x48, pack("<9f", *inverse))
-        except OSError:
-            return
+    def _after_vehicle_step(self, handle, base: int) -> None:
+        now = monotonic()
+        step, = read_words(handle, base + SIMULATION_STEP, 1) or (0,)
+        for body, (written, pose, at_step, velocity) in self.vehicle_render_poses.items():
+            if now - written > 0.25:
+                continue
+            # The playback may miss a step when the game makes two for one picture: on at the car's speed.
+            missed = min(max(step - at_step, 0), 6) / 60
+            pose = (*(place + speed * missed for place, speed in zip(pose, velocity)), *pose[3:])
+            rotation = pose[3:]
+            inverse = (*rotation[0::3], *rotation[1::3], *rotation[2::3])
+            try:
+                _write_data(handle, body + 0x2A8, pack("<12f", *pose))
+                _write_data(handle, body + 0x48, pack("<9f", *inverse))
+            except OSError:
+                return
 
     def _invoke_hazard(self, handle, base, address, tid, context, action):
         routine, native, args, pose, completion = action
@@ -2657,7 +2665,7 @@ class RaceSetupTrace:
             if name == "replica_vehicle_render":
                 self._arm(handle, base, VEHICLE_RENDER_CALLS[address - base])
                 if self.vehicle_render_poses:
-                    self._before_vehicle_render(handle, context.ecx)
+                    self._after_vehicle_step(handle, base)
             elif name == "replica_vehicle_render_next":
                 if self.vehicle_render_poses:
                     self._arm(handle, base, VEHICLE_RENDER_REARMS[address - base])
