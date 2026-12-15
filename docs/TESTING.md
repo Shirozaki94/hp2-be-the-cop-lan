@@ -37,3 +37,15 @@ Each PC writes `lan-five-four-*.jsonl` and, when an exception is captured, a cor
 - `lan_police_radio` records offered or replayed audio. `lan_sync_quality` records packet and event gaps.
 
 r38 logs confirmed seeded patrols and cross-PC replication. Sustained movement and the reports of wheel spin during a pursuit need a matching r39 capture from both PCs.
+
+## Be the Cop prototype
+
+On both PCs, launch the same checkout with the prototype flag.
+
+```powershell
+py -3 Mod/trace_hp2_race_setup.py Joc/HP2RampTest.exe --native-lan-bot --native-lan-traffic --native-lan-police --lan-be-the-cop
+```
+
+In LAN Single Race with two drivers, have the host select the Corvette Z06 or Mustang Cobra R and the guest select a regular racer. Start the race, drive both cars, and check the host's livery on both screens. Repeat with the host in an unsupported car, such as the McLaren F1. The host should get the selection from the lobby in that run.
+
+Look for `lan_be_the_cop` on the `vehicle_budget` and `grid_complete` lines. The first records the decision and the second reports the skin read from the spawned vehicle. On both PCs the supported run should report slot 0, skin 16 and `confirmed: true`. The prototype covers the livery and human network control. Manual arrests, siren control, and cop scoring still need implementation.

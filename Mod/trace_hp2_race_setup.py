@@ -77,6 +77,9 @@ RACERS_BY_CLASS = {
 }
 POLICE_BY_CLASS = {2: (8, 16), 3: (0, 5, 6, 13, 20), 4: (14, 18), 5: (7,)}
 CAR_CLASSES = {car: car_class for car_class, cars in RACERS_BY_CLASS.items() for car in cars}
+PLAYER_POLICE_SKIN = 0x10
+# Crown Victoria is a dedicated police model and has failed in LAN racer slots.
+PLAYER_POLICE_CARS = frozenset(car for cars in POLICE_BY_CLASS.values() for car in cars if car != 7)
 POLICE_ROSTER_SPAWN = 0x0C8DFD
 POLICE_PATROL_REGISTERED = 0x0ABACD
 POLICE_RESERVE_REGISTERED = 0x0ABB15
@@ -368,13 +371,16 @@ class RaceSetupTrace:
     def __init__(self, report: Path, native_lan_bot: bool = False,
                  native_lan_traffic: bool = False, native_lan_police: bool = False,
                  lan_setup_10s: bool = False, sync_settings: tuple[str, bytes] | None = None,
-                 game_dir: Path | None = None, shared_police: bool = False):
+                 game_dir: Path | None = None, shared_police: bool = False,
+                 lan_be_the_cop: bool = False):
         self.report = report
         self.armed = {}
         self.native_lan_bot = native_lan_bot
         self.native_lan_traffic = native_lan_traffic
         self.native_lan_police = native_lan_police
         self.shared_police = shared_police
+        self.lan_be_the_cop = lan_be_the_cop
+        self.cop_grid_config = 0
         self.physical_patrols = False
         self.remote_patrols = {}
         self.paired_pursuit = False
@@ -2311,6 +2317,25 @@ class RaceSetupTrace:
             _write_data(handle, config + 0xC0, pack("<I", ADVANCED_DIFFICULTY))
         return {"difficulty": "Advanced", "previous_difficulty": previous[0]}
 
+    def _set_player_police_skin(self, handle, config: int, rows: tuple) -> dict:
+        if len(rows) != 2:
+            return {"status": "needs two drivers in the native LAN roster"}
+        host_car = rows[0][15]
+        if host_car not in PLAYER_POLICE_CARS:
+            return {"status": "host car has no supported police skin", "car": host_car}
+        # Both native human constructors take the skin from roster field +0x40.
+        # Keep the host's human flags, model, and network slot.
+        _write_data(handle, config + 0xF8 + 0x40, pack("<I", PLAYER_POLICE_SKIN))
+        self.cop_grid_config = config
+        return {"status": "assigned", "slot": 0, "car": host_car, "skin": PLAYER_POLICE_SKIN}
+
+    def _player_police_grid(self, handle, state: int) -> dict:
+        world, config = (read_words(handle, state + 0x44, 2) if state else None) or (0, 0)
+        actor, = (read_words(handle, world + 0x14, 1)
+                  if world and config == self.cop_grid_config else None) or (0,)
+        skin, = (read_words(handle, actor + 0x1F34, 1) if actor else None) or (None,)
+        return {"slot": 0, "actor_skin": skin, "confirmed": skin == PLAYER_POLICE_SKIN}
+
     def _add_lan_police(self, handle, base: int, config: int, shared_rows: tuple = ()) -> dict:
         race = read_words(handle, config + 0x94, 9)
         if race is None or race[:2] != (5, 0):
@@ -2630,7 +2655,7 @@ class RaceSetupTrace:
             if self.lan_setup_10s:
                 self._arm(handle, base, LAN_SETUP_TIMER)
                 self._arm(handle, base, LAN_SERVER_DEFAULTS)
-            if self.native_lan_traffic or self.native_lan_bot or self.native_lan_police:
+            if self.native_lan_traffic or self.native_lan_bot or self.native_lan_police or self.lan_be_the_cop:
                 self._arm(handle, base, VEHICLE_BUDGET)
             if self.native_lan_bot:
                 self._arm(handle, base, WORLD_GRID_BUILD)
@@ -2815,7 +2840,7 @@ class RaceSetupTrace:
             if context.edi == 0 and 0 < count <= 24:
                 payload["rows"] = [_grid_row(handle, context.eax + slot * 0x54)
                                    for slot in range(count)]
-            if self.native_lan_traffic or self.native_lan_bot or self.native_lan_police:
+            if self.native_lan_traffic or self.native_lan_bot or self.native_lan_police or self.lan_be_the_cop:
                 self._arm(handle, base, GRID_COMPLETE)
             if self.native_lan_bot:
                 for offset in GRID_PROBES:
@@ -2837,6 +2862,9 @@ class RaceSetupTrace:
             self.previous_police = {address: row for address in self.police_rows
                                     if (row := read_words(handle, address, 21)) is not None}
             state, = read_words(handle, base + GAME_STATE_POINTER, 1) or (0,)
+            if self.cop_grid_config:
+                payload["lan_be_the_cop"] = self._player_police_grid(handle, state)
+                self.cop_grid_config = 0
             sync = self._start_sync(handle, base, state)
             if sync:
                 payload["lan_sync"] = sync
@@ -2848,7 +2876,7 @@ class RaceSetupTrace:
             self.police_calls_remaining = 0
             self._arm(handle, base, 0x0C8DAA)
             self._arm(handle, base, 0x101240)
-            if self.native_lan_traffic or self.native_lan_bot or self.native_lan_police:
+            if self.native_lan_traffic or self.native_lan_bot or self.native_lan_police or self.lan_be_the_cop:
                 self._arm(handle, base, VEHICLE_BUDGET)
             if self.native_lan_bot:
                 self._arm(handle, base, WORLD_GRID_BUILD)
@@ -2859,6 +2887,7 @@ class RaceSetupTrace:
             if self.native_lan_bot or self.native_lan_police:
                 self._arm(handle, base, LAN_AI_TUNE)
         elif name == "vehicle_budget":
+            self.cop_grid_config = 0
             self._close_sync()
             self._patch(handle, base, ARREST_SCENE, False)
             self.netstats_bots.clear()
@@ -2901,6 +2930,8 @@ class RaceSetupTrace:
                     and 1 <= race[5] <= LAN_MAX_HUMANS and race[6] == 0
                     and (race[5] >= 2 or observing)):
                 shared = _lan_human_rows(handle, config, race[5])
+            if self.lan_be_the_cop and race and race[:2] == (5, 0):
+                payload["lan_be_the_cop"] = self._set_player_police_skin(handle, config, shared)
             solo_observer = observing and len(shared) == 1
             if self.sync_settings and race and race[:2] == (5, 0):
                 host = read_words(handle, config + 0xF8, 21)
@@ -3213,11 +3244,13 @@ def main() -> None:
                         help="enable five civilian cars in LAN Single Race")
     parser.add_argument("--native-lan-police", action="store_true",
                         help="enable two police patrols and two reserves in LAN Single Race")
+    parser.add_argument("--lan-be-the-cop", action="store_true",
+                        help="try the host's native police skin in a two-driver LAN Single Race")
     parser.add_argument("--lan-sync-settings", type=Path,
                         help="INI with the private LAN host address and shared key")
     args = parser.parse_args()
-    if args.quick_race and (args.native_lan_traffic or args.native_lan_police):
-        parser.error("native LAN traffic and police require the multiplayer menu")
+    if args.quick_race and (args.native_lan_traffic or args.native_lan_police or args.lan_be_the_cop):
+        parser.error("LAN options require the multiplayer menu")
     game = args.game.resolve()
     report = args.report
     if report is None:
@@ -3238,7 +3271,8 @@ def main() -> None:
                                    "lan_setup_ms": None if args.quick_race else LAN_SETUP_MILLISECONDS,
                                    "native_lan_bot": args.native_lan_bot,
                                    "native_lan_traffic": args.native_lan_traffic,
-                                   "native_lan_police": args.native_lan_police}) + "\n")
+                                   "native_lan_police": args.native_lan_police,
+                                   "lan_be_the_cop": args.lan_be_the_cop}) + "\n")
         flags = ("+nomovie",)
         if args.quick_race:
             flags += ("-nofrontend", "-track", "0", "-aicars", "1", "-aicops", "0", "-laps", "1")
@@ -3247,7 +3281,8 @@ def main() -> None:
                                  RaceSetupTrace(report, args.native_lan_bot,
                                                 args.native_lan_traffic, args.native_lan_police,
                                                 lan_setup_10s=not args.quick_race,
-                                                sync_settings=sync_settings, game_dir=game.parent)))
+                                                sync_settings=sync_settings, game_dir=game.parent,
+                                                lan_be_the_cop=args.lan_be_the_cop)))
     except (OSError, ValueError) as error:
         parser.exit(1, f"{error}\n")
 
