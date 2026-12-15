@@ -22,8 +22,10 @@ The host distributes radio events in order. A client submits its own native radi
 - **Race finish and distance.** Retest AI and traffic far apart, including when one player finishes first. Earlier logs showed positions arriving while players still reported flicker.
 - **Observer.** Keep Observer separate from the two-driver baseline. Verify the radio there and document which physical replicas are visible.
 
-## Be the Cop prototype
+## Be the Cop
 
-On PC 242 the grid constructors take the model and skin from fields `+0x3C` and `+0x40` in the native human roster. The appearance lookup at VA `0x430610` selects the dedicated entry for skin `0x10`. When explicitly enabled, the prototype writes only slot 0's skin in the finalized two-driver LAN roster, ahead of the car constructors. Both peers do the same against their native roster. The constructor at VA `0x41C1D0` saves the requested skin to actor `+0x1F34`, which the completion probe reads back.
+On PC 242 the human constructors take the model and skin from fields `+0x3C` and `+0x40` in the native roster. The appearance lookup at VA `0x430610` selects the dedicated entry for skin `0x10`. On each PC the mod sets the slot 0 skin before construction and confirms the roster field and actor slot when the grid is ready. Actor `+0x1F34` holds the controller pointer.
 
-The native grid branches on roster field `+0x08` before selecting a remote driver. With that field set, VA `0x4CA0E0` constructs a local police controller for a local player index and an AI unit for index `-1`. The prototype keeps this field clear so slot 0 uses the native human network path on both PCs. A later change needs to connect the local police controls to that LAN path, including how arrests reach the other driver and how they count toward the result.
+Both cars use the human network controllers. The siren uses actor `+0x62B`, which is read by the native audio paths at VA `0x51AB08` and `0x51B2AC`. On the guest, the mod selects the native remote siren path for the host's audio candidate while the siren is on. The host's siren state and confirmed arrest travel through the acknowledged race event stream. The mode adds a marker to the LAN race signature so compatible peers must enable the mode together.
+
+The host validates F8 against both drivers' native physics and race records for 180 consecutive simulation steps. On each PC, VA `0x503EE0` records the guest's arrest in the LAN race and owns the race result. A short-lived condition in the native `Hud_BustedOverlay` callback at VA `0x477711` displays the notice on both PCs. The HUD callback leaves the single-player arrest scene's state untouched.

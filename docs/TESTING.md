@@ -38,14 +38,19 @@ Each PC writes `lan-five-four-*.jsonl` and, when an exception is captured, a cor
 
 r38 logs confirmed seeded patrols and cross-PC replication. Sustained movement and the reports of wheel spin during a pursuit need a matching r39 capture from both PCs.
 
-## Be the Cop prototype
+## Be the Cop
 
-On both PCs, launch the same checkout with the prototype flag.
+Configure LAN Sync on both PCs and launch the same checkout with the mode enabled.
 
 ```powershell
-py -3 Mod/trace_hp2_race_setup.py Joc/HP2RampTest.exe --native-lan-bot --native-lan-traffic --native-lan-police --lan-be-the-cop
+py -3 Mod/trace_hp2_race_setup.py Joc/HP2RampTest.exe --lan-be-the-cop
 ```
 
-In LAN Single Race with two drivers, have the host select the Corvette Z06 or Mustang Cobra R and the guest select a regular racer. Start the race, drive both cars, and check the host's livery on both screens. Repeat with the host in an unsupported car, such as the McLaren F1. The host should get the selection from the lobby in that run.
+The launch command isolates the two drivers for the first check. The mode can also be combined with the bot, traffic, and AI police flags. The rebuilt Windows launcher accepts `--lan-be-the-cop` as an argument.
 
-Look for `lan_be_the_cop` on the `vehicle_budget` and `grid_complete` lines. The first records the decision and the second reports the skin read from the spawned vehicle. On both PCs the supported run should report slot 0, skin 16 and `confirmed: true`. The prototype covers the livery and human network control. Manual arrests, siren control, and cop scoring still need implementation.
+1. Start a LAN Single Race with two drivers. Have the host select the Corvette Z06 or Mustang Cobra R.
+2. Press **F7** on the host. Check that the host's siren sounds and the guest hears it when nearby. Press **F7** again to switch it off.
+3. Switch the siren back on. Bring both cars within 15 m and keep both at or below 36 km/h. Hold **F8** on the host for three seconds of race simulation. Both screens should show **Busted** and the guest should be eliminated.
+4. Repeat with the guest outside the radius, moving too fast, or after the guest has finished. Check that no arrest is recorded. Release **F8** early in another run and check that the next hold starts from zero.
+
+`grid_complete` should report `roster_skin: 16`, `actor_ready: true`, and `be_the_cop_controls: true` in the LAN Sync details on both PCs. A successful arrest records one `lan_manual_arrest` per PC. `lan_manual_arrest_hud` confirms the native widget's display condition was supplied. Check both screens and the guest's race result in the live test.

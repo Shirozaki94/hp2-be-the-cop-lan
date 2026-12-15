@@ -26,6 +26,8 @@ internal static class Launcher
                 string config = Require(root, "HP2 LAN Sync.ini");
                 arguments += " " + Quote(game) + " --lan-sync-settings " + Quote(config)
                     + " --native-lan-bot --native-lan-traffic --native-lan-police";
+                if (Array.IndexOf(args, "--lan-be-the-cop") >= 0)
+                    arguments += " --lan-be-the-cop";
             }
 
             var start = new ProcessStartInfo(python, arguments)

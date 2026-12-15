@@ -37,6 +37,10 @@ PROJECTILE_LAUNCH = 7
 PROJECTILE_IMPACT = 8
 POLICE_RADIO = 10
 TIRE_PUNCTURE = 11
+COP_SIREN_ON = 12
+COP_SIREN_OFF = 13
+COP_ARREST = 14
+COP_EVENTS = (COP_SIREN_ON, COP_SIREN_OFF, COP_ARREST)
 RADIO_BANK_COUNT = 450
 RADIO_MAX_AGE_MS = 700
 PROJECTILE_EVENTS = (PROJECTILE_LAUNCH, PROJECTILE_IMPACT)
@@ -51,6 +55,9 @@ EVENT_LABELS = {
     PROJECTILE_IMPACT: "Helicopter impact",
     TIRE_PUNCTURE: "Tire puncture",
     POLICE_RADIO: "Police radio",
+    COP_SIREN_ON: "Siren on",
+    COP_SIREN_OFF: "Siren off",
+    COP_ARREST: "Busted",
 }
 RACER = 1
 POLICE = 2
@@ -442,10 +449,13 @@ class LanVehicleSync:
     def close(self) -> None:
         self.socket.close()
 
-    def note(self, kind: int, player: int) -> None:
+    def note(self, kind: int, player: int, *, send_at: float | None = None) -> None:
         if self.hosting:
             self.event_number += 1
             self.events.append((self.event_number, kind, player))
+            if send_at is not None:
+                self.event_sent.clear()
+                self._send_race_events(send_at)
         elif kind == BUSTED and 0 <= player < 8:
             self.pending_busted = player
             self.last_send = float("-inf")

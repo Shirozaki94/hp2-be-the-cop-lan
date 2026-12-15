@@ -25,6 +25,7 @@ from lan_vehicle_sync import (
     LIVE_EFFECT_MS, PLAYBACK_DELAY, PROJECTILE_EVENTS, PROJECTILE_IMPACT, TIRE_PUNCTURE,
     PROJECTILE_LAUNCH, PROJECTILE_OBJECT, PROJECTILE_SLOTS,
     POLICE_RADIO, RADIO_BANK_COUNT, RADIO_LEAD, RADIO_MAX_AGE_MS, SESSION_TIMEOUT,
+    COP_ARREST, COP_EVENTS, COP_SIREN_OFF, COP_SIREN_ON,
     NO_SKID_HEIGHT, WHEEL_FX_MAX_AGE, load_settings, valid_pose,
 )
 
@@ -80,6 +81,22 @@ CAR_CLASSES = {car: car_class for car_class, cars in RACERS_BY_CLASS.items() for
 PLAYER_POLICE_SKIN = 0x10
 # Crown Victoria is a dedicated police model and has failed in LAN racer slots.
 PLAYER_POLICE_CARS = frozenset(car for cars in POLICE_BY_CLASS.values() for car in cars if car != 7)
+COP_SLOT = 0
+SUSPECT_SLOT = 1
+COP_SIGNATURE = b"be-the-cop-controls-v1"
+COP_SIREN_FLAG = 0x62B
+COP_REMOTE_AUDIO = 0x11B2A3
+COP_REMOTE_SIREN_PATH = 0x11B2AC
+COP_REMOTE_HORN_PATH = 0x11B3C7
+COP_BUSTED_HUD = 0x077711
+COP_BUSTED_HUD_TEST = 0x077714
+COP_SIREN_KEY = 0x76  # F7
+COP_ARREST_KEY = 0x77  # F8
+COP_ARREST_DISTANCE = 15.0
+COP_ARREST_SPEED = 10.0
+COP_ARREST_STEPS = 180  # 3 seconds of game simulation
+COP_ARREST_MAX_GAP = 15
+COP_NOTICE_SECONDS = 4.0
 POLICE_ROSTER_SPAWN = 0x0C8DFD
 POLICE_PATROL_REGISTERED = 0x0ABACD
 POLICE_RESERVE_REGISTERED = 0x0ABB15
@@ -233,6 +250,8 @@ VEHICLE_PROBES = {
     POLICE_SPAWN_ON_APPROACH: (b"\x49", "native_police_spawn_on_approach"),
     POLICE_SPAWN_AHEAD: (b"\x89", "native_police_spawn_ahead"),
     BUSTED_OVERLAY: (b"\x6a", "native_busted_overlay"),
+    COP_BUSTED_HUD: (b"\x8a", "cop_busted_hud"),
+    COP_REMOTE_AUDIO: (b"\x8b", "cop_remote_audio"),
     RACE_END_SCHEDULED: (b"\x89", "race_end_scheduled"),
     LAN_RACE_END_CHECK: (b"\x8b", "lan_race_end_check"),
     LAN_RACE_END_RETURN: (b"\x5f", "lan_race_end_rearm"),
@@ -287,6 +306,16 @@ write_process = _api("WriteProcessMemory", W.BOOL, W.HANDLE, C.c_void_p, C.c_voi
 flush_instruction_cache = _api("FlushInstructionCache", W.BOOL, W.HANDLE,
                                C.c_void_p, C.c_size_t)
 set_context = _api("Wow64SetThreadContext", W.BOOL, W.HANDLE, C.POINTER(Wow64Context))
+user32 = C.WinDLL("user32")
+get_foreground_window = user32.GetForegroundWindow
+get_foreground_window.argtypes = ()
+get_foreground_window.restype = W.HWND
+get_window_pid = user32.GetWindowThreadProcessId
+get_window_pid.argtypes = (W.HWND, C.POINTER(W.DWORD))
+get_window_pid.restype = W.DWORD
+get_key_state = user32.GetAsyncKeyState
+get_key_state.argtypes = (C.c_int,)
+get_key_state.restype = C.c_short
 
 
 def _write_byte(handle, address: int, value: bytes) -> None:
@@ -381,6 +410,16 @@ class RaceSetupTrace:
         self.shared_police = shared_police
         self.lan_be_the_cop = lan_be_the_cop
         self.cop_grid_config = 0
+        self.game_pid = 0
+        self.cop_controls = False
+        self.cop_siren = False
+        self.cop_siren_key_down = False
+        self.cop_audio_actor = 0
+        self.cop_hold = None
+        self.cop_arrest_event = None
+        self.cop_arrested = False
+        self.cop_notice_until = 0.0
+        self.cop_hud_seen = False
         self.physical_patrols = False
         self.remote_patrols = {}
         self.paired_pursuit = False
@@ -462,6 +501,15 @@ class RaceSetupTrace:
         if self.sync is not None:
             self.sync.close()
         self.sync = None
+        self.cop_controls = False
+        self.cop_siren = False
+        self.cop_siren_key_down = False
+        self.cop_audio_actor = 0
+        self.cop_hold = None
+        self.cop_arrest_event = None
+        self.cop_arrested = False
+        self.cop_notice_until = 0.0
+        self.cop_hud_seen = False
         self.sync_config = 0
         self.sync_cars = ()
         self.sync_actors.clear()
@@ -549,14 +597,18 @@ class RaceSetupTrace:
         last = read_words(handle, records + (count - 1) * 0x24, 3)
         if first is None or last is None:
             return {"status": "stock track identity unreadable"}
+        identity, client_state = read_words(handle, client + 0x178, 2) or (0xFFFFFFFF, 0)
+        racing_client = client_state & 0xFFFF == 9 and identity >> 16 < LAN_MAX_HUMANS
+        self.cop_controls = self.cop_controls and bool(
+            hosting or (racing_client and identity >> 16 == SUSPECT_SLOT))
+        track = pack("<7I", count, *first, *last)
+        if self.cop_controls:
+            track += COP_SIGNATURE
         try:
-            self.sync = LanVehicleSync(bool(hosting), self.sync_settings, self.sync_cars,
-                                       pack("<7I", count, *first, *last))
+            self.sync = LanVehicleSync(bool(hosting), self.sync_settings, self.sync_cars, track)
         except OSError as error:
             return {"status": "socket unavailable", "error": str(error)}
         first_row = self.sync_config + 0xF8
-        identity, client_state = read_words(handle, client + 0x178, 2) or (0xFFFFFFFF, 0)
-        racing_client = client_state & 0xFFFF == 9 and identity >> 16 < LAN_MAX_HUMANS
         self.physical_patrols = self.native_lan_police and (bool(hosting) or racing_client)
         self.paired_pursuit = (self.physical_patrols and len(self.sync_cars) == 2
                                and len(self.previous_police) == PAIRED_POLICE_COUNT)
@@ -594,6 +646,7 @@ class RaceSetupTrace:
             else:
                 self._arm(handle, base, PROJECTILE_LOCAL_LAUNCH)
         return {"role": "host" if hosting else "client", "actors_at_grid": len(self.sync_actors),
+                "be_the_cop_controls": self.cop_controls,
                 "police_scope": "paired" if self.paired_pursuit else "shared" if self.shared_police else
                 "physical_patrols" if self.physical_patrols else "local",
                 "local_patrol_slots": sorted(self.local_patrol_slots)}
@@ -971,10 +1024,133 @@ class RaceSetupTrace:
             race, record = self._race_record(handle, base, state, slot)
             words = read_words(handle, record + 0x374, 1) if record else None
             if words and words[0] >= 0x80000000:
-                return LAN_PLAYER_BUSTED, race, (0xFFFFFFFF, slot), None, ("arrested", slot, race, 0)
+                return LAN_PLAYER_BUSTED, race, (0xFFFFFFFF, slot, 0), None, None
             self.remote_busts.popleft()         # it is in the record now
 
-    def _sync_tick(self, handle, base: int):
+    @staticmethod
+    def _human_actor(handle, world: int, slot: int) -> tuple[int, int]:
+        actor, = read_words(handle, world + 0x14 + slot * 4, 1) or (0,)
+        body, actual = (read_words(handle, actor + 0x6E8, 2) if actor else None) or (0, -1)
+        return (actor, body) if body and actual == slot else (0, 0)
+
+    @staticmethod
+    def _cop_arrest_range(handle, cop_body: int, suspect_body: int) -> bool:
+        if not (cop_body and suspect_body):
+            return False
+        points = []
+        for body in (cop_body, suspect_body):
+            position = read_words(handle, body + 0x2A8, 3)
+            velocity = read_words(handle, body + BODY_VELOCITY, 3)
+            if position is None or velocity is None:
+                return False
+            point = unpack("<3f", pack("<3I", *position))
+            speed = unpack("<3f", pack("<3I", *velocity))
+            if not all(isfinite(x) and abs(x) <= 100_000 for x in point):
+                return False
+            if not sum(x * x for x in speed) <= COP_ARREST_SPEED ** 2:
+                return False
+            points.append(point)
+        return dist(*points) <= COP_ARREST_DISTANCE
+
+    @staticmethod
+    def _cop_slot_state(handle, record: int) -> str:
+        places = read_words(handle, record + 0x370, 2) if record else None
+        flags = read_words(handle, record + 0x3AC, 1) if record else None
+        if places is None or flags is None:
+            return "unavailable"
+        place, finish_time = places
+        if 0 < place < 0x80000000:
+            return "finished"
+        if flags[0] & 0xFF:
+            return "busted"
+        if flags[0] & 0xFFFF00 or finish_time < 0x80000000:
+            return "finished"
+        return "racing"
+
+    def _apply_cop_siren(self, handle, base: int, world: int, on: bool) -> int:
+        actor, body = self._human_actor(handle, world, COP_SLOT)
+        if not body:
+            self.cop_audio_actor = 0
+            return 0
+        flags = read_words(handle, actor + COP_SIREN_FLAG, 1)
+        if flags is None:
+            return 0
+        if (flags[0] & 0xFF) != on:
+            _write_data(handle, actor + COP_SIREN_FLAG, bytes((on,)))
+        self.cop_audio_actor = actor if on and not self.sync.hosting else 0
+        if self.cop_audio_actor:
+            self._arm(handle, base, COP_REMOTE_AUDIO)
+        return body
+
+    def _complete_cop_arrest(self, handle, base: int, record: int) -> None:
+        event = self.cop_arrest_event
+        self.cop_arrest_event = None
+        if self.sync is None or not self.cop_controls or self._cop_slot_state(handle, record) != "busted":
+            return
+        now = monotonic()
+        self.cop_arrested = True
+        self.cop_notice_until = now + COP_NOTICE_SECONDS
+        self._arm(handle, base, COP_BUSTED_HUD)
+        if self.sync.hosting:
+            self.sync.note(COP_ARREST, SUSPECT_SLOT, send_at=now)
+            event = self.sync.events[-1]
+        else:
+            self.bust_told = True
+        if event is not None:
+            self._display_sync_event(event, now)
+        with self.report.open("a", encoding="utf-8") as file:
+            file.write(json.dumps({"probe": "lan_manual_arrest", "suspect_slot": SUSPECT_SLOT,
+                                   "host": self.sync.hosting, "result": "busted"}) + "\n")
+
+    def _cop_tick(self, handle, base: int, state: int, world: int, phase: int, now: float):
+        race, suspect = self._race_record(handle, base, state, SUSPECT_SLOT)
+        suspect_state = self._cop_slot_state(handle, suspect)
+        client, = read_words(handle, state + 0x70, 1) or (0,)
+        identity, status = (read_words(handle, client + 0x178, 2) if client else None) or (0xFFFFFFFF, 0)
+        if not self.sync.hosting:
+            online = self.sync.last_received is not None and now - self.sync.last_received < SESSION_TIMEOUT
+            self._apply_cop_siren(handle, base, world, online and phase == 5 and self.cop_siren)
+            if self.cop_arrest_event is not None and identity >> 16 == SUSPECT_SLOT:
+                if suspect_state == "busted":
+                    self._complete_cop_arrest(handle, base, suspect)
+                elif suspect_state == "racing":
+                    return LAN_PLAYER_BUSTED, race, (COP_SLOT, SUSPECT_SLOT, 0), None, (
+                        "manual_arrest", SUSPECT_SLOT, race, suspect)
+            return
+
+        key_down = bool(get_key_state(COP_SIREN_KEY) & 0x8000)
+        toggle = key_down and not self.cop_siren_key_down
+        self.cop_siren_key_down = key_down
+        foreground_pid = W.DWORD()
+        window = get_foreground_window()
+        if window:
+            get_window_pid(window, C.byref(foreground_pid))
+        driving = phase == 5 and identity >> 16 == COP_SLOT and status & 0xFFFF == 9
+        _, cop = self._race_record(handle, base, state, COP_SLOT)
+        driving = driving and self._cop_slot_state(handle, cop) == "racing"
+        focused = driving and foreground_pid.value == self.game_pid
+        if toggle and focused:
+            self.cop_siren = not self.cop_siren
+            self.sync.note(COP_SIREN_ON if self.cop_siren else COP_SIREN_OFF, COP_SLOT, send_at=now)
+            self._display_sync_event(self.sync.events[-1], now)
+        cop_body = self._apply_cop_siren(handle, base, world, driving and self.cop_siren)
+        held = focused and bool(get_key_state(COP_ARREST_KEY) & 0x8000)
+        _, suspect_body = self._human_actor(handle, world, SUSPECT_SLOT)
+        step, = read_words(handle, base + SIMULATION_STEP, 1) or (0,)
+        if not (held and self.cop_siren and self.sync.peers and not self.cop_arrested
+                and suspect_state == "racing" and step
+                and self._cop_arrest_range(handle, cop_body, suspect_body)):
+            self.cop_hold = None
+            return
+        start, last = self.cop_hold or (step, step)
+        if not 0 <= step - last <= COP_ARREST_MAX_GAP:
+            start = step
+        self.cop_hold = start, step
+        if step - start >= COP_ARREST_STEPS:
+            return LAN_PLAYER_BUSTED, race, (COP_SLOT, SUSPECT_SLOT, 0), None, (
+                "manual_arrest", SUSPECT_SLOT, race, suspect)
+
+    def _sync_tick(self, handle, base: int, *, on_game_tick: bool = False):
         if self.sync is None:
             return
         state, = read_words(handle, base + GAME_STATE_POINTER, 1) or (0,)
@@ -1001,6 +1177,10 @@ class RaceSetupTrace:
             self.wheel_fx_world = 0
             self.visual_tire_masks = (0,) * 24
             if not world or config != self.sync_config or (phase & 0xFFFF) != 6:
+                self.cop_hold = None
+                self.cop_audio_actor = 0
+                if self.cop_controls and on_game_tick and world and config == self.sync_config:
+                    self._apply_cop_siren(handle, base, world, False)
                 return
 
         playing = phase == 5 or continuing
@@ -1121,8 +1301,10 @@ class RaceSetupTrace:
                                     guest_pursuit=self.paired_pursuit and playing,
                                     captured=world_time, settled=settled)
         if not self.shared_police:
-            notices = [event for event in notices if event[1] in (BUSTED, POLICE_RADIO)]
+            notices = [event for event in notices if event[1] in (BUSTED, POLICE_RADIO, *COP_EVENTS)]
         if previous_stream != self.sync.stream:
+            self.cop_siren = False
+            self.cop_arrest_event = None
             self.tire_state.clear()
             self.puncture_sounds.clear()
             self.projectile_effects.clear()
@@ -1337,6 +1519,15 @@ class RaceSetupTrace:
                         continue
                     applied += 1
         for event in notices:
+            if event[1] in COP_EVENTS:
+                if self.cop_controls and not self.sync.hosting:
+                    if event[1] == COP_ARREST and event[2] == SUSPECT_SLOT and not self.cop_arrested:
+                        self.cop_arrest_event = event
+                        self.bust_told = True
+                    elif event[1] in (COP_SIREN_ON, COP_SIREN_OFF) and event[2] == COP_SLOT:
+                        self.cop_siren = event[1] == COP_SIREN_ON
+                        self._display_sync_event(event, now)
+                continue
             if event[1] == TIRE_PUNCTURE:
                 continue
             if event[1] == POLICE_RADIO:
@@ -1413,8 +1604,10 @@ class RaceSetupTrace:
             with self.report.open("a", encoding="utf-8") as file:
                 file.write(json.dumps({"probe": "lan_sync_active", "applied_poses": applied,
                                        "peer_count": len(self.sync.peers)}) + "\n")
+        cop_action = (self._cop_tick(handle, base, state, world, phase, now)
+                      if self.cop_controls and on_game_tick else None)
         arrest = self._next_remote_arrest(handle, base, state) if playing and action is None else None
-        return action or arrest or seed_action
+        return cop_action or action or arrest or seed_action
 
     @staticmethod
     def _projectile_velocity(handle, body: int):
@@ -2222,6 +2415,8 @@ class RaceSetupTrace:
                         self.remote_projectiles[slot] = native
                     elif kind == "unprojectile":
                         self.remote_projectiles.pop(slot, None)
+                    elif kind == "manual_arrest":
+                        self._complete_cop_arrest(handle, base, detail)
                     elif kind == "radio":
                         clip, planned = detail
                         if planned and context.eax != planned[0][1]:
@@ -2256,7 +2451,7 @@ class RaceSetupTrace:
             return context
 
         if self.sync is not None:
-            action = self._sync_tick(handle, base)
+            action = self._sync_tick(handle, base, on_game_tick=True)
             self._arm(handle, base, LAN_CLIENT_TICK_NEXT)
             if action and not self.observer_ticks and self.hazard_call is None:
                 return self._invoke_hazard(handle, base, address, tid, context, action)
@@ -2331,10 +2526,11 @@ class RaceSetupTrace:
 
     def _player_police_grid(self, handle, state: int) -> dict:
         world, config = (read_words(handle, state + 0x44, 2) if state else None) or (0, 0)
-        actor, = (read_words(handle, world + 0x14, 1)
-                  if world and config == self.cop_grid_config else None) or (0,)
-        skin, = (read_words(handle, actor + 0x1F34, 1) if actor else None) or (None,)
-        return {"slot": 0, "actor_skin": skin, "confirmed": skin == PLAYER_POLICE_SKIN}
+        ready = bool(world and config == self.cop_grid_config)
+        actor, _ = self._human_actor(handle, world, COP_SLOT) if ready else (0, 0)
+        skin, = (read_words(handle, config + 0xF8 + 0x40, 1) if ready else None) or (None,)
+        return {"slot": COP_SLOT, "roster_skin": skin, "actor_ready": bool(actor),
+                "confirmed": bool(actor) and skin == PLAYER_POLICE_SKIN}
 
     def _add_lan_police(self, handle, base: int, config: int, shared_rows: tuple = ()) -> dict:
         race = read_words(handle, config + 0x94, 9)
@@ -2650,6 +2846,7 @@ class RaceSetupTrace:
             self._close_sync()
             return
         if event.code == CREATE_PROCESS:
+            self.game_pid = event.pid
             for offset in PROBES:
                 self._arm(handle, base, offset)
             if self.lan_setup_10s:
@@ -2684,6 +2881,24 @@ class RaceSetupTrace:
             _write_byte(handle, address, original)
             del self.armed[address]
             context.eip = address
+            if name == "cop_busted_hud" and monotonic() < self.cop_notice_until:
+                # Supply the widget's display condition for this callback only.
+                context.eax |= 1
+                context.eip = base + COP_BUSTED_HUD_TEST
+                self._arm(handle, base, COP_BUSTED_HUD)
+                if not self.cop_hud_seen:
+                    self.cop_hud_seen = True
+                    with self.report.open("a", encoding="utf-8") as file:
+                        file.write(json.dumps({"probe": "lan_manual_arrest_hud",
+                                               "suspect_slot": SUSPECT_SLOT}) + "\n")
+            elif name == "cop_remote_audio" and self.cop_audio_actor:
+                channel, = read_words(handle, context.edi + 0xC, 1) or (None,)
+                if channel is not None:
+                    # Preserve the type-3 comparison for other audio candidates.
+                    siren = context.edx == self.cop_audio_actor or context.eflags & 0x40
+                    context.ebx = channel
+                    context.eip = base + (COP_REMOTE_SIREN_PATH if siren else COP_REMOTE_HORN_PATH)
+                    self._arm(handle, base, COP_REMOTE_AUDIO)
             native_ai_branch = name == "ai_grid_entry" and context.esi in self.bot_rows
             if native_ai_branch:
                 context.eip = base + 0x0C8E57
@@ -2749,7 +2964,7 @@ class RaceSetupTrace:
             close(thread)
 
         if (netstats_probe or observer_probe or name == "native_patrol_seed_point"
-                or name.startswith(("police_replica_", "replica_vehicle_render"))):
+                or name.startswith(("police_replica_", "replica_vehicle_render", "cop_"))):
             return
 
         payload = {"probe": name, "rva": f"0x{address - base:X}"}
@@ -2863,7 +3078,9 @@ class RaceSetupTrace:
                                     if (row := read_words(handle, address, 21)) is not None}
             state, = read_words(handle, base + GAME_STATE_POINTER, 1) or (0,)
             if self.cop_grid_config:
-                payload["lan_be_the_cop"] = self._player_police_grid(handle, state)
+                cop_grid = self._player_police_grid(handle, state)
+                payload["lan_be_the_cop"] = cop_grid
+                self.cop_controls = cop_grid["confirmed"]
                 self.cop_grid_config = 0
             sync = self._start_sync(handle, base, state)
             if sync:
@@ -3245,7 +3462,7 @@ def main() -> None:
     parser.add_argument("--native-lan-police", action="store_true",
                         help="enable two police patrols and two reserves in LAN Single Race")
     parser.add_argument("--lan-be-the-cop", action="store_true",
-                        help="try the host's native police skin in a two-driver LAN Single Race")
+                        help="enable the host's police skin, F7 siren and F8 arrest in a two-driver LAN Single Race")
     parser.add_argument("--lan-sync-settings", type=Path,
                         help="INI with the private LAN host address and shared key")
     args = parser.parse_args()

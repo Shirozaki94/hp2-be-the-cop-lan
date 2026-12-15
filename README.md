@@ -6,7 +6,7 @@ The experimental PC 242 LAN base adds native AI racers, civilian traffic, police
 
 The mod runs on Windows against the identified 32-bit PC 242 build. It uses Python 3.10 or later and its standard library. The source checkout requires a local test copy of the game and a separate LAN configuration. See [Testing on two PCs](docs/TESTING.md) for setup, launch and what to capture. See [Implementation and open questions](docs/IMPLEMENTATION.md) for the architecture and remaining investigations.
 
-The experimental [Be the Cop LAN prototype](docs/TESTING.md#be-the-cop-prototype) gives the host's supported car the stock police livery in a two-driver LAN Single Race. This first step covers the drivable car and its appearance on the other PC.
+The experimental [Be the Cop LAN mode](docs/TESTING.md#be-the-cop) gives the host a stock police livery, a siren on F7, and a manual arrest on F8 in a two-driver LAN Single Race. The host validates the arrest and both PCs apply the result through the game's LAN race routine.
 
 | File | Purpose |
 | --- | --- |
