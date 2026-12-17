@@ -84,6 +84,36 @@ PLAYER_POLICE_CARS = frozenset(car for cars in POLICE_BY_CLASS.values() for car 
 COP_SLOT = 0
 SUSPECT_SLOT = 1
 COP_SIGNATURE = b"be-the-cop-controls-v1"
+# LAN host "Race Type" toggle (server config dialog, VA 0x484141-0x4842A5). The stock code adds
+# only text 0x13 "Single Race" (value 0) and text 0x16 "Lap Knockout" (value 1). Accept copies the
+# value to the launch config as the race kind (VA 0x484B43). The LAN race factory (VA 0x5026B0)
+# builds kind 10 with the single-player Quota constructor VA 0x4FB400; text 0x2BD is "Be the Cop".
+RACE_TYPE_ITEM_BLOCK = 0x0841EA      # mov [ebp-0x38], edi: start of the Lap Knockout item block
+RACE_TYPE_ITEM_TEXT = 0x084209       # call 0x580C50 with the item's text id at [esp]
+RACE_TYPE_ITEM_VALUE = 0x084218      # lea ecx, [ebp-0x70] with the item's value at [esp+4]
+RACE_TYPE_ITEMS_ADDED = 0x084288     # mov ecx, [ebx+0x134] after the last stock item
+RACE_TYPE_ITEMS_NEXT = 0x08428E      # push esi
+BE_THE_COP_TEXT = 0x2BD
+BE_THE_COP_RACE_KIND = 10
+BE_THE_COP_MAX_HUMAN_COPS = 2
+# Single-player Be the Cop roster captured on this build (Single Challenge, Be the Cop).
+QUOTA_POLICE_CAR = 7          # Crown Victoria, for the player and the AI police
+QUOTA_PLAYER_SKIN = 15
+QUOTA_HOST_GRID = 8
+QUOTA_AI_POLICE = (10,)       # target design: one AI police car on patrol; grid indices from single player
+# Backup and roadblocks draw on reserve rows (+0x0C = 1). Single player has two at grid 13 and 14.
+QUOTA_AI_RESERVES = (13, 14)
+QUOTA_SPEEDERS = ((40, 17), (37, 17), (9, 21), (11, 21))  # (AI profile +0x34, car +0x3C)
+QUOTA_SPEEDER_GRID = (7, 6, 5, 4)
+QUOTA_OPTION_BC = 43
+# Player police support: VA 0x502A60(type, count) stores counts at VA 0x72CB00 + 4 * type.
+# Single-player Be the Cop calls it for type 8 (roadblock), 7 (helicopter) and 3 (backup);
+# the LAN race never does, so the HUD shows 0. Events in Top Cop.ini use at most 3 of each.
+POLICE_SUPPORT_COUNTS = 0x32CB00
+# A virtual race routine (VA 0x502C20) copies them into the race config at +0x8DC + 4 * type, which
+# the HUD (VA 0x476230) and the race (VA 0x4FEB76, 0x503657) read. The LAN race skips the copy.
+RACE_SUPPORT_COUNTS = 0x8DC
+QUOTA_SUPPORT = {"roadblock": (8, 3), "helicopter": (7, 3), "backup": (3, 3)}
 COP_SIREN_FLAG = 0x62B
 COP_REMOTE_AUDIO = 0x11B2A3
 COP_REMOTE_SIREN_PATH = 0x11B2AC
@@ -240,6 +270,10 @@ VEHICLE_PROBES = {
     WORLD_GRID_BUILD: (b"\x55", "world_grid_build"),
     LAN_SETUP_TIMER: (b"\x8b", "lan_setup_timer"),
     LAN_SERVER_DEFAULTS: (b"\x89", "lan_server_defaults"),
+    RACE_TYPE_ITEMS_ADDED: (b"\x8b", "race_type_items_added"),
+    RACE_TYPE_ITEMS_NEXT: (b"\x56", "race_type_items_rearm"),
+    RACE_TYPE_ITEM_TEXT: (b"\xe8", "race_type_item_text"),
+    RACE_TYPE_ITEM_VALUE: (b"\x8d", "race_type_item_value"),
     TRAFFIC_SPAWN: (b"\xe8", "native_traffic_spawn"),
     TRAFFIC_CREATED: (b"\x8b", "native_traffic_created"),
     POLICE_ROSTER_SPAWN: (b"\xe8", "native_police_spawn_call"),
@@ -350,6 +384,17 @@ def _lan_human_rows(handle, config: int, count: int) -> tuple:
     return rows
 
 
+def _quota_row(grid_index: int, profile: int, car: int, police: bool = False,
+               reserve: bool = False) -> bytes:
+    row = bytearray(0x54)
+    pack_into("<2I", row, 0x08, int(police), int(reserve))
+    pack_into("<I", row, 0x14, grid_index)
+    pack_into("<I", row, 0x34, profile)
+    pack_into("<I", row, 0x3C, car)
+    pack_into("<I", row, 0x44, 1)
+    return bytes(row)
+
+
 def _lan_lineup_random(car_ids: tuple[int, ...], group: bytes) -> Random:
     return Random(group + pack(f"<{len(car_ids)}I", *car_ids))
 
@@ -401,8 +446,11 @@ class RaceSetupTrace:
                  native_lan_traffic: bool = False, native_lan_police: bool = False,
                  lan_setup_10s: bool = False, sync_settings: tuple[str, bytes] | None = None,
                  game_dir: Path | None = None, shared_police: bool = False,
-                 lan_be_the_cop: bool = False):
+                 lan_be_the_cop: bool = False, lan_be_the_cop_menu: bool = False):
         self.report = report
+        self.lan_be_the_cop_menu = lan_be_the_cop_menu
+        self.race_type_injecting = False
+        self.quota_config = 0
         self.armed = {}
         self.native_lan_bot = native_lan_bot
         self.native_lan_traffic = native_lan_traffic
@@ -2524,6 +2572,68 @@ class RaceSetupTrace:
         self.cop_grid_config = config
         return {"status": "assigned", "slot": 0, "car": host_car, "skin": PLAYER_POLICE_SKIN}
 
+    def _setup_lan_quota(self, handle, base: int, config: int) -> dict:
+        """Build a solo-host LAN Be the Cop roster the way the single-player Quota screen does.
+
+        Single-player Be the Cop (captured from the same build): the human row has +0x08 = 1
+        (police), model 7 (Crown Victoria) and skin 15. AI police rows use model 7 with +0x08 = 1.
+        AI speeders are rows with an AI profile at +0x34 and their own car at +0x3C.
+        """
+        race = read_words(handle, config + 0x94, 9)
+        if race is None or race[:2] != (5, BE_THE_COP_RACE_KIND):
+            return {"status": "skipped: expected LAN Be the Cop"}
+        total, cops, humans, opponents = race[5:]
+        host = read_words(handle, config + 0xF8, 21)
+        if humans != 1 or total != 1 or host is None or host[:3] != (1, 0, 0):
+            return {"status": "skipped: needs the local host alone in slot 0",
+                    "total": total, "humans": humans}
+        rows = len(QUOTA_AI_POLICE) + len(QUOTA_AI_RESERVES) + len(QUOTA_SPEEDERS)
+        for slot in range(1, 1 + rows):
+            row = read_words(handle, config + 0xF8 + slot * 0x54, 21)
+            if row is None or row[:3] != (0, 0, 0):
+                return {"status": "skipped: roster slot in use", "slot": slot}
+        host_row = config + 0xF8
+        _write_data(handle, host_row + 0x08, pack("<I", 1))
+        _write_data(handle, host_row + 0x14, pack("<I", QUOTA_HOST_GRID))
+        _write_data(handle, host_row + 0x3C, pack("<2I", QUOTA_POLICE_CAR, QUOTA_PLAYER_SKIN))
+        slot = 1
+        for grid_index in QUOTA_AI_POLICE:
+            _write_data(handle, config + 0xF8 + slot * 0x54, _quota_row(grid_index, 0, QUOTA_POLICE_CAR, police=True))
+            slot += 1
+        for grid_index in QUOTA_AI_RESERVES:
+            _write_data(handle, config + 0xF8 + slot * 0x54,
+                        _quota_row(grid_index, 0, QUOTA_POLICE_CAR, police=True, reserve=True))
+            slot += 1
+        speeders = []
+        for grid_index, (profile, car) in zip(QUOTA_SPEEDER_GRID, QUOTA_SPEEDERS):
+            _write_data(handle, config + 0xF8 + slot * 0x54, _quota_row(grid_index, profile, car))
+            speeders.append(config + 0xF8 + slot * 0x54)
+            slot += 1
+        # A LAN grid sends AI rows to the network branch at 0xC8E72, which builds nothing.
+        # The native-bot probes redirect these rows to the native AI branch at 0xC8E57.
+        self.bot_rows = tuple(speeders)
+        _write_data(handle, config + 0xA8, pack("<I", slot))
+        _write_data(handle, config + 0xAC, pack("<I", len(QUOTA_AI_POLICE) + len(QUOTA_AI_RESERVES)))
+        _write_data(handle, config + 0xB4, pack("<I", len(QUOTA_SPEEDERS)))
+        # Single-player Be the Cop values (captured on this build). +0xBC is 40 in the LAN default.
+        _write_data(handle, config + 0xBC, pack("<I", QUOTA_OPTION_BC))
+        _write_data(handle, config + 0xE8, pack("<I", 1))
+        support = self._set_quota_support(handle, base, config)
+        self.quota_config = config
+        return {"status": "solo host police roster", "support": support, "host_car": QUOTA_POLICE_CAR,
+                "host_skin": QUOTA_PLAYER_SKIN, "ai_police": len(QUOTA_AI_POLICE),
+                "ai_reserves": len(QUOTA_AI_RESERVES),
+                "speeders": [list(pair) for pair in QUOTA_SPEEDERS], "total": slot}
+
+    def _set_quota_support(self, handle, base: int, config: int) -> dict:
+        before = {}
+        for name, (kind, count) in QUOTA_SUPPORT.items():
+            # The HUD and the race read the race config copy (getter VA 0x5356A0), not the global table.
+            for address in (base + POLICE_SUPPORT_COUNTS + 4 * kind, config + RACE_SUPPORT_COUNTS + 4 * kind):
+                before.setdefault(name, []).append((read_words(handle, address, 1) or (None,))[0])
+                _write_data(handle, address, pack("<I", count))
+        return {"before": before, "set": {name: count for name, (_, count) in QUOTA_SUPPORT.items()}}
+
     def _player_police_grid(self, handle, state: int) -> dict:
         world, config = (read_words(handle, state + 0x44, 2) if state else None) or (0, 0)
         ready = bool(world and config == self.cop_grid_config)
@@ -2744,6 +2854,27 @@ class RaceSetupTrace:
         _write_data(handle, base + offset, changed if on else stock)
         require(flush_instruction_cache(handle, base + offset, size))
 
+    def _race_type_menu(self, handle, base: int, name: str, context) -> None:
+        """Replay the stock Lap Knockout item block once with Be the Cop's text and race kind."""
+        if name == "race_type_items_added":
+            if self.race_type_injecting:
+                # Second pass: the third item exists. Continue to the stock selection code.
+                self.race_type_injecting = False
+                self._arm(handle, base, RACE_TYPE_ITEMS_NEXT)
+            else:
+                # The replayed block returns here, so trap this address again for the second pass.
+                self.race_type_injecting = True
+                self._arm(handle, base, RACE_TYPE_ITEM_TEXT)
+                self._arm(handle, base, RACE_TYPE_ITEM_VALUE)
+                self._arm(handle, base, RACE_TYPE_ITEMS_ADDED)
+                context.eip = base + RACE_TYPE_ITEM_BLOCK
+        elif name == "race_type_items_rearm":
+            self._arm(handle, base, RACE_TYPE_ITEMS_ADDED)
+        elif name == "race_type_item_text" and self.race_type_injecting:
+            _write_data(handle, context.esp, pack("<I", BE_THE_COP_TEXT))
+        elif name == "race_type_item_value" and self.race_type_injecting:
+            _write_data(handle, context.esp + 4, pack("<I", BE_THE_COP_RACE_KIND))
+
     def _arm(self, handle, base: int, offset: int) -> None:
         if offset == GRID_COMPLETE:
             probe = (b"\x8a", "grid_complete")
@@ -2852,7 +2983,8 @@ class RaceSetupTrace:
             if self.lan_setup_10s:
                 self._arm(handle, base, LAN_SETUP_TIMER)
                 self._arm(handle, base, LAN_SERVER_DEFAULTS)
-            if self.native_lan_traffic or self.native_lan_bot or self.native_lan_police or self.lan_be_the_cop:
+            if (self.native_lan_traffic or self.native_lan_bot or self.native_lan_police or self.lan_be_the_cop
+                    or self.lan_be_the_cop_menu):
                 self._arm(handle, base, VEHICLE_BUDGET)
             if self.native_lan_bot:
                 self._arm(handle, base, WORLD_GRID_BUILD)
@@ -2861,6 +2993,8 @@ class RaceSetupTrace:
                 self._arm(handle, base, LAN_OBSERVER_DUMMY_ROW)
             if self.native_lan_bot or self.native_lan_police:
                 self._arm(handle, base, LAN_AI_TUNE)
+            if self.lan_be_the_cop_menu:
+                self._arm(handle, base, RACE_TYPE_ITEMS_ADDED)
             return
 
         if event.code != EXCEPTION:
@@ -2955,6 +3089,8 @@ class RaceSetupTrace:
                 received = self.sync.last_received
                 if received is not None and monotonic() - received < SESSION_TIMEOUT:
                     context.eip = base + PROJECTILE_LOCAL_RETURN
+            if name.startswith("race_type_"):
+                self._race_type_menu(handle, base, name, context)
             if netstats_probe:
                 context = self._netstats_context(handle, base, address, event.tid, context)
             elif observer_probe:
@@ -2964,7 +3100,16 @@ class RaceSetupTrace:
             close(thread)
 
         if (netstats_probe or observer_probe or name == "native_patrol_seed_point"
+                or name in ("race_type_item_text", "race_type_item_value", "race_type_items_rearm")
                 or name.startswith(("police_replica_", "replica_vehicle_render", "cop_"))):
+            return
+        if name == "race_type_items_added":
+            if self.race_type_injecting:
+                return
+            with self.report.open("a", encoding="utf-8") as file:
+                file.write(json.dumps({"probe": "lan_race_type_menu", "rva": f"0x{address - base:X}",
+                                       "added": {"text": f"0x{BE_THE_COP_TEXT:X}",
+                                                 "race_kind": BE_THE_COP_RACE_KIND}}) + "\n")
             return
 
         payload = {"probe": name, "rva": f"0x{address - base:X}"}
@@ -3055,12 +3200,16 @@ class RaceSetupTrace:
             if context.edi == 0 and 0 < count <= 24:
                 payload["rows"] = [_grid_row(handle, context.eax + slot * 0x54)
                                    for slot in range(count)]
-            if self.native_lan_traffic or self.native_lan_bot or self.native_lan_police or self.lan_be_the_cop:
+            if (self.native_lan_traffic or self.native_lan_bot or self.native_lan_police or self.lan_be_the_cop
+                    or self.lan_be_the_cop_menu):
                 self._arm(handle, base, GRID_COMPLETE)
-            if self.native_lan_bot:
+            if self.native_lan_bot or (self.lan_be_the_cop_menu and self.bot_rows):
                 for offset in GRID_PROBES:
                     self._arm(handle, base, offset)
         elif name == "grid_complete":
+            if self.quota_config:
+                payload["native_be_the_cop_support"] = self._set_quota_support(handle, base, self.quota_config)
+                self.quota_config = 0
             self.previous_bots = {address: row for address in self.bot_rows
                                   if (row := read_words(handle, address, 21)) is not None}
             self.netstats_bots = {
@@ -3093,7 +3242,8 @@ class RaceSetupTrace:
             self.police_calls_remaining = 0
             self._arm(handle, base, 0x0C8DAA)
             self._arm(handle, base, 0x101240)
-            if self.native_lan_traffic or self.native_lan_bot or self.native_lan_police or self.lan_be_the_cop:
+            if (self.native_lan_traffic or self.native_lan_bot or self.native_lan_police or self.lan_be_the_cop
+                    or self.lan_be_the_cop_menu):
                 self._arm(handle, base, VEHICLE_BUDGET)
             if self.native_lan_bot:
                 self._arm(handle, base, WORLD_GRID_BUILD)
@@ -3132,6 +3282,13 @@ class RaceSetupTrace:
             config = context.ebx
             race = read_words(handle, config + 0x94, 8)
             state = 0
+            if self.lan_be_the_cop_menu:
+                # Compare single-player and LAN Be the Cop: race options +0x94..+0xF4 and the roster.
+                options = read_words(handle, config + 0x94, (0xF8 - 0x94) // 4)
+                if options:
+                    payload["race_options"] = {f"0x{0x94 + 4 * i:X}": word for i, word in enumerate(options)}
+                count = race[5] if race and 0 < race[5] <= 24 else 0
+                payload["roster"] = [read_words(handle, config + 0xF8 + slot * 0x54, 21) for slot in range(count)]
             if race and race[:2] == (5, 0):
                 payload["native_grid_slots"] = race[5]
                 state, = read_words(handle, base + GAME_STATE_POINTER, 1) or (0,)
@@ -3149,6 +3306,15 @@ class RaceSetupTrace:
                 shared = _lan_human_rows(handle, config, race[5])
             if self.lan_be_the_cop and race and race[:2] == (5, 0):
                 payload["lan_be_the_cop"] = self._set_player_police_skin(handle, config, shared)
+            if self.lan_be_the_cop_menu and race and race[:2] == (5, BE_THE_COP_RACE_KIND):
+                quota = self._setup_lan_quota(handle, base, config)
+                payload["native_be_the_cop"] = quota
+                if quota.get("ai_police"):
+                    # Diagnostics: follow each AI police car from construction to pursuit.
+                    self.police_calls_remaining = quota["ai_police"] + quota["ai_reserves"]
+                    for probe in (POLICE_ROSTER_SPAWN, POLICE_PURSUIT_STARTED,
+                                  POLICE_SPAWN_ON_APPROACH, POLICE_SPAWN_AHEAD):
+                        self._arm(handle, base, probe)
             solo_observer = observing and len(shared) == 1
             if self.sync_settings and race and race[:2] == (5, 0):
                 host = read_words(handle, config + 0xF8, 21)
@@ -3463,10 +3629,13 @@ def main() -> None:
                         help="enable two police patrols and two reserves in LAN Single Race")
     parser.add_argument("--lan-be-the-cop", action="store_true",
                         help="enable the host's police skin, F7 siren and F8 arrest in a two-driver LAN Single Race")
+    parser.add_argument("--lan-be-the-cop-menu", action="store_true",
+                        help="add the native Be the Cop race type to the LAN host's Race Type list")
     parser.add_argument("--lan-sync-settings", type=Path,
                         help="INI with the private LAN host address and shared key")
     args = parser.parse_args()
-    if args.quick_race and (args.native_lan_traffic or args.native_lan_police or args.lan_be_the_cop):
+    if args.quick_race and (args.native_lan_traffic or args.native_lan_police or args.lan_be_the_cop
+                            or args.lan_be_the_cop_menu):
         parser.error("LAN options require the multiplayer menu")
     game = args.game.resolve()
     report = args.report
@@ -3489,7 +3658,8 @@ def main() -> None:
                                    "native_lan_bot": args.native_lan_bot,
                                    "native_lan_traffic": args.native_lan_traffic,
                                    "native_lan_police": args.native_lan_police,
-                                   "lan_be_the_cop": args.lan_be_the_cop}) + "\n")
+                                   "lan_be_the_cop": args.lan_be_the_cop,
+                                   "lan_be_the_cop_menu": args.lan_be_the_cop_menu}) + "\n")
         flags = ("+nomovie",)
         if args.quick_race:
             flags += ("-nofrontend", "-track", "0", "-aicars", "1", "-aicops", "0", "-laps", "1")
@@ -3499,7 +3669,8 @@ def main() -> None:
                                                 args.native_lan_traffic, args.native_lan_police,
                                                 lan_setup_10s=not args.quick_race,
                                                 sync_settings=sync_settings, game_dir=game.parent,
-                                                lan_be_the_cop=args.lan_be_the_cop)))
+                                                lan_be_the_cop=args.lan_be_the_cop,
+                                                lan_be_the_cop_menu=args.lan_be_the_cop_menu)))
     except (OSError, ValueError) as error:
         parser.exit(1, f"{error}\n")
 

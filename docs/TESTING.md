@@ -54,3 +54,19 @@ The launch command isolates the two drivers for the first check. The mode can al
 4. Repeat with the guest outside the radius, moving too fast, or after the guest has finished. Check that no arrest is recorded. Release **F8** early in another run and check that the next hold starts from zero.
 
 `grid_complete` should report `roster_skin: 16`, `actor_ready: true`, and `be_the_cop_controls: true` in the LAN Sync details on both PCs. A successful arrest records one `lan_manual_arrest` per PC. `lan_manual_arrest_hud` confirms the native widget's display condition was supplied. Check both screens and the guest's race result in the live test.
+
+## Be the Cop in the LAN Race Type list
+
+This adds the single-player Be the Cop mode (native race kind 10, Quota) to the host's **Race Type** list next to Single Race and Lap Knockout. It is the first step toward the planned mode with up to two human police drivers. It does not combine with `--lan-be-the-cop`, which uses Single Race.
+
+```powershell
+py -3 Mod/trace_hp2_race_setup.py Joc/HP2RampTest.exe --lan-be-the-cop-menu
+```
+
+1. On the host, open the LAN server configuration. **Race Type** should offer Single Race, Lap Knockout and Be the Cop. Select Be the Cop and accept.
+2. Check that the guest's server list shows the race type as Be the Cop.
+3. Start with the host alone, then with both PCs. Record which car each player drives, whether each player is a police car, whether AI speeders appear, and whether tickets, the timer and the results screen work on both screens.
+
+For a host alone in the lobby, the mod rebuilds the roster the way single-player Be the Cop does. The host becomes a police driver in the Crown Victoria with skin 15. One AI police car and four AI speeders join, using the single-player AI profiles and cars. Races with more than one human are not changed yet.
+
+The log should contain `lan_race_type_menu` when the list is built and `race_factory` with `race_type: 10, subtype: 5` when the race starts. `vehicle_budget` reports `native_be_the_cop` with the roster that was written, and `race_options` and `roster` with the values before the change. Keep the `*.crash.jsonl` file if the game stops.
