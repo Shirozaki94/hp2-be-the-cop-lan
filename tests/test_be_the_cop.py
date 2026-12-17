@@ -8,6 +8,7 @@ import ctypes
 import sys
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 from struct import pack, unpack
 from time import sleep
@@ -846,8 +847,22 @@ class QuotaTick(unittest.TestCase):
         self.assertIsNone(self.t._quota_show_action(None, BASE))
         self.t.quota_show_at = 0.0
         self.game.mem.put(BODIES[1] + 0x2D8, 0)
+        self.assertIsNone(self.t._quota_show_action(None, BASE))   # once: the game hides far cars itself
+        self.t.quota_enabled.clear()
+        self.t.quota_show_at = 0.0
         self.t.quota_busted.add(1)                 # a busted speeder stays as the race left it
         self.assertIsNone(self.t._quota_show_action(None, BASE))
+
+    def test_ai_racer_reset_is_held(self):
+        self.end_setup()
+        controller = 0x1C00_0000
+        self.game.mem.put(ACTORS[1] + tr.ACTOR_CONTROLLER, controller)
+        self.game.mem.put(controller + 0x170, ACTORS[1])
+        self.game.mem.put(BASE + tr.RACE_CLOCK, 1234)
+        writes = {}
+        with mock.patch.object(tr, "_write_data", lambda h, a, data: writes.__setitem__(a, data)):
+            self.t._quota_hold_resets(None, BASE, WORLD)
+        self.assertEqual(writes.get(controller + tr.AI_LAST_RESET), (1234).to_bytes(4, "little"))
 
     def test_far_speeder_is_lost(self):
         self.end_setup()

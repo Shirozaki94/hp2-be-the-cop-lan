@@ -81,6 +81,8 @@ Record on both screens: who drives a police car, whether the speeders appear in 
 
 Pursuit loss: start a pursuit, then let the speeder pull more than 250 m ahead (or stop the police car) for 5 seconds. The pursuit ends as an escape (radio: suspect escaped, helicopter leaves) and the log shows `lan_quota_pursuit_lost` with the suspect slot and distance. Re-activating the siren near the speeder starts a new pursuit.
 
+Bust: a busted AI racer stops and leaves the race (log `lan_quota_bust_applied`, then `lan_quota_arrest_applied` with `suspect_after` not `racing`); it does not reset and race on. A racer that crashes or gets stuck stays there. The log starts with `lan_quota_start_positions`.
+
 - Bust an AI speeder on each PC. The other PC should show `Busted #N by #M` and the speeder should stop on both screens. Logs: `quota_bust` on the PC that busted, `lan_quota_bust_applied` on the others.
 - Check that the AI patrol moves on both screens. The host sends its pose and the guest places its copy.
 - With a third player as a human speeder, a police driver holds **F8** for three seconds within 15 m while both cars are at or below 36 km/h. The speeder's PC should show Busted. Logs: `lan_quota_arrest` on the police PC, `lan_quota_arrest_applied` on the speeder's PC.
