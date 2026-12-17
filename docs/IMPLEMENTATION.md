@@ -69,7 +69,7 @@ Two static suspect entries (VA 0x7030B0 and 0x703124, 0x74 bytes each) describe 
 
 ## Busted racers are out; AI racers do not reset
 
-The Quota bust handler (vtable slot 31, VA 0x4FB470) takes (police, suspect, time) but books the arrest on the police car's record only, so an AI racer that was busted reset onto the track and raced on. After it runs, the PC that owns the AI (solo or LAN host) calls the LAN race's busted routine VA 0x503EE0 for the suspect: bust count +0x20 and DNF time +0x374 on the racer record, then VA 0x5006C0 takes the car out of the race, as an eliminated car in Lap Knockout. The race-end call it can make is deferred by the Be the Cop end rule.
+The Quota bust handler (vtable slot 31, VA 0x4FB470) takes (police, suspect, time) but books the arrest on the police car's record only, so an AI racer that was busted reset onto the track and raced on. After it runs (probe at its entry; the arrest is queued and handled on the next client tick), the PC that owns the AI (solo or LAN host) calls the LAN race's busted routine VA 0x503EE0 for the suspect: bust count +0x20 and DNF time +0x374 on the racer record, then VA 0x5006C0 takes the car out of the race, as an eliminated car in Lap Knockout. The race-end call it can make is deferred by the Be the Cop end rule.
 
 AI cars reset themselves in VA 0x4C3B80 / 0x4C3CF0 when (race clock - controller+0x25C) exceeds `Racer.ManualResetTime` (AI tunables at [0x83C024]+0x4C, +0x14A1C; `Racer.ResetSpeedMPH` +0x14A20, `Racer.FastResetDist` +0x14A24). Each client tick writes the race clock to +0x25C of every AI racer's controller, so a crashed or stuck racer stays where it is and can be arrested. AI police keep resetting normally.
 
@@ -78,3 +78,5 @@ The speeders are enabled once at the start (VA 0x4CC920); after that the game hi
 ## Support: 10 of each, icons on LAN
 
 Backup, helicopter and roadblock start at 10 each (`QUOTA_SUPPORT`). The top-left icons are HudStaticArt widgets (`HSA_IND_BACKUP`, `HSA_IND_HELI`, `HSA_IND_ROADBLOCKS` in `pc.view.hud.1p.view`); VA 0x476736 shows them only for a police player outside a network game (`jne` at VA 0x476755 after VA 0x4E49A0). The mod replaces that `jne` with two `nop`s in the running game when it sets the support counts, so the icons show next to the counts on LAN. Nothing is changed on disk.
+
+Solo (`--lan-be-the-cop-menu` without a sync peer) runs the same Be the Cop client tick as LAN (`_quota_tick`): end rule, pursuit escape, busted racers out of the race, AI racers held from resetting.

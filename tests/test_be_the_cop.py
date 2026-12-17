@@ -889,6 +889,13 @@ class QuotaTick(unittest.TestCase):
         self.assertIsNone(self.t._quota_escape_action(None, BASE))
         self.assertNotIn(entry, self.t.quota_far)
 
+    def test_busted_ai_racer_leaves_the_race(self):
+        self.t.quota_eliminate.append((0, 1))
+        routine, native, args, _, completion = self.tick()
+        self.assertEqual((routine, native, args), (tr.LAN_PLAYER_BUSTED, RACE, (0, 1, 0)))
+        self.assertEqual(completion[0], "quota_arrest")
+        self.assertFalse(self.t.quota_eliminate)
+
     def test_arrest_of_the_local_speeder_is_applied(self):
         self.game.mem.put(CLIENT + 0x178, 1 << 16, 9)   # this PC drives the speeder in slot 1
         event = (1, lvs.QUOTA_ARREST, lvs.quota_target(0, 1))

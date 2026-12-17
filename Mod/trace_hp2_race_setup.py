@@ -551,6 +551,7 @@ class RaceSetupTrace:
         self.quota_local_police = None
         self.quota_enabled = set()
         self.quota_start_logged = False
+        self.quota_eliminate = deque()
         self.armed = {}
         self.native_lan_bot = native_lan_bot
         self.native_lan_traffic = native_lan_traffic
@@ -2643,8 +2644,10 @@ class RaceSetupTrace:
             self.quota_patrol_slots = set()  # the host owns the AI patrol; paired pursuit seeds its own
         if self.quota_race and self.sync is None:
             self._arm(handle, base, QUOTA_LAP_CALLBACK)
-            action = (self._quota_end_action(handle, base) or self._quota_escape_action(handle, base)
-                      or self._quota_show_action(handle, base))
+            # Solo: the same Be the Cop tick as on LAN (end rule, escapes, busted racers out, no resets).
+            state, = read_words(handle, base + GAME_STATE_POINTER, 1) or (0,)
+            world, = (read_words(handle, state + 0x44, 1) if state else None) or (0,)
+            action = self._quota_tick(handle, base, state, world, monotonic()) if state else None
             if action is None and self.quota_patrol_slots:
                 action = self._quota_patrol_action(handle, base)
             self._arm(handle, base, LAN_CLIENT_TICK_NEXT)
@@ -3024,6 +3027,13 @@ class RaceSetupTrace:
             self.quota_replaying = True
             return (QUOTA_BUST_HANDLER, race, (police & 0xFFFFFFFF, suspect, 0), None,
                     ("quota_bust", suspect, race, (police, record, self._cop_slot_state(handle, record))))
+        while self.quota_eliminate:
+            # A racer busted on this PC, which owns the AI: take it out of the race (DNF).
+            police, suspect = self.quota_eliminate.popleft()
+            _, record = self._race_record(handle, base, state, suspect)
+            if self._cop_slot_state(handle, record) == "racing":
+                return (LAN_PLAYER_BUSTED, race, (police & 0xFFFFFFFF, suspect, 0), None,
+                        ("quota_arrest", suspect, race, (police, record)))
         if self.quota_arrest_pending:
             police, suspect = self.quota_arrest_pending
             self.quota_arrest_pending = None
@@ -3598,6 +3608,8 @@ class RaceSetupTrace:
                 police, suspect, _ = (unpack("<i", pack("<I", word))[0] for word in quota_bust_args)
                 if 0 <= suspect < 24:
                     self.quota_busted.add(suspect)
+                    if suspect in self.quota_speeder_slots and (self.sync is None or self.sync.hosting):
+                        self.quota_eliminate.append((police, suspect))
                 target = quota_target(police, suspect)
                 payload.update(police_slot=police, suspect_slot=suspect, synced=False)
                 if self.sync is not None and target is not None:
@@ -3775,6 +3787,7 @@ class RaceSetupTrace:
             self.quota_local_police = None
             self.quota_enabled = set()
             self.quota_start_logged = False
+            self.quota_eliminate.clear()
             self._close_sync()
             self._patch(handle, base, ARREST_SCENE, False)
             self.netstats_bots.clear()
