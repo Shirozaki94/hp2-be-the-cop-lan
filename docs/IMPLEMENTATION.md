@@ -80,3 +80,15 @@ The speeders are enabled once at the start (VA 0x4CC920); after that the game hi
 Backup, helicopter and roadblock start at 10 each (`QUOTA_SUPPORT`). The top-left icons are HudStaticArt widgets (`HSA_IND_BACKUP`, `HSA_IND_HELI`, `HSA_IND_ROADBLOCKS` in `pc.view.hud.1p.view`); VA 0x476736 shows them only for a police player outside a network game (`jne` at VA 0x476755 after VA 0x4E49A0). The mod replaces that `jne` with two `nop`s in the running game when it sets the support counts, so the icons show next to the counts on LAN. Nothing is changed on disk.
 
 Solo (`--lan-be-the-cop-menu` without a sync peer) runs the same Be the Cop client tick as LAN (`_quota_tick`): end rule, pursuit escape, busted racers out of the race, AI racers held from resetting.
+
+## Normal start grid
+
+VA 0x41B290 builds the start positions (world+0x2BC, 12 bytes per grid index). When every human row is police (+0x00 and +0x08 set) and there are AI racers, it uses the Hot Pursuit layout: the police at the police spawn points and the racers spread evenly around the whole track (they started up to 1 km apart). The mod clears the human police flags at its entry (probe at VA 0x41B290) and sets them again at its two returns (VA 0x41AFFF, 0x41B14E), so the racers line up on the start grid like a normal race and the police driver starts behind them.
+
+## Lost suspect on the radio
+
+The native escape (VA 0x4AC370) queues speech event 0xC (suspect lost) on the speech manager ([game+0x54], VA 0x524C40, 11 arguments: event, channel, 0, 0, 0, 0, car description, 0, 0, 0, 0; car description from the table at VA 0x662338 keyed by the controller's +0x164) before it ends the pursuit. The mod's escape does the same: the radio call first, then VA 0x4AC6E0.
+
+## Race end: finished racers
+
+The lap probe works out when the LAN lap handler finishes a racer (lap reaching config+0xE4, or the first lap on a point-to-point track) and counts it as finished for the end rule, so the race ends for the police drivers once every racer has finished or been busted.

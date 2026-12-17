@@ -601,6 +601,7 @@ class NativeBeTheCopRoster(unittest.TestCase):
     def build(self, g, **kw):
         with PatchedModule(g), tempfile.TemporaryDirectory() as d:
             t = tr.RaceSetupTrace(Path(d) / "r.jsonl", lan_be_the_cop_menu=True, **kw)
+            t._arm = lambda *a: None
             return t, t._setup_lan_quota(None, BASE, self.CONFIG)
 
     def test_solo_host_roster(self):
@@ -662,6 +663,7 @@ class NativeBeTheCopRoster(unittest.TestCase):
         g.mem.put(network + 8, 4)  # still loading
         with PatchedModule(g), tempfile.TemporaryDirectory() as d:
             t = tr.RaceSetupTrace(Path(d) / "r.jsonl", lan_be_the_cop_menu=True)
+            t._arm = lambda *a: None
             t._setup_lan_quota(None, BASE, self.CONFIG)
             self.assertEqual(t.quota_patrol_slots, {1})
             self.assertEqual(t.quota_racer_slots, (0, 4, 5, 6, 7, 8, 9))
@@ -688,6 +690,7 @@ class NativeBeTheCopRoster(unittest.TestCase):
             with PatchedModule(g), tempfile.TemporaryDirectory() as d:
                 t = tr.RaceSetupTrace(Path(d) / "r.jsonl", lan_be_the_cop_menu=True,
                                       sync_settings=("127.0.0.1", KEY))
+                t._arm = lambda *a: None
                 result = t._setup_lan_quota(None, BASE, self.CONFIG)
             self.assertEqual([d["role"] for d in result["drivers"]], ["police", "police", "speeder"])
             for slot in (0, 1):
@@ -726,6 +729,7 @@ class NativeBeTheCopRoster(unittest.TestCase):
         g.mem.put(self.CONFIG + 0x98, 0)  # Single Race
         with PatchedModule(g), tempfile.TemporaryDirectory() as d:
             t = tr.RaceSetupTrace(Path(d) / "r.jsonl", lan_be_the_cop_menu=True)
+            t._arm = lambda *a: None
             self.assertIn("skipped", t._setup_lan_quota(None, BASE, self.CONFIG)["status"])
         self.assertEqual(self.row(g, 0)[2], 0)
 
@@ -852,6 +856,26 @@ class QuotaTick(unittest.TestCase):
         self.t.quota_show_at = 0.0
         self.t.quota_busted.add(1)                 # a busted speeder stays as the race left it
         self.assertIsNone(self.t._quota_show_action(None, BASE))
+
+    def test_lost_suspect_is_called_on_the_radio_first(self):
+        self.end_setup()
+        self.game.mem.put(STATE + 0x44, WORLD)
+        self.game.mem.put(STATE + 0x54, 0x1F00_0000)
+        self.t.quota_local_police = 0
+        entry, wrapper = BASE + tr.PURSUIT_SUSPECTS[0], 0x1D00_0000
+        self.game.mem.put(entry + 0x2C, wrapper)
+        self.game.mem.put(entry + 0x60, 0)
+        self.game.mem.put(wrapper + 0x170, ACTORS[1])
+        self.game.mem.put(wrapper + 0x164, 5)
+        self.game.mem.put(BASE + tr.SPEECH_CAR_TABLE, 5, 0x40)
+        self.game.mem.put(BASE + tr.SPEECH_CAR_TABLE + 12, 0xFFFFFFFF)
+        self.game.place(1, (400.0, 0.0, 0.0), (30.0, 0.0, 0.0))
+        self.t._quota_escape_action(None, BASE)
+        self.t.quota_far[entry] -= tr.QUOTA_LOSE_SECONDS
+        routine, native, args, _, completion = self.t._quota_escape_action(None, BASE)
+        self.assertEqual((routine, native), (tr.SPEECH_EVENT, 0x1F00_0000))
+        self.assertEqual((args[0], args[6], len(args)), (tr.SPEECH_SUSPECT_LOST, 0x40, 11))
+        self.assertEqual(completion[:3], ("quota_escape_radio", 1, entry))
 
     def test_ai_racer_reset_is_held(self):
         self.end_setup()
