@@ -62,3 +62,7 @@ Target design: the first two players to join are police drivers, with one AI pol
 - Assign the police role by join order in the native LAN roster at VA `0x4E4954`, with at most two human police drivers.
 - Limit native AI police to one unit and fill the remaining grid with AI racers.
 - Synchronize tickets, busts and the time limit through the existing acknowledged event stream.
+
+## Losing a pursuit by distance
+
+Two static suspect entries (VA 0x7030B0 and 0x703124, 0x74 bytes each) describe the active pursuits: +0x2C is the suspect's controller (its +0x170 the actor) and +0x60 the pursuit index (-1 when none). The police manager (static object VA 0x703348, pursuit array at +0x84) ends a pursuit as escaped with `thiscall` VA 0x4AC6E0(entry) (`ret 4`): it calls the pursuit's end at 0x4AEC10, which posts cop event 7 (`CopEventSpeederEscaped`) to every pursuing unit and releases the helicopter, then sets +0x60 to -1. The native game never calls it for a human police driver chasing a racer, so the client tick does: when the local police driver's car is farther than 250 m (`QUOTA_LOSE_DISTANCE`) from a pursued speeder for 5 s (`QUOTA_LOSE_SECONDS`), it calls the routine and logs `lan_quota_pursuit_lost`.

@@ -849,6 +849,31 @@ class QuotaTick(unittest.TestCase):
         self.t.quota_busted.add(1)                 # a busted speeder stays as the race left it
         self.assertIsNone(self.t._quota_show_action(None, BASE))
 
+    def test_far_speeder_is_lost(self):
+        self.end_setup()
+        self.game.mem.put(STATE + 0x44, WORLD)
+        self.t.quota_local_police = 0
+        entry, wrapper = BASE + tr.PURSUIT_SUSPECTS[0], 0x1D00_0000
+        self.game.mem.put(entry + 0x2C, wrapper)
+        self.game.mem.put(entry + 0x60, 0)
+        self.game.mem.put(wrapper + 0x170, ACTORS[1])
+        self.game.place(1, (400.0, 0.0, 0.0), (30.0, 0.0, 0.0))
+        self.assertIsNone(self.t._quota_escape_action(None, BASE))      # far, timer starts
+        self.t.quota_far[entry] -= tr.QUOTA_LOSE_SECONDS
+        routine, native, args, _, completion = self.t._quota_escape_action(None, BASE)
+        self.assertEqual((routine, native, args),
+                         (tr.PURSUIT_ESCAPED, BASE + tr.POLICE_MANAGER_OBJECT, (entry,)))
+        self.assertEqual(completion[:2], ("quota_escape", 1))
+        # Close again: the timer resets.
+        self.game.place(1, (10.0, 0.0, 0.0), (0.0, 0.0, 0.0))
+        self.assertIsNone(self.t._quota_escape_action(None, BASE))
+        self.assertNotIn(entry, self.t.quota_far)
+        # No pursuit: nothing to lose.
+        self.game.mem.put(entry + 0x60, 0xFFFFFFFF)
+        self.game.place(1, (400.0, 0.0, 0.0), (30.0, 0.0, 0.0))
+        self.assertIsNone(self.t._quota_escape_action(None, BASE))
+        self.assertNotIn(entry, self.t.quota_far)
+
     def test_arrest_of_the_local_speeder_is_applied(self):
         self.game.mem.put(CLIENT + 0x178, 1 << 16, 9)   # this PC drives the speeder in slot 1
         event = (1, lvs.QUOTA_ARREST, lvs.quota_target(0, 1))

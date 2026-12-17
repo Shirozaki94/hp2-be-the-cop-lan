@@ -116,6 +116,16 @@ QUOTA_END_ROUTINE = 0x0FD1E0
 QUOTA_LAP_CALLBACK = 0x0FB600
 LAN_LAP_CALLBACK = 0x0FEBC0
 ACTOR_CONTROLLER = 0x1F34     # an actor's AI or human controller; its +0x170 points back to the actor
+# Pursuits: two static suspect entries (VA 0x7030B0, 0x74 bytes each) hold the suspect's controller
+# at +0x2C and the pursuit index at +0x60 (-1 when none). VA 0x4AC6E0 (police manager VA 0x703348,
+# entry) ends a pursuit as escaped: event 7 (CopEventSpeederEscaped) to each police car, helicopter
+# released. As the police driver, a speeder farther than QUOTA_LOSE_DISTANCE for QUOTA_LOSE_SECONDS
+# is lost, the reverse of a racer escaping the police.
+POLICE_MANAGER_OBJECT = 0x303348
+PURSUIT_SUSPECTS = (0x3030B0, 0x303124)
+PURSUIT_ESCAPED = 0x0AC6E0
+QUOTA_LOSE_DISTANCE = 250.0
+QUOTA_LOSE_SECONDS = 5.0
 QUOTA_END_SECONDS = 4
 QUOTA_SPEEDERS = ((40, 17), (37, 17), (9, 21), (11, 21), (10, 9), (39, 9))  # single player: (AI profile, car)
 QUOTA_SPEEDER_PROFILES = tuple(profile for profile, _ in QUOTA_SPEEDERS)
@@ -529,6 +539,8 @@ class RaceSetupTrace:
         self.quota_busted = set()
         self.quota_shown = {}
         self.quota_show_at = 0.0
+        self.quota_far = {}
+        self.quota_local_police = None
         self.armed = {}
         self.native_lan_bot = native_lan_bot
         self.native_lan_traffic = native_lan_traffic
@@ -2572,6 +2584,9 @@ class RaceSetupTrace:
                         shown, = read_words(handle, detail + 0x2D8, 1) or (0,)
                         self._quota_log({"probe": "lan_quota_speeder_shown", "slot": slot,
                                          "shown": shown & 0xFF})
+                    elif kind == "quota_escape":
+                        self._quota_log({"probe": "lan_quota_pursuit_lost", "suspect_slot": slot,
+                                         "distance": detail})
                     elif kind == "quota_end":
                         self._quota_log({"probe": "lan_quota_race_end", "seconds": QUOTA_END_SECONDS})
                     elif kind == "quota_arrest":
@@ -2617,7 +2632,8 @@ class RaceSetupTrace:
             self.quota_patrol_slots = set()  # the host owns the AI patrol; paired pursuit seeds its own
         if self.quota_race and self.sync is None:
             self._arm(handle, base, QUOTA_LAP_CALLBACK)
-            action = self._quota_end_action(handle, base) or self._quota_show_action(handle, base)
+            action = (self._quota_end_action(handle, base) or self._quota_escape_action(handle, base)
+                      or self._quota_show_action(handle, base))
             if action is None and self.quota_patrol_slots:
                 action = self._quota_patrol_action(handle, base)
             self._arm(handle, base, LAN_CLIENT_TICK_NEXT)
@@ -2786,6 +2802,7 @@ class RaceSetupTrace:
         self.quota_racer_slots = (*range(total), *range(slot - len(speeders), slot))
         self.quota_race = True
         self.quota_police_slots = frozenset(d["slot"] for d in drivers if d["role"] == "police")
+        self.quota_local_police = next((d["slot"] for d in drivers if d["role"] == "police" and d["local"]), None)
         self.quota_speeder_humans = frozenset(d["slot"] for d in drivers if d["role"] == "speeder")
         # The host sends the AI patrol's pose and the others place their copy (physical patrols).
         self.police_rows = tuple(config + 0xF8 + s * 0x54 for s in sorted(police_slots))
@@ -2895,6 +2912,46 @@ class RaceSetupTrace:
                 return SET_ACTOR_ENABLED, controller, (1,), None, ("quota_show", slot, controller, body)
         return None
 
+    def _quota_escape_action(self, handle, base: int):
+        """End a pursuit whose speeder has stayed far from the local police driver."""
+        if self.quota_local_police is None:
+            return None
+        state, = read_words(handle, base + GAME_STATE_POINTER, 1) or (0,)
+        world, = (read_words(handle, state + 0x44, 1) if state else None) or (0,)
+        _, cop_body = self._human_actor(handle, world, self.quota_local_police) if world else (0, 0)
+        cop = self._body_point(handle, cop_body)
+        now = monotonic()
+        if cop is None:
+            return None
+        for offset in PURSUIT_SUSPECTS:
+            entry = base + offset
+            suspect, = read_words(handle, entry + 0x2C, 1) or (0,)
+            pursuit, = read_words(handle, entry + 0x60, 1) or (0xFFFFFFFF,)
+            actor, = (read_words(handle, suspect + 0x170, 1) if suspect else None) or (0,)
+            body, slot = (read_words(handle, actor + 0x6E8, 2) if actor else None) or (0, -1)
+            point = self._body_point(handle, body)
+            if not suspect or pursuit == 0xFFFFFFFF or point is None:
+                self.quota_far.pop(entry, None)
+                continue
+            distance = sum((a - b) ** 2 for a, b in zip(cop, point)) ** 0.5
+            if distance <= QUOTA_LOSE_DISTANCE:
+                self.quota_far.pop(entry, None)
+                continue
+            since = self.quota_far.setdefault(entry, now)
+            if now - since >= QUOTA_LOSE_SECONDS:
+                self.quota_far.pop(entry, None)
+                return (PURSUIT_ESCAPED, base + POLICE_MANAGER_OBJECT, (entry,), None,
+                        ("quota_escape", slot, entry, round(distance, 1)))
+        return None
+
+    @staticmethod
+    def _body_point(handle, body: int):
+        position = read_words(handle, body + 0x2A8, 3) if body else None
+        if position is None:
+            return None
+        point = unpack("<3f", pack("<3I", *position))
+        return point if all(isfinite(x) and abs(x) <= 100_000 for x in point) else None
+
     def _quota_end_action(self, handle, base: int):
         """Host: end the race once every speeder has finished or been busted."""
         if self.quota_end_allowed or not self.quota_speeder_slots:
@@ -2921,7 +2978,8 @@ class RaceSetupTrace:
             return None
         self.quota_replaying = False
         self._arm(handle, base, QUOTA_LAP_CALLBACK)
-        end = self._quota_end_action(handle, base) or self._quota_show_action(handle, base)
+        end = (self._quota_end_action(handle, base) or self._quota_escape_action(handle, base)
+               or self._quota_show_action(handle, base))
         if end:
             return end
         if self.quota_bust_queue:
@@ -3674,6 +3732,8 @@ class RaceSetupTrace:
             self.quota_busted.clear()
             self.quota_shown = {}
             self.quota_show_at = 0.0
+            self.quota_far = {}
+            self.quota_local_police = None
             self._close_sync()
             self._patch(handle, base, ARREST_SCENE, False)
             self.netstats_bots.clear()
