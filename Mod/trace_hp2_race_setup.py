@@ -130,6 +130,14 @@ QUOTA_LOSE_SECONDS = 5.0
 # (race clock - controller+0x25C) exceeds Racer.ManualResetTime. Keeping +0x25C at the race clock
 # leaves a crashed or stuck racer where it is, so the police can arrest it.
 AI_LAST_RESET = 0x25C
+# Target triangle: the cop render pass VA 0x4CAAA0(view) walks the AI list and calls vtable slot 56
+# (VA 0x4C0380) only on Quota perps (controller type 5); with its flag set that draws the red triangle
+# above the perp that the viewer's pursuit (police controller [[c+4]+0x10]+c+0xC, +0x2C) is chasing,
+# VA 0x4C03C0(view). Racers are type 0, so the pass skips them. At the pass's epilogue (VA 0x4CAB74,
+# [ebp+8] = view) the mod calls the same draw for the racer the local police driver is chasing.
+MARKER_PASS_END = 0x0CAB74
+MARKER_PASS_NEXT = 0x0CAB75
+PERP_MARKER_DRAW = 0x0C03C0
 QUOTA_END_SECONDS = 4
 QUOTA_SPEEDERS = ((40, 17), (37, 17), (9, 21), (11, 21), (10, 9), (39, 9))  # single player: (AI profile, car)
 QUOTA_SPEEDER_PROFILES = tuple(profile for profile, _ in QUOTA_SPEEDERS)
@@ -319,6 +327,8 @@ VEHICLE_PROBES = {
     QUOTA_BUST_HANDLER: (b"\x55", "quota_bust"),
     QUOTA_BUST_NEXT: (b"\x8b", "quota_bust_rearm"),
     QUOTA_LAP_CALLBACK: (b"\xc2", "quota_lap"),
+    MARKER_PASS_END: (b"\x5f", "quota_marker"),
+    MARKER_PASS_NEXT: (b"\x5e", "quota_marker_rearm"),
     RACE_TYPE_ITEMS_NEXT: (b"\x56", "race_type_items_rearm"),
     RACE_TYPE_ITEM_TEXT: (b"\xe8", "race_type_item_text"),
     RACE_TYPE_ITEM_VALUE: (b"\x8d", "race_type_item_value"),
@@ -547,6 +557,8 @@ class RaceSetupTrace:
         self.quota_local_police = None
         self.quota_enabled = set()
         self.quota_start_logged = False
+        self.quota_marker_target = 0
+        self.quota_marker_calling = False
         self.armed = {}
         self.native_lan_bot = native_lan_bot
         self.native_lan_traffic = native_lan_traffic
@@ -2920,6 +2932,26 @@ class RaceSetupTrace:
                 return SET_ACTOR_ENABLED, controller, (1,), None, ("quota_show", slot, controller, body)
         return None
 
+    def _quota_marker_target(self, handle, world: int) -> int:
+        """The controller of the racer the local police driver is chasing, or 0."""
+        if self.quota_local_police is None or not world:
+            return 0
+        actor, _ = self._human_actor(handle, world, self.quota_local_police)
+        police, = (read_words(handle, actor + ACTOR_CONTROLLER, 1) if actor else None) or (0,)
+        bases, = (read_words(handle, police + 4, 1) if police else None) or (0,)
+        offset, = (read_words(handle, bases + 0x10, 1) if bases else None) or (0,)
+        if not offset or offset > 0x1000:
+            return 0
+        pursuit, = read_words(handle, police + offset + 0xC, 1) or (0,)
+        target, = (read_words(handle, pursuit + 0x2C, 1) if pursuit else None) or (0,)
+        suspect, = (read_words(handle, target + 0x170, 1) if target else None) or (0,)
+        if not suspect:
+            return 0
+        for slot in self.quota_speeder_slots - self.quota_busted:
+            if self._human_actor(handle, world, slot)[0] == suspect:
+                return target
+        return 0
+
     def _quota_hold_resets(self, handle, base: int, world: int) -> None:
         """Keep AI racers from resetting onto the track, and log where everyone starts."""
         if not world or not self.quota_speeder_slots:
@@ -3010,6 +3042,9 @@ class RaceSetupTrace:
         self.quota_replaying = False
         self._arm(handle, base, QUOTA_LAP_CALLBACK)
         self._quota_hold_resets(handle, base, world)
+        self.quota_marker_target = self._quota_marker_target(handle, world)
+        if self.quota_marker_target:
+            self._arm(handle, base, MARKER_PASS_END)
         end = (self._quota_end_action(handle, base) or self._quota_escape_action(handle, base)
                or self._quota_show_action(handle, base))
         if end:
@@ -3546,6 +3581,20 @@ class RaceSetupTrace:
             if name.startswith("race_type_"):
                 self._race_type_menu(handle, base, name, context)
             quota_lap = None
+            if name == "quota_marker":
+                self._arm(handle, base, MARKER_PASS_NEXT)
+                view = read_words(handle, context.ebp + 8, 1)
+                if self.quota_marker_target and not self.quota_marker_calling and view and view[0]:
+                    # Draw the red triangle above the chased racer, then come back to the epilogue.
+                    _write_data(handle, context.esp - 8, pack("<2I", address, view[0]))
+                    context.esp -= 8
+                    context.ecx = self.quota_marker_target
+                    context.eip = base + PERP_MARKER_DRAW
+                    self.quota_marker_calling = True
+            elif name == "quota_marker_rearm":
+                self.quota_marker_calling = False
+                if self.quota_marker_target:
+                    self._arm(handle, base, MARKER_PASS_END)
             if name == "quota_lap" and self.quota_race:
                 quota_lap = read_words(handle, context.esp + 4, 2)
                 if quota_lap and quota_lap[0] in self.quota_speeder_slots:
@@ -3565,7 +3614,8 @@ class RaceSetupTrace:
             close(thread)
 
         if (netstats_probe or observer_probe or name == "native_patrol_seed_point"
-                or name in ("race_type_item_text", "race_type_item_value", "race_type_items_rearm")
+                or name in ("race_type_item_text", "race_type_item_value", "race_type_items_rearm",
+                            "quota_marker", "quota_marker_rearm")
                 or name.startswith(("police_replica_", "replica_vehicle_render", "cop_"))):
             return
         if name == "race_type_items_added":
@@ -3768,6 +3818,8 @@ class RaceSetupTrace:
             self.quota_local_police = None
             self.quota_enabled = set()
             self.quota_start_logged = False
+            self.quota_marker_target = 0
+            self.quota_marker_calling = False
             self._close_sync()
             self._patch(handle, base, ARREST_SCENE, False)
             self.netstats_bots.clear()

@@ -853,6 +853,23 @@ class QuotaTick(unittest.TestCase):
         self.t.quota_busted.add(1)                 # a busted speeder stays as the race left it
         self.assertIsNone(self.t._quota_show_action(None, BASE))
 
+    def test_marker_targets_the_chased_racer(self):
+        self.end_setup()
+        self.t.quota_local_police = 0
+        police, bases, pursuit, target = 0x1E00_0000, 0x1E10_0000, 0x1E20_0000, 0x1E30_0000
+        self.game.mem.put(ACTORS[0] + tr.ACTOR_CONTROLLER, police)
+        self.game.mem.put(police + 4, bases)
+        self.game.mem.put(bases + 0x10, 0x200)
+        self.game.mem.put(police + 0x200 + 0xC, pursuit)
+        self.game.mem.put(pursuit + 0x2C, target)
+        self.game.mem.put(target + 0x170, ACTORS[1])
+        self.assertEqual(self.t._quota_marker_target(None, WORLD), target)
+        self.t.quota_busted.add(1)                 # an arrested racer gets no triangle
+        self.assertEqual(self.t._quota_marker_target(None, WORLD), 0)
+        self.t.quota_busted.clear()
+        self.game.mem.put(pursuit + 0x2C, 0)       # no pursuit target
+        self.assertEqual(self.t._quota_marker_target(None, WORLD), 0)
+
     def test_ai_racer_reset_is_held(self):
         self.end_setup()
         controller = 0x1C00_0000
