@@ -75,7 +75,9 @@ For two PCs, configure `HP2 LAN Sync.ini` on both and launch without `--lan-sync
 py -3 Mod/trace_hp2_race_setup.py Joc/HP2RampTest.exe --lan-be-the-cop-menu
 ```
 
-Record on both screens: who drives a police car, whether the speeders appear in the same places, and whether each police driver can call support and bust a speeder.
+With two police drivers, the race uses the paired-pursuit path of the LAN mod. The host owns the AI patrol and two reserves, the guest owns two reserves, and each PC sends its own pursuit, roadblocks, spikes and helicopter to the other. Police radio plays on both PCs. The race ends four seconds after every speeder has finished or been busted. Until then the host holds back the game's own end, including the time limit.
+
+Record on both screens: who drives a police car, whether the speeders appear in the same places, and whether each police driver can call support and bust a speeder. Check that each player sees the other's pursuit, backup, roadblock and helicopter and hears the radio. Logs: `lan_sync_active` with `police_scope: paired`, `lan_pursuit_hazards_sent`, `lan_pursuit_hazards_received`, `lan_police_radio`, `lan_race_end_check` with `deferred`, and `lan_quota_race_end` on the host.
 
 - Bust an AI speeder on each PC. The other PC should show `Busted #N by #M` and the speeder should stop on both screens. Logs: `quota_bust` on the PC that busted, `lan_quota_bust_applied` on the others.
 - Check that the AI patrol moves on both screens. The host sends its pose and the guest places its copy.

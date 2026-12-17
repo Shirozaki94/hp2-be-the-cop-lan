@@ -707,6 +707,18 @@ class NativeBeTheCopRoster(unittest.TestCase):
         self.assertEqual(rosters[0], rosters[1])
         self.assertEqual(rosters[1], rosters[2])
 
+    def test_two_police_drivers_share_paired_police(self):
+        g = Game(0)
+        self.lan_race(g, total=2, humans=2)
+        g.mem.put(self.CONFIG + 0xF8 + 0x54, 0, 1, 0, 0, 0, 6, *([0] * 9), 8, 0, *([0] * 4))
+        t, result = self.build(g, sync_settings=("127.0.0.1", KEY))
+        self.assertEqual([d["role"] for d in result["drivers"]], ["police", "police"])
+        police = [self.row(g, s) for s in range(2, 7)]
+        self.assertEqual([(r[2], r[3]) for r in police], [(1, 0)] + [(1, 1)] * 4)  # patrol, four reserves
+        self.assertEqual(len(t.police_rows), tr.QUOTA_PAIRED_POLICE)
+        self.assertEqual(t.quota_speeder_slots, frozenset(range(7, 13)))
+        self.assertEqual(g.mem.read_words(None, self.CONFIG + 0xA8, 1), (13,))
+
     def test_other_rosters_untouched(self):
         g = Game(0)
         self.lan_race(g)
@@ -781,6 +793,35 @@ class QuotaTick(unittest.TestCase):
         for _ in range(tr.COP_ARREST_STEPS // 2):
             self.tick()
         self.assertEqual(len(self.host.events), 0)
+
+    def end_setup(self):
+        state_ptr, network = BASE + tr.GAME_STATE_POINTER, 0x1B00_0000
+        self.game.mem.put(state_ptr, STATE)
+        self.game.mem.put(STATE + 0x68, network)
+        self.game.mem.put(network + 8, 5)
+        self.t.quota_speeder_slots = frozenset({1})
+        self.t.quota_end_allowed = False
+
+    def test_race_ends_when_every_speeder_is_done(self):
+        self.end_setup()
+        self.assertIsNone(self.t._quota_end_action(None, BASE))          # speeder 1 still racing
+        self.assertEqual(self.t._quota_still_racing(None, BASE, STATE), (1,))
+        self.game.set_slot(1, "busted")
+        routine, native, args, _, completion = self.t._quota_end_action(None, BASE)
+        self.assertEqual((routine, native, args), (tr.QUOTA_END_ROUTINE, RACE, (tr.QUOTA_END_SECONDS,)))
+        self.assertTrue(self.t.quota_end_allowed)
+        self.assertIsNone(self.t._quota_end_action(None, BASE))          # once only
+
+    def test_finished_speeder_counts_as_done(self):
+        self.end_setup()
+        self.game.set_slot(1, "finished")
+        self.assertIsNotNone(self.t._quota_end_action(None, BASE))
+
+    def test_guest_never_ends_the_race(self):
+        self.end_setup()
+        self.t.sync = self.guest
+        self.game.set_slot(1, "busted")
+        self.assertIsNone(self.t._quota_end_action(None, BASE))
 
     def test_arrest_of_the_local_speeder_is_applied(self):
         self.game.mem.put(CLIENT + 0x178, 1 << 16, 9)   # this PC drives the speeder in slot 1

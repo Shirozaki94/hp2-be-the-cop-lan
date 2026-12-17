@@ -103,6 +103,15 @@ QUOTA_HUMAN_POLICE_GRID = (8, 9)    # first and second police driver
 QUOTA_AI_POLICE = (10,)       # target design: one AI police car on patrol; grid indices from single player
 # Backup and roadblocks draw on reserve rows (+0x0C = 1). Single player has two at grid 13 and 14.
 QUOTA_AI_RESERVES = (13, 14)
+# Two police drivers share the paired-pursuit path: each PC owns alternate police rows and sends
+# its units, roadblocks, spikes and helicopter to the other. The host owns the patrol and two
+# reserves, the guest two reserves, so both can call backup and roadblocks.
+QUOTA_PAIRED_RESERVES = (11, 12, 13, 14)
+QUOTA_PAIRED_POLICE = len(QUOTA_AI_POLICE) + len(QUOTA_PAIRED_RESERVES)
+# The race ends when every speeder has finished or been busted. Until then the host defers any
+# native end (VA 0x4FD219); then it calls the race's end routine (vtable slot 3, VA 0x4FD1E0).
+QUOTA_END_ROUTINE = 0x0FD1E0
+QUOTA_END_SECONDS = 4
 QUOTA_SPEEDERS = ((40, 17), (37, 17), (9, 21), (11, 21), (10, 9), (39, 9))  # single player: (AI profile, car)
 QUOTA_SPEEDER_PROFILES = tuple(profile for profile, _ in QUOTA_SPEEDERS)
 # Race option +0xBC holds the host's class setting: kClass1..kClass5 = 38..42 (enum table at VA 0x6983A0);
@@ -503,6 +512,8 @@ class RaceSetupTrace:
         self.quota_replaying = False
         self.quota_arrest_pending = None
         self.quota_hold = None
+        self.quota_speeder_slots = frozenset()
+        self.quota_end_allowed = False
         self.armed = {}
         self.native_lan_bot = native_lan_bot
         self.native_lan_traffic = native_lan_traffic
@@ -713,7 +724,8 @@ class RaceSetupTrace:
         first_row = self.sync_config + 0xF8
         self.physical_patrols = (self.native_lan_police or self.quota_race) and (bool(hosting) or racing_client)
         self.paired_pursuit = (self.physical_patrols and len(self.sync_cars) == 2
-                               and len(self.previous_police) == PAIRED_POLICE_COUNT)
+                               and len(self.previous_police) == (QUOTA_PAIRED_POLICE if self.quota_race
+                                                                 else PAIRED_POLICE_COUNT))
         if self.paired_pursuit:
             owner = 0 if hosting else 1
             self.local_patrol_slots = {(address - first_row) // 0x54
@@ -735,7 +747,7 @@ class RaceSetupTrace:
         if self.paired_pursuit:
             for entry in POLICE_POOL_SELECTORS:
                 self._arm(handle, base, entry)
-        if self.native_lan_police:
+        if self.native_lan_police or self.quota_race:
             self._arm(handle, base, SPEECH_SAMPLE)
         if self.native_lan_police and self.shared_police:
             self._arm(handle, base, SPIKE_CONTACT)
@@ -1438,7 +1450,7 @@ class RaceSetupTrace:
             if 0 <= local_slot < 24:
                 visual_masks[local_slot] |= self.sync.pending_tires
             self.visual_tire_masks = tuple(visual_masks)
-            if (self.native_lan_police and any(visual_masks)
+            if ((self.native_lan_police or self.quota_race) and any(visual_masks)
                     and base + WHEEL_VISUAL_READY not in self.armed):
                 self._arm(handle, base, WHEEL_VISUAL_ENTRY)
             if self.sync.wheel_effects:
@@ -2541,6 +2553,8 @@ class RaceSetupTrace:
                             action = (LAN_PLAYER_BUSTED, native, (police & 0xFFFFFFFF, slot, 0), None,
                                       ("quota_arrest", slot, native, (police, record)))
                             return self._invoke_hazard(handle, base, address, tid, original, action)
+                    elif kind == "quota_end":
+                        self._quota_log({"probe": "lan_quota_race_end", "seconds": QUOTA_END_SECONDS})
                     elif kind == "quota_arrest":
                         police, record = detail
                         self._quota_log({"probe": "lan_quota_arrest_applied", "police_slot": police,
@@ -2576,13 +2590,20 @@ class RaceSetupTrace:
                                            "camera_switched": context.eax == 1}) + "\n")
                 return original
         if address == base + LAN_CLIENT_TICK_NEXT:
-            if self.sync is not None or self.observer_ticks or self.quota_patrol_slots:
+            if self.sync is not None or self.observer_ticks or self.quota_patrol_slots or self.quota_race:
                 self._arm(handle, base, LAN_CLIENT_TICK)
             return context
 
-        if self.quota_patrol_slots and self.sync is not None and not self.sync.hosting:
-            self.quota_patrol_slots = set()  # the host owns the AI patrol
-        if self.quota_patrol_slots:
+        if self.quota_patrol_slots and self.sync is not None and (not self.sync.hosting or self.paired_pursuit):
+            self.quota_patrol_slots = set()  # the host owns the AI patrol; paired pursuit seeds its own
+        if self.quota_race and self.sync is None:
+            action = self._quota_end_action(handle, base)
+            if action is None and self.quota_patrol_slots:
+                action = self._quota_patrol_action(handle, base)
+            self._arm(handle, base, LAN_CLIENT_TICK_NEXT)
+            if action and self.hazard_call is None and not self.observer_ticks:
+                return self._invoke_hazard(handle, base, address, tid, context, action)
+        elif self.quota_patrol_slots:
             action = self._quota_patrol_action(handle, base)
             self._arm(handle, base, LAN_CLIENT_TICK_NEXT)
             if action and self.hazard_call is None and not self.observer_ticks:
@@ -2685,16 +2706,17 @@ class RaceSetupTrace:
         rows = [read_words(handle, config + 0xF8 + slot * 0x54, 21) for slot in range(total)]
         if any(row is None or row[2] or not (row[0] or row[1]) for row in rows):
             return {"status": "skipped: expected only human drivers", "total": total}
+        reserves = QUOTA_PAIRED_RESERVES if total == 2 else QUOTA_AI_RESERVES
         speeder_count = min(len(QUOTA_SPEEDERS),
-                            NATIVE_LAN_VEHICLE_BUDGET - total - len(QUOTA_AI_POLICE) - len(QUOTA_AI_RESERVES))
-        added = len(QUOTA_AI_POLICE) + len(QUOTA_AI_RESERVES) + speeder_count
+                            NATIVE_LAN_VEHICLE_BUDGET - total - len(QUOTA_AI_POLICE) - len(reserves))
+        added = len(QUOTA_AI_POLICE) + len(reserves) + speeder_count
         for slot in range(total, total + added):
             row = read_words(handle, config + 0xF8 + slot * 0x54, 21)
             if row is None or row[:3] != (0, 0, 0):
                 return {"status": "skipped: roster slot in use", "slot": slot}
         setting, = read_words(handle, config + QUOTA_CLASS_OPTION, 1) or (0,)
         human_cops = min(BE_THE_COP_MAX_HUMAN_COPS, total)
-        ai_police = len(QUOTA_AI_POLICE) + len(QUOTA_AI_RESERVES)
+        ai_police = len(QUOTA_AI_POLICE) + len(reserves)
         police_cars, speeder_cars = _quota_cars(tuple(row[15] for row in rows), setting,
                                                 human_cops + ai_police, speeder_count)
         drivers = []
@@ -2722,9 +2744,11 @@ class RaceSetupTrace:
             _write_data(handle, config + 0xF8 + slot * 0x54, _quota_row(grid_index, 0, next(ai_cars), police=True))
             patrols.add(slot)
             slot += 1
-        for grid_index in QUOTA_AI_RESERVES:
+        police_slots = set(patrols)
+        for grid_index in reserves:
             _write_data(handle, config + 0xF8 + slot * 0x54,
                         _quota_row(grid_index, 0, next(ai_cars), police=True, reserve=True))
+            police_slots.add(slot)
             slot += 1
         speeders = []
         free_grids = [grid for grid in QUOTA_SPEEDER_GRIDS if grid not in human_grids]
@@ -2742,9 +2766,11 @@ class RaceSetupTrace:
         self.quota_police_slots = frozenset(d["slot"] for d in drivers if d["role"] == "police")
         self.quota_speeder_humans = frozenset(d["slot"] for d in drivers if d["role"] == "speeder")
         # The host sends the AI patrol's pose and the others place their copy (physical patrols).
-        self.police_rows = tuple(config + 0xF8 + s * 0x54 for s in sorted(patrols))
+        self.police_rows = tuple(config + 0xF8 + s * 0x54 for s in sorted(police_slots))
+        self.quota_speeder_slots = frozenset((*self.quota_speeder_humans,
+                                              *((a - config - 0xF8) // 0x54 for a in speeders)))
         _write_data(handle, config + 0xA8, pack("<I", slot))
-        _write_data(handle, config + 0xAC, pack("<I", len(QUOTA_AI_POLICE) + len(QUOTA_AI_RESERVES)))
+        _write_data(handle, config + 0xAC, pack("<I", len(QUOTA_AI_POLICE) + len(reserves)))
         _write_data(handle, config + 0xB4, pack("<I", len(speeders)))
         _write_data(handle, config + 0xE8, pack("<I", 1))
         support = self._set_quota_support(handle, base, config)
@@ -2755,7 +2781,7 @@ class RaceSetupTrace:
             self.sync_cars = tuple(read_words(handle, config + 0xF8 + s * 0x54 + 0x3C, 1)[0]
                                    for s in range(total))
         return {"status": "police roster", "drivers": drivers, "support": support,
-                "ai_police": len(QUOTA_AI_POLICE), "ai_reserves": len(QUOTA_AI_RESERVES),
+                "ai_police": len(QUOTA_AI_POLICE), "ai_reserves": len(reserves),
                 "class": _quota_class(setting), "class_setting": setting,
                 "ai_police_cars": police_cars[human_cops:], "speeder_cars": speeder_cars[:len(speeders)],
                 "total": slot}
@@ -2805,6 +2831,32 @@ class RaceSetupTrace:
         elif kind == QUOTA_ARREST and suspect == self._local_lan_slot(handle, state):
             self.quota_arrest_pending = police, suspect
 
+    def _quota_still_racing(self, handle, base: int, state: int) -> tuple[int, ...]:
+        """Speeders (AI or human) that have neither finished nor been busted."""
+        racing = []
+        for slot in sorted(self.quota_speeder_slots):
+            _, record = self._race_record(handle, base, state, slot)
+            if record and self._cop_slot_state(handle, record) == "racing":
+                racing.append(slot)
+        return tuple(racing)
+
+    def _quota_end_action(self, handle, base: int):
+        """Host: end the race once every speeder has finished or been busted."""
+        if self.quota_end_allowed or not self.quota_speeder_slots:
+            return None
+        if self.sync is not None and not self.sync.hosting:
+            return None
+        state, = read_words(handle, base + GAME_STATE_POINTER, 1) or (0,)
+        network, = (read_words(handle, state + 0x68, 1) if state else None) or (0,)
+        phase, = (read_words(handle, network + 8, 1) if network else None) or (0,)
+        race, _ = self._race_record(handle, base, state, 0) if state else (0, 0)
+        if phase & 0xFFFF != 5 or not race or read_words(handle, race, 1) != (base + QUOTA_RACE_VTABLE,):
+            return None
+        if self._quota_still_racing(handle, base, state):
+            return None
+        self.quota_end_allowed = True
+        return QUOTA_END_ROUTINE, race, (QUOTA_END_SECONDS,), None, ("quota_end", UNKNOWN_PLAYER, race, 0)
+
     def _quota_tick(self, handle, base: int, state: int, world: int, now: float):
         """Apply busts from other PCs and run the held-F8 arrest of a human speeder."""
         race, _ = self._race_record(handle, base, state, 0)
@@ -2813,6 +2865,9 @@ class RaceSetupTrace:
         if self.hazard_call is not None:
             return None
         self.quota_replaying = False
+        end = self._quota_end_action(handle, base)
+        if end:
+            return end
         if self.quota_bust_queue:
             police, suspect = self.quota_bust_queue.popleft()
             _, record = self._race_record(handle, base, state, suspect)
@@ -3314,7 +3369,13 @@ class RaceSetupTrace:
                 self._arm(handle, base, PLACE_ROADBLOCK_CAR)
             elif name == "police_replica_enable_return":
                 self._arm(handle, base, SET_ACTOR_ENABLED)
-            if name == "lan_race_end_check":
+            if name == "lan_race_end_check" and self.quota_race:
+                pending_finish = () if self.quota_end_allowed else (
+                    self._quota_still_racing(handle, base, context.ecx) or (UNKNOWN_PLAYER,))
+                if pending_finish:
+                    self._arm(handle, base, LAN_RACE_END_RETURN)
+                    context.eip = base + LAN_RACE_END_RETURN
+            elif name == "lan_race_end_check":
                 pending_finish = self._pending_lan_finish(handle, base, context.ecx, context.edi)
                 if pending_finish:
                     self._arm(handle, base, LAN_RACE_END_RETURN)
@@ -3476,6 +3537,8 @@ class RaceSetupTrace:
                 payload["native_be_the_cop_support"] = self._set_quota_support(handle, base, self.quota_config)
                 self.quota_config = 0
                 self._arm(handle, base, QUOTA_BUST_HANDLER)
+                self._arm(handle, base, LAN_RACE_END_CHECK)
+                self._arm(handle, base, LAN_CLIENT_TICK)
                 if self.quota_patrol_slots:
                     self.patrol_seed_points = {}
                     self.patrol_seed_at = 0.0
@@ -3533,6 +3596,8 @@ class RaceSetupTrace:
             self.quota_replaying = False
             self.quota_arrest_pending = None
             self.quota_hold = None
+            self.quota_speeder_slots = frozenset()
+            self.quota_end_allowed = False
             self._close_sync()
             self._patch(handle, base, ARREST_SCENE, False)
             self.netstats_bots.clear()
