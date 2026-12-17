@@ -26,6 +26,7 @@ RACE_EVENTS = 7
 GUEST_RADIO = 8
 GUEST_RADIO_ACK = 9
 GUEST_PURSUIT = 10
+GUEST_COP_EVENT = 11
 RADIO_LEAD = 0.085
 PURSUIT = 1
 BUSTED = 2
@@ -41,6 +42,10 @@ COP_SIREN_ON = 12
 COP_SIREN_OFF = 13
 COP_ARREST = 14
 COP_EVENTS = (COP_SIREN_ON, COP_SIREN_OFF, COP_ARREST)
+# Be the Cop race type. The target byte carries (police slot + 1) * 24 + suspect slot.
+QUOTA_BUST = 15       # a police car busted an AI speeder (native Quota handler)
+QUOTA_ARREST = 16     # a police driver arrested a human speeder (held F8)
+QUOTA_EVENTS = (QUOTA_BUST, QUOTA_ARREST)
 RADIO_BANK_COUNT = 450
 RADIO_MAX_AGE_MS = 700
 PROJECTILE_EVENTS = (PROJECTILE_LAUNCH, PROJECTILE_IMPACT)
@@ -58,7 +63,21 @@ EVENT_LABELS = {
     COP_SIREN_ON: "Siren on",
     COP_SIREN_OFF: "Siren off",
     COP_ARREST: "Busted",
+    QUOTA_BUST: "Busted",
+    QUOTA_ARREST: "Busted",
 }
+
+
+def quota_target(police: int, suspect: int) -> int | None:
+    """Pack a police slot (-1 for none) and a suspect slot into an event target byte."""
+    if not -1 <= police <= 8 or not 0 <= suspect < 24:
+        return None
+    return (police + 1) * 24 + suspect
+
+
+def quota_slots(target: int) -> tuple[int, int]:
+    police, suspect = divmod(target, 24)
+    return police - 1, suspect
 RACER = 1
 POLICE = 2
 TRAFFIC = 3
@@ -240,6 +259,10 @@ def _decode_snapshot(body: bytes) -> tuple[list, list] | None:
             if not isfinite(values[-2]) or values[-2] < 0:
                 return None
             notices.append((number, kind, player, *values))
+        elif kind in QUOTA_EVENTS:
+            if quota_target(*quota_slots(player)) != player:
+                return None
+            notices.append((number, kind, player))
         else:
             if player not in (*range(8), UNKNOWN_PLAYER):
                 return None
@@ -438,6 +461,8 @@ class LanVehicleSync:
         self.event_duplicates = 0
         self.pending_busted = None
         self.guest_reported = set()
+        self.pending_cop_events = set()   # guest: (kind, target) not yet seen from the host
+        self.cop_events_seen = set()      # host: (kind, target) already announced
         self.socket = socket(AF_INET, SOCK_DGRAM)
         try:
             self.socket.bind(self.host if hosting else ("", 0))
@@ -459,6 +484,20 @@ class LanVehicleSync:
         elif kind == BUSTED and 0 <= player < 8:
             self.pending_busted = player
             self.last_send = float("-inf")
+
+    def report_cop_event(self, kind: int, target: int, now: float):
+        """Announce a Be the Cop event. The host returns the new event; a guest sends it to the host."""
+        if kind not in QUOTA_EVENTS or not 0 <= target < UNKNOWN_PLAYER:
+            return None
+        if self.hosting:
+            if (kind, target) in self.cop_events_seen:
+                return None
+            self.cop_events_seen.add((kind, target))
+            self.note(kind, target, send_at=now)
+            return self.events[-1]
+        self.pending_cop_events.add((kind, target))
+        self.last_send = float("-inf")
+        return None
 
     def note_timed(self, kind: int, target: int, values, now: float) -> None:
         if self.hosting:
@@ -717,6 +756,8 @@ class LanVehicleSync:
                 self.tire_masks[slot] |= event[3]
             elif kind == BUSTED and slot == self.pending_busted:
                 self.pending_busted = None
+            elif kind in QUOTA_EVENTS:
+                self.pending_cop_events.discard((kind, slot))
         self.last_send = float("-inf")
         return fresh
 
@@ -814,6 +855,13 @@ class LanVehicleSync:
                     event = self._accept_guest_radio(address, nonce, ping, body, now)
                     if event is not None:
                         fresh.append(event)
+                elif opcode == GUEST_COP_EVENT and len(body) == STREAM_ID.size + 2:
+                    kind, target = body[-2:]
+                    peer = self.peers.get(address)
+                    if (peer and peer[0] == nonce and STREAM_ID.unpack_from(body)[0] == self.stream):
+                        event = self.report_cop_event(kind, target, now)
+                        if event is not None:
+                            fresh.append(event)
                 elif opcode == GUEST_BUSTED and len(body) == STREAM_ID.size + 1:
                     slot = body[-1]
                     peer = self.peers.get(address)
@@ -884,6 +932,7 @@ class LanVehicleSync:
                     fresh.clear()
                     self.pending_tires = 0
                     self.pending_busted = None
+                    self.pending_cop_events.clear()
                     self.clock_samples.clear()
                     self.guest_radio_pending.clear()
                 self.stream = stream
@@ -918,6 +967,10 @@ class LanVehicleSync:
             if self.stream and self.pending_busted is not None:
                 payload = STREAM_ID.pack(self.stream) + bytes((self.pending_busted,))
                 self._send(GUEST_BUSTED, self.nonce, 0, payload, self.host)
+            if self.stream:
+                for kind, target in sorted(self.pending_cop_events):
+                    payload = STREAM_ID.pack(self.stream) + bytes((kind, target))
+                    self._send(GUEST_COP_EVENT, self.nonce, 0, payload, self.host)
         self._send_guest_radio(now)
         if guest_pursuit:
             self._send_guest_pursuit(now, read_actors, captured, settled)

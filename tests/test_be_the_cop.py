@@ -238,6 +238,39 @@ class SyncLayer(unittest.TestCase):
         self.assertEqual(len(dropped), 3)
         self.assertEqual([(e[1], e[2]) for e in got], [(lvs.COP_ARREST, 1)])
 
+    def test_quota_target_round_trip(self):
+        for police in range(-1, 9):
+            for suspect in range(24):
+                target = lvs.quota_target(police, suspect)
+                self.assertLess(target, lvs.UNKNOWN_PLAYER)
+                self.assertEqual(lvs.quota_slots(target), (police, suspect))
+        self.assertIsNone(lvs.quota_target(9, 0))
+        self.assertIsNone(lvs.quota_target(0, 24))
+
+    def test_guest_bust_reaches_everyone_once(self):
+        host, guest = self.connect()
+        pump(host, guest, 10)
+        target = lvs.quota_target(1, 6)     # guest police car busted the speeder in slot 6
+        self.assertIsNone(guest.report_cop_event(lvs.QUOTA_BUST, target, 101.0))
+        guest.report_cop_event(lvs.QUOTA_BUST, target, 101.0)  # reported twice by the guest
+        host_got, guest_got = [], []
+        pump(host, guest, 20, host_events=host_got, guest_events=guest_got)
+        self.assertEqual([(e[1], e[2]) for e in host_got], [(lvs.QUOTA_BUST, target)])
+        self.assertEqual([(e[1], e[2]) for e in guest_got], [(lvs.QUOTA_BUST, target)])
+        self.assertFalse(guest.pending_cop_events)
+        # The host's own report of the same bust is not announced again.
+        self.assertIsNone(host.report_cop_event(lvs.QUOTA_BUST, target, 102.0))
+
+    def test_host_arrest_reaches_guest(self):
+        host, guest = self.connect()
+        pump(host, guest, 10)
+        target = lvs.quota_target(0, 2)
+        event = host.report_cop_event(lvs.QUOTA_ARREST, target, 101.0)
+        self.assertEqual(event[1:3], (lvs.QUOTA_ARREST, target))
+        got = []
+        pump(host, guest, 15, guest_events=got)
+        self.assertEqual([(e[1], e[2]) for e in got], [(lvs.QUOTA_ARREST, target)])
+
     def test_mode_mismatch_blocks_session(self):
         host, guest = self.connect(cop_track=True, guest_cop_track=False)
         pump(host, guest, 15)
@@ -569,7 +602,7 @@ class NativeBeTheCopRoster(unittest.TestCase):
         with PatchedModule(g), tempfile.TemporaryDirectory() as d:
             t = tr.RaceSetupTrace(Path(d) / "r.jsonl", lan_be_the_cop_menu=True)
             result = t._setup_lan_quota(None, BASE, self.CONFIG)
-        self.assertEqual(result["status"], "solo host police roster")
+        self.assertEqual(result["status"], "police roster")
         host = self.row(g, 0)
         self.assertEqual((host[0], host[2], host[5], host[15], host[16]), (1, 1, 8, 7, 15))
         cop = self.row(g, 1)
@@ -592,15 +625,143 @@ class NativeBeTheCopRoster(unittest.TestCase):
         # Speeders are registered for the native AI branch redirect.
         self.assertEqual(t.bot_rows, tuple(self.CONFIG + 0xF8 + s * 0x54 for s in range(4, 8)))
 
+    def test_patrol_start_waits_for_race_and_stops_after(self):
+        g = Game(0)
+        self.lan_race(g)
+        state, world, network = 0x1A10_0000, 0x1A20_0000, 0x1A30_0000
+        g.mem.put(BASE + tr.GAME_STATE_POINTER, state)
+        g.mem.put(state + 0x44, world, self.CONFIG)
+        g.mem.put(state + 0x68, network)
+        g.mem.put(network + 8, 4)  # still loading
+        with PatchedModule(g), tempfile.TemporaryDirectory() as d:
+            t = tr.RaceSetupTrace(Path(d) / "r.jsonl", lan_be_the_cop_menu=True)
+            t._setup_lan_quota(None, BASE, self.CONFIG)
+            self.assertEqual(t.quota_patrol_slots, {1})
+            self.assertEqual(t.quota_racer_slots, (0, 4, 5, 6, 7))
+            self.assertIsNone(t._quota_patrol_action(None, BASE))
+            self.assertEqual(t.quota_patrol_slots, {1})
+            t.patrol_seed_points[1] = None   # started (or already deployed by the game)
+            g.mem.put(network + 8, 5)
+            self.assertIsNone(t._quota_patrol_action(None, BASE))
+            self.assertEqual(t.quota_patrol_slots, set())
+
+    def three_humans(self, g, local_slot):
+        """Host, then two guests in join order, seen from the PC driving local_slot."""
+        self.lan_race(g, total=3, humans=3)
+        for slot, (car, grid) in enumerate(((15, 7), (8, 6), (3, 5))):
+            local = slot == local_slot
+            g.mem.put(self.CONFIG + 0xF8 + slot * 0x54, int(local), int(not local), 0, 0, 0, grid,
+                      *([0] * 9), car, 0, *([0] * 4))
+
+    def test_first_two_humans_police_on_every_pc(self):
+        rosters = {}
+        for local_slot in (0, 1, 2):
+            g = Game(local_slot)
+            self.three_humans(g, local_slot)
+            with PatchedModule(g), tempfile.TemporaryDirectory() as d:
+                t = tr.RaceSetupTrace(Path(d) / "r.jsonl", lan_be_the_cop_menu=True,
+                                      sync_settings=("127.0.0.1", KEY))
+                result = t._setup_lan_quota(None, BASE, self.CONFIG)
+            self.assertEqual([d["role"] for d in result["drivers"]], ["police", "police", "speeder"])
+            for slot in (0, 1):
+                row = self.row(g, slot)
+                # Only the local police driver takes the police constructor; a remote one stays networked.
+                self.assertEqual(row[2], int(slot == local_slot))
+                self.assertEqual((row[15], row[16]), (7, 15))
+            self.assertEqual((self.row(g, 2)[2], self.row(g, 2)[15]), (0, 3))
+            # AI police, then speeders on grid places the human racer does not use.
+            speeders = [self.row(g, s) for s in range(6, 10)]
+            self.assertNotIn(5, [r[5] for r in speeders])
+            self.assertEqual(t.sync_cars, (7, 7, 3))
+            self.assertEqual(t.quota_racer_slots, (0, 1, 2, 6, 7, 8, 9))
+            rosters[local_slot] = [tuple(v for i, v in enumerate(self.row(g, s)) if i not in (0, 1, 2))
+                                   for s in range(10)]
+        # Apart from the local/remote flags, every PC builds the same roster.
+        self.assertEqual(rosters[0], rosters[1])
+        self.assertEqual(rosters[1], rosters[2])
+
     def test_other_rosters_untouched(self):
         g = Game(0)
-        self.lan_race(g, total=2, humans=2)
+        self.lan_race(g)
+        g.mem.put(self.CONFIG + 0x98, 0)  # Single Race
         with PatchedModule(g), tempfile.TemporaryDirectory() as d:
             t = tr.RaceSetupTrace(Path(d) / "r.jsonl", lan_be_the_cop_menu=True)
             self.assertIn("skipped", t._setup_lan_quota(None, BASE, self.CONFIG)["status"])
-            g.mem.put(self.CONFIG + 0x98, 0)  # Single Race
-            self.assertIn("skipped", t._setup_lan_quota(None, BASE, self.CONFIG)["status"])
         self.assertEqual(self.row(g, 0)[2], 0)
+
+
+
+class QuotaTick(unittest.TestCase):
+    """Two-PC Be the Cop on one PC: slot 0 drives police, slot 1 is a human speeder."""
+
+    def setUp(self):
+        self.game = Game(local_slot=0)
+        self.game.mem.put(RACE, BASE + tr.QUOTA_RACE_VTABLE)
+        self.patch = PatchedModule(self.game)
+        self.patch.__enter__()
+        self.dir = tempfile.TemporaryDirectory()
+        self.t = tr.RaceSetupTrace(Path(self.dir.name) / "r.jsonl", lan_be_the_cop_menu=True)
+        self.t.game_pid = 4242
+        self.t.quota_race = True
+        self.t.quota_police_slots = frozenset({0})
+        self.t.quota_speeder_humans = frozenset({1})
+        self.host, self.guest = pair()
+        self.t.sync = self.host
+        pump(self.host, self.guest, 8)
+
+    def tearDown(self):
+        self.patch.__exit__()
+        self.host.close()
+        self.guest.close()
+        self.dir.cleanup()
+
+    def tick(self):
+        result = self.t._quota_tick(None, BASE, STATE, WORLD, 200.0)
+        self.game.advance()
+        return result
+
+    def test_remote_bust_is_replayed_through_the_native_handler(self):
+        event = (1, lvs.QUOTA_BUST, lvs.quota_target(1, 5))
+        self.t._accept_quota_event(None, BASE, STATE, event, 200.0)
+        self.t._accept_quota_event(None, BASE, STATE, event, 200.0)   # duplicate delivery
+        routine, native, args, _, completion = self.tick()
+        self.assertEqual((routine, native, args), (tr.QUOTA_BUST_HANDLER, RACE, (1, 5, 0)))
+        self.assertEqual(completion[0], "quota_bust")
+        self.assertTrue(self.t.quota_replaying)
+        self.assertIsNone(self.tick())   # queued once only
+
+    def test_held_f8_arrests_a_slow_human_speeder_in_range(self):
+        self.game.keys.add(tr.COP_ARREST_KEY)
+        for _ in range(tr.COP_ARREST_STEPS + 1):
+            self.assertIsNone(self.tick())
+        target = lvs.quota_target(0, 1)
+        self.assertEqual([e[1:3] for e in self.host.events], [(lvs.QUOTA_ARREST, target)])
+        for _ in range(tr.COP_ARREST_STEPS + 1):   # no second arrest of the same speeder
+            self.tick()
+        self.assertEqual(len(self.host.events), 1)
+
+    def test_no_arrest_when_too_fast_or_released(self):
+        self.game.keys.add(tr.COP_ARREST_KEY)
+        self.game.place(1, (0.0, 0.0, 0.0), (20.0, 0.0, 0.0))
+        for _ in range(tr.COP_ARREST_STEPS + 1):
+            self.tick()
+        self.game.place(1, (0.0, 0.0, 0.0), (0.0, 0.0, 0.0))
+        for _ in range(tr.COP_ARREST_STEPS // 2):
+            self.tick()
+        self.game.keys.discard(tr.COP_ARREST_KEY)
+        self.tick()
+        self.game.keys.add(tr.COP_ARREST_KEY)
+        for _ in range(tr.COP_ARREST_STEPS // 2):
+            self.tick()
+        self.assertEqual(len(self.host.events), 0)
+
+    def test_arrest_of_the_local_speeder_is_applied(self):
+        self.game.mem.put(CLIENT + 0x178, 1 << 16, 9)   # this PC drives the speeder in slot 1
+        event = (1, lvs.QUOTA_ARREST, lvs.quota_target(0, 1))
+        self.t._accept_quota_event(None, BASE, STATE, event, 200.0)
+        routine, native, args, _, completion = self.tick()
+        self.assertEqual((routine, native, args), (tr.LAN_PLAYER_BUSTED, RACE, (0, 1, 0)))
+        self.assertEqual(completion[0], "quota_arrest")
 
 
 if __name__ == "__main__":
