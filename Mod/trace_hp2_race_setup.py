@@ -153,7 +153,11 @@ POLICE_SUPPORT_COUNTS = 0x32CB00
 # A virtual race routine (VA 0x502C20) copies them into the race config at +0x8DC + 4 * type, which
 # the HUD (VA 0x476230) and the race (VA 0x4FEB76, 0x503657) read. The LAN race skips the copy.
 RACE_SUPPORT_COUNTS = 0x8DC
-QUOTA_SUPPORT = {"roadblock": (8, 3), "helicopter": (7, 3), "backup": (3, 3)}
+QUOTA_SUPPORT = {"roadblock": (8, 10), "helicopter": (7, 10), "backup": (3, 10)}
+# HudStaticArt VA 0x476660 shows the backup/helicopter/roadblock icons (top left) only for a police
+# player when no network game runs (VA 0x4E49A0 == 0): `jne` at VA 0x476755 hides them on LAN.
+SUPPORT_ICONS_LAN_CHECK = 0x076755
+SUPPORT_ICONS_ORIGINAL = b"\x75\x11"
 COP_SIREN_FLAG = 0x62B
 COP_REMOTE_AUDIO = 0x11B2A3
 COP_REMOTE_SIREN_PATH = 0x11B2AC
@@ -3076,6 +3080,9 @@ class RaceSetupTrace:
             for address in (base + POLICE_SUPPORT_COUNTS + 4 * kind, config + RACE_SUPPORT_COUNTS + 4 * kind):
                 before.setdefault(name, []).append((read_words(handle, address, 1) or (None,))[0])
                 _write_data(handle, address, pack("<I", count))
+        icons = C.create_string_buffer(2)
+        if read_process(handle, base + SUPPORT_ICONS_LAN_CHECK, icons, 2, None) and icons.raw == SUPPORT_ICONS_ORIGINAL:
+            _write_data(handle, base + SUPPORT_ICONS_LAN_CHECK, b"\x90\x90")
         return {"before": before, "set": {name: count for name, (_, count) in QUOTA_SUPPORT.items()}}
 
     def _player_police_grid(self, handle, state: int) -> dict:

@@ -628,10 +628,10 @@ class NativeBeTheCopRoster(unittest.TestCase):
         self.assertEqual(g.mem.read_words(None, self.CONFIG + 0xE8, 1), (1,))
         self.assertEqual(g.mem.read_words(None, self.CONFIG + tr.QUOTA_CLASS_OPTION, 1), (40,))  # kept
         support = BASE + tr.POLICE_SUPPORT_COUNTS
-        self.assertEqual(g.mem.read_words(None, support + 4 * 3, 1), (3,))   # backup
-        self.assertEqual(g.mem.read_words(None, support + 4 * 7, 2), (3, 3))  # helicopter, roadblock
+        self.assertEqual(g.mem.read_words(None, support + 4 * 3, 1), (10,))   # backup
+        self.assertEqual(g.mem.read_words(None, support + 4 * 7, 2), (10, 10))  # helicopter, roadblock
         copy = self.CONFIG + tr.RACE_SUPPORT_COUNTS
-        self.assertEqual([g.mem.read_words(None, copy + 4 * k, 1)[0] for k in (3, 7, 8)], [3, 3, 3])
+        self.assertEqual([g.mem.read_words(None, copy + 4 * k, 1)[0] for k in (3, 7, 8)], [10, 10, 10])
         self.assertEqual(self.row(g, 10), (0,) * 21)
         # Speeders are registered for the native AI branch redirect.
         self.assertEqual(t.bot_rows, tuple(self.CONFIG + 0xF8 + s * 0x54 for s in range(4, 10)))

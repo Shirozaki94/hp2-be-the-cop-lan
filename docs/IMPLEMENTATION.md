@@ -74,3 +74,7 @@ The Quota bust handler (vtable slot 31, VA 0x4FB470) takes (police, suspect, tim
 AI cars reset themselves in VA 0x4C3B80 / 0x4C3CF0 when (race clock - controller+0x25C) exceeds `Racer.ManualResetTime` (AI tunables at [0x83C024]+0x4C, +0x14A1C; `Racer.ResetSpeedMPH` +0x14A20, `Racer.FastResetDist` +0x14A24). Each client tick writes the race clock to +0x25C of every AI racer's controller, so a crashed or stuck racer stays where it is and can be arrested. AI police keep resetting normally.
 
 The speeders are enabled once at the start (VA 0x4CC920); after that the game hides and shows far cars itself. The first tick logs `lan_quota_start_positions` (police driver and racers).
+
+## Support: 10 of each, icons on LAN
+
+Backup, helicopter and roadblock start at 10 each (`QUOTA_SUPPORT`). The top-left icons are HudStaticArt widgets (`HSA_IND_BACKUP`, `HSA_IND_HELI`, `HSA_IND_ROADBLOCKS` in `pc.view.hud.1p.view`); VA 0x476736 shows them only for a police player outside a network game (`jne` at VA 0x476755 after VA 0x4E49A0). The mod replaces that `jne` with two `nop`s in the running game when it sets the support counts, so the icons show next to the counts on LAN. Nothing is changed on disk.
