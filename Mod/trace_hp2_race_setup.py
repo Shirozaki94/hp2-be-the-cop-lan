@@ -111,6 +111,11 @@ QUOTA_PAIRED_POLICE = len(QUOTA_AI_POLICE) + len(QUOTA_PAIRED_RESERVES)
 # The race ends when every speeder has finished or been busted. Until then the host defers any
 # native end (VA 0x4FD219); then it calls the race's end routine (vtable slot 3, VA 0x4FD1E0).
 QUOTA_END_ROUTINE = 0x0FD1E0
+# Race vtable slot 30 counts a completed lap (slot, lap, time). The Quota race leaves it empty
+# (VA 0x4FB600, RET 0xC), so racers never finish; speeders use the Single Race one (VA 0x4FEBC0).
+QUOTA_LAP_CALLBACK = 0x0FB600
+LAN_LAP_CALLBACK = 0x0FEBC0
+ACTOR_CONTROLLER = 0x1F34     # an actor's AI or human controller; its +0x170 points back to the actor
 QUOTA_END_SECONDS = 4
 QUOTA_SPEEDERS = ((40, 17), (37, 17), (9, 21), (11, 21), (10, 9), (39, 9))  # single player: (AI profile, car)
 QUOTA_SPEEDER_PROFILES = tuple(profile for profile, _ in QUOTA_SPEEDERS)
@@ -299,6 +304,7 @@ VEHICLE_PROBES = {
     RACE_TYPE_ITEMS_ADDED: (b"\x8b", "race_type_items_added"),
     QUOTA_BUST_HANDLER: (b"\x55", "quota_bust"),
     QUOTA_BUST_NEXT: (b"\x8b", "quota_bust_rearm"),
+    QUOTA_LAP_CALLBACK: (b"\xc2", "quota_lap"),
     RACE_TYPE_ITEMS_NEXT: (b"\x56", "race_type_items_rearm"),
     RACE_TYPE_ITEM_TEXT: (b"\xe8", "race_type_item_text"),
     RACE_TYPE_ITEM_VALUE: (b"\x8d", "race_type_item_value"),
@@ -521,6 +527,8 @@ class RaceSetupTrace:
         self.quota_speeder_slots = frozenset()
         self.quota_end_allowed = False
         self.quota_busted = set()
+        self.quota_shown = {}
+        self.quota_show_at = 0.0
         self.armed = {}
         self.native_lan_bot = native_lan_bot
         self.native_lan_traffic = native_lan_traffic
@@ -2560,6 +2568,10 @@ class RaceSetupTrace:
                             action = (LAN_PLAYER_BUSTED, native, (police & 0xFFFFFFFF, slot, 0), None,
                                       ("quota_arrest", slot, native, (police, record)))
                             return self._invoke_hazard(handle, base, address, tid, original, action)
+                    elif kind == "quota_show":
+                        shown, = read_words(handle, detail + 0x2D8, 1) or (0,)
+                        self._quota_log({"probe": "lan_quota_speeder_shown", "slot": slot,
+                                         "shown": shown & 0xFF})
                     elif kind == "quota_end":
                         self._quota_log({"probe": "lan_quota_race_end", "seconds": QUOTA_END_SECONDS})
                     elif kind == "quota_arrest":
@@ -2604,7 +2616,8 @@ class RaceSetupTrace:
         if self.quota_patrol_slots and self.sync is not None and (not self.sync.hosting or self.paired_pursuit):
             self.quota_patrol_slots = set()  # the host owns the AI patrol; paired pursuit seeds its own
         if self.quota_race and self.sync is None:
-            action = self._quota_end_action(handle, base)
+            self._arm(handle, base, QUOTA_LAP_CALLBACK)
+            action = self._quota_end_action(handle, base) or self._quota_show_action(handle, base)
             if action is None and self.quota_patrol_slots:
                 action = self._quota_patrol_action(handle, base)
             self._arm(handle, base, LAN_CLIENT_TICK_NEXT)
@@ -2852,6 +2865,36 @@ class RaceSetupTrace:
                 racing.append(slot)
         return tuple(racing)
 
+    def _quota_show_action(self, handle, base: int):
+        """Show every speeder at once: the Be the Cop race enables one car at a time.
+
+        VA 0x4CC920 (controller, enabled) writes the body's display byte at +0x2D8. A speeder that
+        is still hidden after the start is enabled, unless it has been busted.
+        """
+        now = monotonic()
+        if now < self.quota_show_at or not self.quota_speeder_slots:
+            return None
+        self.quota_show_at = now + 0.25
+        state, = read_words(handle, base + GAME_STATE_POINTER, 1) or (0,)
+        world, = (read_words(handle, state + 0x44, 1) if state else None) or (0,)
+        network, = (read_words(handle, state + 0x68, 1) if state else None) or (0,)
+        phase, = (read_words(handle, network + 8, 1) if network else None) or (0,)
+        if not world or phase & 0xFFFF != 5:
+            return None
+        for slot in sorted(self.quota_speeder_slots - self.quota_busted):
+            actor, body = self._human_actor(handle, world, slot)
+            controller, = (read_words(handle, actor + ACTOR_CONTROLLER, 1) if actor else None) or (0,)
+            linked = bool(controller) and read_words(handle, controller + 0x170, 1) == (actor,)
+            shown, = (read_words(handle, body + 0x2D8, 1) if body else None) or (0,)
+            status = (bool(actor), bool(body), linked, shown & 0xFF)
+            if self.quota_shown.get(slot) != status:
+                self.quota_shown[slot] = status
+                self._quota_log({"probe": "lan_quota_speeder", "slot": slot, "actor": bool(actor),
+                                 "body": bool(body), "controller_linked": linked, "shown": shown & 0xFF})
+            if actor and body and linked and not shown & 0xFF:
+                return SET_ACTOR_ENABLED, controller, (1,), None, ("quota_show", slot, controller, body)
+        return None
+
     def _quota_end_action(self, handle, base: int):
         """Host: end the race once every speeder has finished or been busted."""
         if self.quota_end_allowed or not self.quota_speeder_slots:
@@ -2877,7 +2920,8 @@ class RaceSetupTrace:
         if self.hazard_call is not None:
             return None
         self.quota_replaying = False
-        end = self._quota_end_action(handle, base)
+        self._arm(handle, base, QUOTA_LAP_CALLBACK)
+        end = self._quota_end_action(handle, base) or self._quota_show_action(handle, base)
         if end:
             return end
         if self.quota_bust_queue:
@@ -3411,6 +3455,11 @@ class RaceSetupTrace:
                     context.eip = base + PROJECTILE_LOCAL_RETURN
             if name.startswith("race_type_"):
                 self._race_type_menu(handle, base, name, context)
+            quota_lap = None
+            if name == "quota_lap" and self.quota_race:
+                quota_lap = read_words(handle, context.esp + 4, 2)
+                if quota_lap and quota_lap[0] in self.quota_speeder_slots:
+                    context.eip = base + LAN_LAP_CALLBACK   # count the speeder's lap and finish
             quota_bust_args = None
             if name == "quota_bust":
                 self._arm(handle, base, QUOTA_BUST_NEXT)
@@ -3440,6 +3489,12 @@ class RaceSetupTrace:
 
         payload = {"probe": name, "rva": f"0x{address - base:X}"}
         if name == "quota_bust_rearm":
+            return
+        if name == "quota_lap":
+            if quota_lap and quota_lap[0] in self.quota_speeder_slots:
+                payload.update(slot=quota_lap[0], lap=quota_lap[1])
+                with self.report.open("a", encoding="utf-8") as file:
+                    file.write(json.dumps(payload) + "\n")
             return
         if name == "quota_bust":
             if quota_bust_args is not None and not self.quota_replaying:
@@ -3617,6 +3672,8 @@ class RaceSetupTrace:
             self.quota_speeder_slots = frozenset()
             self.quota_end_allowed = False
             self.quota_busted.clear()
+            self.quota_shown = {}
+            self.quota_show_at = 0.0
             self._close_sync()
             self._patch(handle, base, ARREST_SCENE, False)
             self.netstats_bots.clear()

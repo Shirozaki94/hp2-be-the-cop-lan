@@ -744,6 +744,7 @@ class QuotaTick(unittest.TestCase):
         self.t.quota_race = True
         self.t.quota_police_slots = frozenset({0})
         self.t.quota_speeder_humans = frozenset({1})
+        self.t._arm = lambda *args: None
         self.host, self.guest = pair()
         self.t.sync = self.host
         pump(self.host, self.guest, 8)
@@ -829,6 +830,24 @@ class QuotaTick(unittest.TestCase):
         self.t.sync = self.guest
         self.game.set_slot(1, "busted")
         self.assertIsNone(self.t._quota_end_action(None, BASE))
+
+    def test_hidden_speeder_is_shown(self):
+        self.end_setup()
+        self.game.mem.put(BASE + tr.GAME_STATE_POINTER, STATE)
+        self.game.mem.put(STATE + 0x44, WORLD)
+        controller = 0x1C00_0000
+        self.game.mem.put(ACTORS[1] + tr.ACTOR_CONTROLLER, controller)
+        self.game.mem.put(controller + 0x170, ACTORS[1])
+        self.game.mem.put(BODIES[1] + 0x2D8, 0)
+        routine, native, args, _, completion = self.t._quota_show_action(None, BASE)
+        self.assertEqual((routine, native, args), (tr.SET_ACTOR_ENABLED, controller, (1,)))
+        self.t.quota_show_at = 0.0
+        self.game.mem.put(BODIES[1] + 0x2D8, 1)
+        self.assertIsNone(self.t._quota_show_action(None, BASE))
+        self.t.quota_show_at = 0.0
+        self.game.mem.put(BODIES[1] + 0x2D8, 0)
+        self.t.quota_busted.add(1)                 # a busted speeder stays as the race left it
+        self.assertIsNone(self.t._quota_show_action(None, BASE))
 
     def test_arrest_of_the_local_speeder_is_applied(self):
         self.game.mem.put(CLIENT + 0x178, 1 << 16, 9)   # this PC drives the speeder in slot 1
