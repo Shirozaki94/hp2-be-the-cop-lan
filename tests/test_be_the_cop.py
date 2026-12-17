@@ -484,5 +484,124 @@ class SlotStateAndSkin(unittest.TestCase):
                 self.assertEqual(g.mem.read_words(None, config + 0xF8 + 0x40, 1), (0x10,))
 
 
+class RaceTypeMenu(unittest.TestCase):
+    """The host's Race Type toggle gets a third item: text "Be the Cop", race kind 10."""
+
+    class Context:
+        def __init__(self, eip, esp):
+            self.eip, self.esp = eip, esp
+
+    def run_dialog(self, t, g, armed):
+        stack = 0x1A00_0000
+        # Stock Lap Knockout block reaches the end of the item list.
+        ctx = self.Context(BASE + tr.RACE_TYPE_ITEMS_ADDED, stack)
+        t._race_type_menu(None, BASE, "race_type_items_added", ctx)
+        self.assertEqual(ctx.eip, BASE + tr.RACE_TYPE_ITEM_BLOCK)
+        # The replay comes back to the same address: it must be trapped again.
+        self.assertIn(BASE + tr.RACE_TYPE_ITEMS_ADDED, armed)
+        armed.discard(BASE + tr.RACE_TYPE_ITEMS_ADDED)
+        # Replayed block: the text id and value pushed by stock code are replaced.
+        g.mem.put(stack, 0x16)
+        t._race_type_menu(None, BASE, "race_type_item_text", self.Context(0, stack))
+        g.mem.put(stack, 0xAAAA, 1)
+        t._race_type_menu(None, BASE, "race_type_item_value", self.Context(0, stack))
+        self.assertEqual(g.mem.read_words(None, stack + 4, 1), (tr.BE_THE_COP_RACE_KIND,))
+        # Second arrival continues to the stock selection code.
+        ctx = self.Context(BASE + tr.RACE_TYPE_ITEMS_ADDED, stack)
+        t._race_type_menu(None, BASE, "race_type_items_added", ctx)
+        self.assertEqual(ctx.eip, BASE + tr.RACE_TYPE_ITEMS_ADDED)
+        self.assertFalse(t.race_type_injecting)
+        self.assertNotIn(BASE + tr.RACE_TYPE_ITEMS_ADDED, armed)
+        t._race_type_menu(None, BASE, "race_type_items_rearm", ctx)
+        self.assertIn(BASE + tr.RACE_TYPE_ITEMS_ADDED, armed)
+
+    def test_third_item_added_once_per_dialog(self):
+        g = Game(0)
+        with PatchedModule(g), tempfile.TemporaryDirectory() as d:
+            t = tr.RaceSetupTrace(Path(d) / "r.jsonl", lan_be_the_cop_menu=True)
+            armed = set()
+            t._arm = lambda handle, base, offset: armed.add(base + offset)
+            for _ in range(2):  # the dialog can be opened again
+                armed.clear()
+                self.run_dialog(t, g, armed)
+
+    def test_stock_items_untouched_outside_injection(self):
+        g = Game(0)
+        with PatchedModule(g), tempfile.TemporaryDirectory() as d:
+            t = tr.RaceSetupTrace(Path(d) / "r.jsonl", lan_be_the_cop_menu=True)
+            t._arm = lambda *a: None
+            g.mem.put(0x1A00_0000, 0x16, 1)
+            t._race_type_menu(None, BASE, "race_type_item_text", self.Context(0, 0x1A00_0000))
+            t._race_type_menu(None, BASE, "race_type_item_value", self.Context(0, 0x1A00_0000 - 4))
+            self.assertEqual(g.mem.read_words(None, 0x1A00_0000, 2), (0x16, 1))
+
+    def test_probe_offsets_match_build(self):
+        exe = ROOT / "Joc" / "HP2RampTest.exe"
+        if not exe.exists():
+            self.skipTest("needs the PC 242 executable in Joc/")
+        import pefile  # optional: only for this check
+        pe = pefile.PE(str(exe), fast_load=True)
+        raw = exe.read_bytes()
+        for offset, (opcode, _) in tr.VEHICLE_PROBES.items():
+            if offset in (tr.RACE_TYPE_ITEMS_ADDED, tr.RACE_TYPE_ITEMS_NEXT,
+                          tr.RACE_TYPE_ITEM_TEXT, tr.RACE_TYPE_ITEM_VALUE):
+                self.assertEqual(raw[pe.get_offset_from_rva(offset):][:1], opcode, hex(offset))
+
+
+
+class NativeBeTheCopRoster(unittest.TestCase):
+    CONFIG = 0x1900_0000
+
+    def lan_race(self, g, host=(1, 0, 0), total=1, humans=1):
+        c = self.CONFIG
+        g.mem.put(c + 0x94, 5, tr.BE_THE_COP_RACE_KIND, 0, 0, 0, total, 0, humans, 0)
+        for slot in range(24):
+            g.mem.put(c + 0xF8 + slot * 0x54, *([0] * 21))
+        g.mem.put(c + 0xF8, *host, 0, 0, 3, *([0] * 9), 15, 0, *([0] * 4))
+        g.mem.put(c + 0xE8, 3)
+
+    def row(self, g, slot):
+        return g.mem.read_words(None, self.CONFIG + 0xF8 + slot * 0x54, 21)
+
+    def test_solo_host_matches_single_player(self):
+        g = Game(0)
+        self.lan_race(g)
+        with PatchedModule(g), tempfile.TemporaryDirectory() as d:
+            t = tr.RaceSetupTrace(Path(d) / "r.jsonl", lan_be_the_cop_menu=True)
+            result = t._setup_lan_quota(None, BASE, self.CONFIG)
+        self.assertEqual(result["status"], "solo host police roster")
+        host = self.row(g, 0)
+        self.assertEqual((host[0], host[2], host[5], host[15], host[16]), (1, 1, 8, 7, 15))
+        cop = self.row(g, 1)
+        self.assertEqual((cop[0], cop[2], cop[5], cop[15]), (0, 1, 10, 7))
+        reserves = [self.row(g, s) for s in (2, 3)]
+        self.assertEqual([(r[2], r[3], r[5], r[15]) for r in reserves], [(1, 1, 13, 7), (1, 1, 14, 7)])
+        speeders = [self.row(g, s) for s in range(4, 8)]
+        self.assertEqual([(r[2], r[13], r[15]) for r in speeders],
+                         [(0, p, c) for p, c in tr.QUOTA_SPEEDERS])
+        counts = g.mem.read_words(None, self.CONFIG + 0xA8, 4)
+        self.assertEqual(counts, (8, 3, 1, 4))
+        self.assertEqual(g.mem.read_words(None, self.CONFIG + 0xE8, 1), (1,))
+        self.assertEqual(g.mem.read_words(None, self.CONFIG + 0xBC, 1), (43,))
+        support = BASE + tr.POLICE_SUPPORT_COUNTS
+        self.assertEqual(g.mem.read_words(None, support + 4 * 3, 1), (3,))   # backup
+        self.assertEqual(g.mem.read_words(None, support + 4 * 7, 2), (3, 3))  # helicopter, roadblock
+        copy = self.CONFIG + tr.RACE_SUPPORT_COUNTS
+        self.assertEqual([g.mem.read_words(None, copy + 4 * k, 1)[0] for k in (3, 7, 8)], [3, 3, 3])
+        self.assertEqual(self.row(g, 8), (0,) * 21)
+        # Speeders are registered for the native AI branch redirect.
+        self.assertEqual(t.bot_rows, tuple(self.CONFIG + 0xF8 + s * 0x54 for s in range(4, 8)))
+
+    def test_other_rosters_untouched(self):
+        g = Game(0)
+        self.lan_race(g, total=2, humans=2)
+        with PatchedModule(g), tempfile.TemporaryDirectory() as d:
+            t = tr.RaceSetupTrace(Path(d) / "r.jsonl", lan_be_the_cop_menu=True)
+            self.assertIn("skipped", t._setup_lan_quota(None, BASE, self.CONFIG)["status"])
+            g.mem.put(self.CONFIG + 0x98, 0)  # Single Race
+            self.assertIn("skipped", t._setup_lan_quota(None, BASE, self.CONFIG)["status"])
+        self.assertEqual(self.row(g, 0)[2], 0)
+
+
 if __name__ == "__main__":
     unittest.main()

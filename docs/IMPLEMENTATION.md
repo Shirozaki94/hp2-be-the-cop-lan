@@ -29,3 +29,24 @@ On PC 242 the human constructors take the model and skin from fields `+0x3C` and
 Both cars use the human network controllers. The siren uses actor `+0x62B`, which is read by the native audio paths at VA `0x51AB08` and `0x51B2AC`. On the guest, the mod selects the native remote siren path for the host's audio candidate while the siren is on. The host's siren state and confirmed arrest travel through the acknowledged race event stream. The mode adds a marker to the LAN race signature so compatible peers must enable the mode together.
 
 The host validates F8 against both drivers' native physics and race records for 180 consecutive simulation steps. On each PC, VA `0x503EE0` records the guest's arrest in the LAN race and owns the race result. A short-lived condition in the native `Hud_BustedOverlay` callback at VA `0x477711` displays the notice on both PCs. The HUD callback leaves the single-player arrest scene's state untouched.
+
+## Be the Cop as a LAN race type
+
+The host's server configuration dialog fills its Race Type toggle at VA `0x484141`–`0x4842A5` with two hard-coded items: text `0x13` with value 0 and text `0x16` with value 1. On Accept, VA `0x484B43` copies the selected value into the launch configuration at `+0x38` as the race kind. The lobby names race kinds at VA `0x4987D0`: 0 Single Race, 1 Lap Knockout, 2 Tournament, 3 Time Trial, 4 and 10 Quota (text `0x2BD`, "Be the Cop"), 5 Free Run, 6 Cop vs. Perp, 7 Point to Point, 8 Endurance, 9 Pursuit and Capture, 11 Advanced Pursuit and Capture, 12 Fox and 13 Hound.
+
+The race factory at VA `0x501240` dispatches LAN races (subtype 5) to VA `0x5026B0`. That table builds kind 10 with the single-player Quota constructor at VA `0x4FB400`. Kinds 4, 6 and 8 fall back to the base race at VA `0x4F9AE0`, so Cop vs. Perp has no LAN constructor on PC.
+
+`--lan-be-the-cop-menu` stops at VA `0x484288` after the stock items. It replays the Lap Knockout item block from VA `0x4841EA` once and replaces the pushed text id at VA `0x484209` with `0x2BD` and the value at VA `0x484218` with 10.
+
+Single-player Be the Cop on this build sets race options +0xA8 total 12, +0xAC police 5, +0xB0 humans 1, +0xB4 opponents 6, +0xB8 traffic 4, +0xBC 43 and +0xE8 1. The human row has +0x08 = 1 (police), model 7 (Crown Victoria) and skin 15. The grid builder at VA `0x4C8DE2` sends every row with +0x08 set to the police constructor at VA `0x4CA0E0`. A local human passes its controller index and drives the car. A row without a local controller index (-1), including a remote human, becomes an AI police car. Remote human police drivers therefore need their own construction path before two-PC Be the Cop can work.
+
+The player's police support comes from VA `0x502A60(type, count)`, which stores counts at VA `0x72CB00 + 4 * type`: 8 roadblocks, 7 helicopters and 3 backup units. Top Cop events read them from `m_numRoadBlock`, `m_numCopter` and `m_numBackUp`. The single-player Be the Cop screen sets all three from config `+0x904`. A virtual race routine at VA `0x502C20` copies them into the race config at `+0x8DC + 4 * type`, and the HUD (VA `0x476230`) and race code (VA `0x4FEB76`, `0x503657`) read that copy through VA `0x5356A0`. The LAN race sets neither, so the HUD shows 0. The mod writes 3 of each to both places when it builds the roster and again when the grid is complete. In single player, support can only be called during a pursuit.
+
+AI speeder rows on a LAN grid reach the network branch at VA `0x4C8E72` and are not built. The native-bot redirect to VA `0x4C8E57` builds them. AI police rows reach the police constructor but did not appear on track in solo LAN tests.
+
+Target design: the first two players to join are police drivers, with one AI police car. The remaining places are human racers or AI racers, depending on how many players are connected. Next steps after the first live test:
+
+- Read the Quota constructor and its per-slot setup to find how it chooses the police player and the AI speeders, and whether it handles more than one human.
+- Assign the police role by join order in the native LAN roster at VA `0x4E4954`, with at most two human police drivers.
+- Limit native AI police to one unit and fill the remaining grid with AI racers.
+- Synchronize tickets, busts and the time limit through the existing acknowledged event stream.
