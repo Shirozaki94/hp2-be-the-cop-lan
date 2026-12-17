@@ -75,6 +75,10 @@ For two PCs, configure `HP2 LAN Sync.ini` on both and launch without `--lan-sync
 py -3 Mod/trace_hp2_race_setup.py Joc/HP2RampTest.exe --lan-be-the-cop-menu
 ```
 
-Record on both screens: who drives a police car, whether the speeders appear in the same places, and whether each police driver can call support and bust a speeder. Two-PC limits for now: only the host's AI patrol moves, and a bust on one PC is not yet sent to the other.
+Record on both screens: who drives a police car, whether the speeders appear in the same places, and whether each police driver can call support and bust a speeder.
+
+- Bust an AI speeder on each PC. The other PC should show `Busted #N by #M` and the speeder should stop on both screens. Logs: `quota_bust` on the PC that busted, `lan_quota_bust_applied` on the others.
+- Check that the AI patrol moves on both screens. The host sends its pose and the guest places its copy.
+- With a third player as a human speeder, a police driver holds **F8** for three seconds within 15 m while both cars are at or below 36 km/h. The speeder's PC should show Busted. Logs: `lan_quota_arrest` on the police PC, `lan_quota_arrest_applied` on the speeder's PC.
 
 The log should contain `lan_race_type_menu` when the list is built and `race_factory` with `race_type: 10, subtype: 5` when the race starts. `vehicle_budget` reports `native_be_the_cop` with the roster that was written, and `race_options` and `roster` with the values before the change. Keep the `*.crash.jsonl` file if the game stops.
