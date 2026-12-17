@@ -114,6 +114,12 @@ QUOTA_END_ROUTINE = 0x0FD1E0
 QUOTA_END_SECONDS = 4
 QUOTA_SPEEDERS = ((40, 17), (37, 17), (9, 21), (11, 21), (10, 9), (39, 9))  # single player: (AI profile, car)
 QUOTA_SPEEDER_PROFILES = tuple(profile for profile, _ in QUOTA_SPEEDERS)
+# With a police driver on the grid, the AI spawn (VA 0x4C9DB0, flag argument at [esp+0xC] of the
+# call at VA 0x4C8E6B) builds speeders with the Quota "perp" controller (prototype 5), which the
+# Be the Cop race releases one at a time. Clearing the flag builds stock racers (prototype 0):
+# all of them race from the start to the finish, as in Hot Pursuit on PS2.
+QUOTA_RACER_PROFILE = 3       # the LAN bots' AI racer profile
+QUOTA_SPEEDERS_RACE = True
 # Race option +0xBC holds the host's class setting: kClass1..kClass5 = 38..42 (enum table at VA 0x6983A0);
 # kRandomClass (43) and kClassSame (44) mean no class. Without a class, police drive a Diablo or a Murcielago.
 QUOTA_CLASS_OPTION = 0xBC
@@ -514,6 +520,7 @@ class RaceSetupTrace:
         self.quota_hold = None
         self.quota_speeder_slots = frozenset()
         self.quota_end_allowed = False
+        self.quota_busted = set()
         self.armed = {}
         self.native_lan_bot = native_lan_bot
         self.native_lan_traffic = native_lan_traffic
@@ -2752,7 +2759,9 @@ class RaceSetupTrace:
             slot += 1
         speeders = []
         free_grids = [grid for grid in QUOTA_SPEEDER_GRIDS if grid not in human_grids]
-        for grid_index, profile, car in zip(free_grids, QUOTA_SPEEDER_PROFILES, speeder_cars):
+        profiles = ((QUOTA_RACER_PROFILE,) * len(QUOTA_SPEEDER_PROFILES) if QUOTA_SPEEDERS_RACE
+                    else QUOTA_SPEEDER_PROFILES)
+        for grid_index, profile, car in zip(free_grids, profiles, speeder_cars):
             _write_data(handle, config + 0xF8 + slot * 0x54, _quota_row(grid_index, profile, car))
             speeders.append(config + 0xF8 + slot * 0x54)
             slot += 1
@@ -2827,6 +2836,7 @@ class RaceSetupTrace:
         self.quota_applied.add((kind, target))
         police, suspect = quota_slots(target)
         if kind == QUOTA_BUST:
+            self.quota_busted.add(suspect)
             self.quota_bust_queue.append((police, suspect))
         elif kind == QUOTA_ARREST and suspect == self._local_lan_slot(handle, state):
             self.quota_arrest_pending = police, suspect
@@ -2835,6 +2845,8 @@ class RaceSetupTrace:
         """Speeders (AI or human) that have neither finished nor been busted."""
         racing = []
         for slot in sorted(self.quota_speeder_slots):
+            if slot in self.quota_busted:
+                continue   # the Quota handler records the ticket, not a busted state
             _, record = self._race_record(handle, base, state, slot)
             if record and self._cop_slot_state(handle, record) == "racing":
                 racing.append(slot)
@@ -3331,6 +3343,10 @@ class RaceSetupTrace:
                     context.ebx = channel
                     context.eip = base + (COP_REMOTE_SIREN_PATH if siren else COP_REMOTE_HORN_PATH)
                     self._arm(handle, base, COP_REMOTE_AUDIO)
+            if (name == "spawn_native_ai" and self.quota_race and QUOTA_SPEEDERS_RACE
+                    and context.esi in self.bot_rows):
+                # Build a stock racer instead of a Quota perp (see QUOTA_SPEEDERS_RACE).
+                _write_data(handle, context.esp + 0xC, b"\0")
             native_ai_branch = name == "ai_grid_entry" and context.esi in self.bot_rows
             if native_ai_branch:
                 context.eip = base + 0x0C8E57
@@ -3428,6 +3444,8 @@ class RaceSetupTrace:
         if name == "quota_bust":
             if quota_bust_args is not None and not self.quota_replaying:
                 police, suspect, _ = (unpack("<i", pack("<I", word))[0] for word in quota_bust_args)
+                if 0 <= suspect < 24:
+                    self.quota_busted.add(suspect)
                 target = quota_target(police, suspect)
                 payload.update(police_slot=police, suspect_slot=suspect, synced=False)
                 if self.sync is not None and target is not None:
@@ -3598,6 +3616,7 @@ class RaceSetupTrace:
             self.quota_hold = None
             self.quota_speeder_slots = frozenset()
             self.quota_end_allowed = False
+            self.quota_busted.clear()
             self._close_sync()
             self._patch(handle, base, ARREST_SCENE, False)
             self.netstats_bots.clear()

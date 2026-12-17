@@ -619,7 +619,7 @@ class NativeBeTheCopRoster(unittest.TestCase):
         for r in (cop, *reserves):
             self.assertIn(r[15], tr.POLICE_BY_CLASS[3])
         speeders = [self.row(g, s) for s in range(4, 10)]
-        self.assertEqual([r[13] for r in speeders], list(tr.QUOTA_SPEEDER_PROFILES))
+        self.assertEqual([r[13] for r in speeders], [tr.QUOTA_RACER_PROFILE] * 6)   # stock racers
         self.assertTrue(all(r[2] == 0 and tr.CAR_CLASSES[r[15]] == 3 for r in speeders))
         self.assertEqual(len({r[15] for r in speeders}), 6)   # six different class-3 racers
         counts = g.mem.read_words(None, self.CONFIG + 0xA8, 4)
@@ -811,6 +811,13 @@ class QuotaTick(unittest.TestCase):
         self.assertEqual((routine, native, args), (tr.QUOTA_END_ROUTINE, RACE, (tr.QUOTA_END_SECONDS,)))
         self.assertTrue(self.t.quota_end_allowed)
         self.assertIsNone(self.t._quota_end_action(None, BASE))          # once only
+
+    def test_busted_speeder_counts_as_done(self):
+        # The Quota handler leaves the speeder's record racing; the captured bust counts.
+        self.end_setup()
+        self.t._accept_quota_event(None, BASE, STATE, (1, lvs.QUOTA_BUST, lvs.quota_target(0, 1)), 200.0)
+        self.assertEqual(self.t._quota_still_racing(None, BASE, STATE), ())
+        self.assertIsNotNone(self.t._quota_end_action(None, BASE))
 
     def test_finished_speeder_counts_as_done(self):
         self.end_setup()

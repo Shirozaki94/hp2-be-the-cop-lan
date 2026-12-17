@@ -52,6 +52,8 @@ Busts in the Be the Cop race go through Quota vtable slot 31 at VA `0x4FB470` (p
 
 With two humans, Be the Cop uses the paired-pursuit path: five AI police rows (one patrol and four reserves) alternate ownership between host and guest, so each PC calls backup and roadblocks from its own reserves and sends the result to the other, and police radio is captured on both. The race end routine (vtable slot 3, VA `0x4FD1E0`) is shared with Single Race; on LAN only the host runs it past VA `0x4FD219`, and guests follow the network phase. The host defers every native end until each speeder's record is finished or busted, then calls the routine with 4 seconds.
 
+With a police driver on the grid, the AI spawn at VA `0x4C9DB0` gives speeders the Quota perp controller (prototype 5), and the Be the Cop race releases perps one at a time. As in Hot Pursuit on PS2, the mod clears that flag at the spawn call (VA `0x4C8E6B`, byte at `[esp+0xC]`), so speeders are stock racers (prototype 0, profile 3) that all race to the finish. The Quota bust handler leaves the speeder's record racing, so the race end counts captured busts.
+
 Target design: the first two players to join are police drivers, with one AI police car. The remaining places are human racers or AI racers, depending on how many players are connected. Next steps after the first live test:
 
 - Read the Quota constructor and its per-slot setup to find how it chooses the police player and the AI speeders, and whether it handles more than one human.
