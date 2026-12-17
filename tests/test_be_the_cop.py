@@ -569,7 +569,7 @@ class NativeBeTheCopRoster(unittest.TestCase):
         with PatchedModule(g), tempfile.TemporaryDirectory() as d:
             t = tr.RaceSetupTrace(Path(d) / "r.jsonl", lan_be_the_cop_menu=True)
             result = t._setup_lan_quota(None, BASE, self.CONFIG)
-        self.assertEqual(result["status"], "solo host police roster")
+        self.assertEqual(result["status"], "police roster")
         host = self.row(g, 0)
         self.assertEqual((host[0], host[2], host[5], host[15], host[16]), (1, 1, 8, 7, 15))
         cop = self.row(g, 1)
@@ -592,13 +592,67 @@ class NativeBeTheCopRoster(unittest.TestCase):
         # Speeders are registered for the native AI branch redirect.
         self.assertEqual(t.bot_rows, tuple(self.CONFIG + 0xF8 + s * 0x54 for s in range(4, 8)))
 
-    def test_other_rosters_untouched(self):
+    def test_patrol_start_waits_for_race_and_stops_after(self):
         g = Game(0)
-        self.lan_race(g, total=2, humans=2)
+        self.lan_race(g)
+        state, world, network = 0x1A10_0000, 0x1A20_0000, 0x1A30_0000
+        g.mem.put(BASE + tr.GAME_STATE_POINTER, state)
+        g.mem.put(state + 0x44, world, self.CONFIG)
+        g.mem.put(state + 0x68, network)
+        g.mem.put(network + 8, 4)  # still loading
         with PatchedModule(g), tempfile.TemporaryDirectory() as d:
             t = tr.RaceSetupTrace(Path(d) / "r.jsonl", lan_be_the_cop_menu=True)
-            self.assertIn("skipped", t._setup_lan_quota(None, BASE, self.CONFIG)["status"])
-            g.mem.put(self.CONFIG + 0x98, 0)  # Single Race
+            t._setup_lan_quota(None, BASE, self.CONFIG)
+            self.assertEqual(t.quota_patrol_slots, {1})
+            self.assertEqual(t.quota_racer_slots, (0, 4, 5, 6, 7))
+            self.assertIsNone(t._quota_patrol_action(None, BASE))
+            self.assertEqual(t.quota_patrol_slots, {1})
+            t.patrol_seed_points[1] = None   # started (or already deployed by the game)
+            g.mem.put(network + 8, 5)
+            self.assertIsNone(t._quota_patrol_action(None, BASE))
+            self.assertEqual(t.quota_patrol_slots, set())
+
+    def three_humans(self, g, local_slot):
+        """Host, then two guests in join order, seen from the PC driving local_slot."""
+        self.lan_race(g, total=3, humans=3)
+        for slot, (car, grid) in enumerate(((15, 7), (8, 6), (3, 5))):
+            local = slot == local_slot
+            g.mem.put(self.CONFIG + 0xF8 + slot * 0x54, int(local), int(not local), 0, 0, 0, grid,
+                      *([0] * 9), car, 0, *([0] * 4))
+
+    def test_first_two_humans_police_on_every_pc(self):
+        rosters = {}
+        for local_slot in (0, 1, 2):
+            g = Game(local_slot)
+            self.three_humans(g, local_slot)
+            with PatchedModule(g), tempfile.TemporaryDirectory() as d:
+                t = tr.RaceSetupTrace(Path(d) / "r.jsonl", lan_be_the_cop_menu=True,
+                                      sync_settings=("127.0.0.1", KEY))
+                result = t._setup_lan_quota(None, BASE, self.CONFIG)
+            self.assertEqual([d["role"] for d in result["drivers"]], ["police", "police", "speeder"])
+            for slot in (0, 1):
+                row = self.row(g, slot)
+                # Only the local police driver takes the police constructor; a remote one stays networked.
+                self.assertEqual(row[2], int(slot == local_slot))
+                self.assertEqual((row[15], row[16]), (7, 15))
+            self.assertEqual((self.row(g, 2)[2], self.row(g, 2)[15]), (0, 3))
+            # AI police, then speeders on grid places the human racer does not use.
+            speeders = [self.row(g, s) for s in range(6, 10)]
+            self.assertNotIn(5, [r[5] for r in speeders])
+            self.assertEqual(t.sync_cars, (7, 7, 3))
+            self.assertEqual(t.quota_racer_slots, (0, 1, 2, 6, 7, 8, 9))
+            rosters[local_slot] = [tuple(v for i, v in enumerate(self.row(g, s)) if i not in (0, 1, 2))
+                                   for s in range(10)]
+        # Apart from the local/remote flags, every PC builds the same roster.
+        self.assertEqual(rosters[0], rosters[1])
+        self.assertEqual(rosters[1], rosters[2])
+
+    def test_other_rosters_untouched(self):
+        g = Game(0)
+        self.lan_race(g)
+        g.mem.put(self.CONFIG + 0x98, 0)  # Single Race
+        with PatchedModule(g), tempfile.TemporaryDirectory() as d:
+            t = tr.RaceSetupTrace(Path(d) / "r.jsonl", lan_be_the_cop_menu=True)
             self.assertIn("skipped", t._setup_lan_quota(None, BASE, self.CONFIG)["status"])
         self.assertEqual(self.row(g, 0)[2], 0)
 

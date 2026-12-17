@@ -67,6 +67,14 @@ py -3 Mod/trace_hp2_race_setup.py Joc/HP2RampTest.exe --lan-be-the-cop-menu
 2. Check that the guest's server list shows the race type as Be the Cop.
 3. Start with the host alone, then with both PCs. Record which car each player drives, whether each player is a police car, whether AI speeders appear, and whether tickets, the timer and the results screen work on both screens.
 
-For a host alone in the lobby, the mod rebuilds the roster the way single-player Be the Cop does. The host becomes a police driver in the Crown Victoria with skin 15. One AI police car and four AI speeders join, using the single-player AI profiles and cars. Races with more than one human are not changed yet.
+The mod rebuilds the roster the way single-player Be the Cop does. Roles follow the join order: the first two human drivers drive the police Crown Victoria and any other human races. One AI police patrol, two AI police reserves and up to four AI speeders join. The player gets three backup units, roadblocks and helicopters. After the start, the host sends the AI patrol out from a track spawn point at least 70 m from every car.
+
+For two PCs, configure `HP2 LAN Sync.ini` on both and launch without `--lan-sync-settings`, so that the host sends the AI speeders' positions:
+
+```powershell
+py -3 Mod/trace_hp2_race_setup.py Joc/HP2RampTest.exe --lan-be-the-cop-menu
+```
+
+Record on both screens: who drives a police car, whether the speeders appear in the same places, and whether each police driver can call support and bust a speeder. Two-PC limits for now: only the host's AI patrol moves, and a bust on one PC is not yet sent to the other.
 
 The log should contain `lan_race_type_menu` when the list is built and `race_factory` with `race_type: 10, subtype: 5` when the race starts. `vehicle_budget` reports `native_be_the_cop` with the roster that was written, and `race_options` and `roster` with the values before the change. Keep the `*.crash.jsonl` file if the game stops.

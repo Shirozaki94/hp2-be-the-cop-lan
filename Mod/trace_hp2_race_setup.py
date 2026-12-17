@@ -99,12 +99,12 @@ BE_THE_COP_MAX_HUMAN_COPS = 2
 # Single-player Be the Cop roster captured on this build (Single Challenge, Be the Cop).
 QUOTA_POLICE_CAR = 7          # Crown Victoria, for the player and the AI police
 QUOTA_PLAYER_SKIN = 15
-QUOTA_HOST_GRID = 8
+QUOTA_HUMAN_POLICE_GRID = (8, 9)    # first and second police driver
 QUOTA_AI_POLICE = (10,)       # target design: one AI police car on patrol; grid indices from single player
 # Backup and roadblocks draw on reserve rows (+0x0C = 1). Single player has two at grid 13 and 14.
 QUOTA_AI_RESERVES = (13, 14)
 QUOTA_SPEEDERS = ((40, 17), (37, 17), (9, 21), (11, 21))  # (AI profile +0x34, car +0x3C)
-QUOTA_SPEEDER_GRID = (7, 6, 5, 4)
+QUOTA_SPEEDER_GRIDS = (7, 6, 5, 4, 3, 2, 1, 0)  # the first free ones, after human racers
 QUOTA_OPTION_BC = 43
 # Player police support: VA 0x502A60(type, count) stores counts at VA 0x72CB00 + 4 * type.
 # Single-player Be the Cop calls it for type 8 (roadblock), 7 (helicopter) and 3 (backup);
@@ -451,6 +451,8 @@ class RaceSetupTrace:
         self.lan_be_the_cop_menu = lan_be_the_cop_menu
         self.race_type_injecting = False
         self.quota_config = 0
+        self.quota_patrol_slots = set()
+        self.quota_racer_slots = ()
         self.armed = {}
         self.native_lan_bot = native_lan_bot
         self.native_lan_traffic = native_lan_traffic
@@ -856,13 +858,15 @@ class RaceSetupTrace:
                 file.write(json.dumps({"probe": "lan_pursuit_motion", "host": self.sync.hosting,
                                        "cars": rows}) + "\n")
 
-    def _plan_patrol_seed(self, handle, base, world, wrappers, now):
+    def _plan_patrol_seed(self, handle, base, world, wrappers, now, *, patrol_slots=None, racer_slots=None):
         if now < self.patrol_seed_at:
             return
         self.patrol_seed_at = now + 0.5
         pending = []
         cars = read_words(handle, world + 0x14, 24) or ()
-        for slot in sorted(self.local_patrol_slots - self.patrol_seed_points.keys()):
+        if patrol_slots is None:
+            patrol_slots = self.local_patrol_slots
+        for slot in sorted(patrol_slots - self.patrol_seed_points.keys()):
             unit = wrappers.get(slot)
             if not unit:
                 continue
@@ -884,7 +888,9 @@ class RaceSetupTrace:
         if group != 1 or not 1 <= count <= 255 or not entries or not available:
             return
         racer_positions = []
-        for actor in cars[:len(self.sync_cars)]:
+        racers = (cars[:len(self.sync_cars)] if racer_slots is None
+                  else tuple(cars[slot] for slot in racer_slots if slot < len(cars)))
+        for actor in racers:
             if not actor:
                 continue
             body, = read_words(handle, actor + 0x6E8, 1) or (0,)
@@ -2494,9 +2500,17 @@ class RaceSetupTrace:
                                            "camera_switched": context.eax == 1}) + "\n")
                 return original
         if address == base + LAN_CLIENT_TICK_NEXT:
-            if self.sync is not None or self.observer_ticks:
+            if self.sync is not None or self.observer_ticks or self.quota_patrol_slots:
                 self._arm(handle, base, LAN_CLIENT_TICK)
             return context
+
+        if self.quota_patrol_slots and self.sync is not None and not self.sync.hosting:
+            self.quota_patrol_slots = set()  # the host owns the AI patrol
+        if self.quota_patrol_slots:
+            action = self._quota_patrol_action(handle, base)
+            self._arm(handle, base, LAN_CLIENT_TICK_NEXT)
+            if action and self.hazard_call is None and not self.observer_ticks:
+                return self._invoke_hazard(handle, base, address, tid, context, action)
 
         if self.sync is not None:
             action = self._sync_tick(handle, base, on_game_tick=True)
@@ -2573,57 +2587,110 @@ class RaceSetupTrace:
         return {"status": "assigned", "slot": 0, "car": host_car, "skin": PLAYER_POLICE_SKIN}
 
     def _setup_lan_quota(self, handle, base: int, config: int) -> dict:
-        """Build a solo-host LAN Be the Cop roster the way the single-player Quota screen does.
+        """Build a LAN Be the Cop roster the way the single-player Quota screen does.
 
         Single-player Be the Cop (captured from the same build): the human row has +0x08 = 1
         (police), model 7 (Crown Victoria) and skin 15. AI police rows use model 7 with +0x08 = 1.
         AI speeders are rows with an AI profile at +0x34 and their own car at +0x3C.
+
+        Roles follow the roster order, which is the join order: the first two humans drive police
+        cars and the others race. A local police driver gets +0x08 = 1 and the native police
+        constructor with its controller. The grid builder (VA 0x4C8DE2) would build a remote human
+        with +0x08 as AI police, so a remote police driver keeps its network row and only gets the
+        police car. Every PC derives the same rows from the shared roster.
         """
         race = read_words(handle, config + 0x94, 9)
         if race is None or race[:2] != (5, BE_THE_COP_RACE_KIND):
             return {"status": "skipped: expected LAN Be the Cop"}
         total, cops, humans, opponents = race[5:]
-        host = read_words(handle, config + 0xF8, 21)
-        if humans != 1 or total != 1 or host is None or host[:3] != (1, 0, 0):
-            return {"status": "skipped: needs the local host alone in slot 0",
-                    "total": total, "humans": humans}
-        rows = len(QUOTA_AI_POLICE) + len(QUOTA_AI_RESERVES) + len(QUOTA_SPEEDERS)
-        for slot in range(1, 1 + rows):
+        if not 1 <= total <= LAN_MAX_HUMANS or cops or opponents:
+            return {"status": "skipped: unexpected roster", "total": total, "cops": cops,
+                    "opponents": opponents}
+        rows = [read_words(handle, config + 0xF8 + slot * 0x54, 21) for slot in range(total)]
+        if any(row is None or row[2] or not (row[0] or row[1]) for row in rows):
+            return {"status": "skipped: expected only human drivers", "total": total}
+        speeder_count = min(len(QUOTA_SPEEDERS),
+                            NATIVE_LAN_VEHICLE_BUDGET - total - len(QUOTA_AI_POLICE) - len(QUOTA_AI_RESERVES))
+        added = len(QUOTA_AI_POLICE) + len(QUOTA_AI_RESERVES) + speeder_count
+        for slot in range(total, total + added):
             row = read_words(handle, config + 0xF8 + slot * 0x54, 21)
             if row is None or row[:3] != (0, 0, 0):
                 return {"status": "skipped: roster slot in use", "slot": slot}
-        host_row = config + 0xF8
-        _write_data(handle, host_row + 0x08, pack("<I", 1))
-        _write_data(handle, host_row + 0x14, pack("<I", QUOTA_HOST_GRID))
-        _write_data(handle, host_row + 0x3C, pack("<2I", QUOTA_POLICE_CAR, QUOTA_PLAYER_SKIN))
-        slot = 1
+        drivers = []
+        human_grids = set()
+        for slot, row in enumerate(rows):
+            address = config + 0xF8 + slot * 0x54
+            local = row[0] and not row[1]
+            if len([d for d in drivers if d["role"] == "police"]) < BE_THE_COP_MAX_HUMAN_COPS:
+                grid = QUOTA_HUMAN_POLICE_GRID[len(drivers)]
+                if local:
+                    _write_data(handle, address + 0x08, pack("<I", 1))
+                _write_data(handle, address + 0x14, pack("<I", grid))
+                _write_data(handle, address + 0x3C, pack("<2I", QUOTA_POLICE_CAR, QUOTA_PLAYER_SKIN))
+                drivers.append({"slot": slot, "role": "police", "local": bool(local), "car": row[15]})
+                human_grids.add(grid)
+            else:
+                drivers.append({"slot": slot, "role": "speeder", "local": bool(local), "car": row[15]})
+                human_grids.add(row[5])
+        slot = total
+        patrols = set()
         for grid_index in QUOTA_AI_POLICE:
             _write_data(handle, config + 0xF8 + slot * 0x54, _quota_row(grid_index, 0, QUOTA_POLICE_CAR, police=True))
+            patrols.add(slot)
             slot += 1
         for grid_index in QUOTA_AI_RESERVES:
             _write_data(handle, config + 0xF8 + slot * 0x54,
                         _quota_row(grid_index, 0, QUOTA_POLICE_CAR, police=True, reserve=True))
             slot += 1
         speeders = []
-        for grid_index, (profile, car) in zip(QUOTA_SPEEDER_GRID, QUOTA_SPEEDERS):
+        free_grids = [grid for grid in QUOTA_SPEEDER_GRIDS if grid not in human_grids]
+        for grid_index, (profile, car) in zip(free_grids, QUOTA_SPEEDERS[:speeder_count]):
             _write_data(handle, config + 0xF8 + slot * 0x54, _quota_row(grid_index, profile, car))
             speeders.append(config + 0xF8 + slot * 0x54)
             slot += 1
         # A LAN grid sends AI rows to the network branch at 0xC8E72, which builds nothing.
         # The native-bot probes redirect these rows to the native AI branch at 0xC8E57.
         self.bot_rows = tuple(speeders)
+        # The LAN race registers the AI patrol but never starts it; the host starts it on the client tick.
+        self.quota_patrol_slots = patrols
+        self.quota_racer_slots = (*range(total), *range(slot - len(speeders), slot))
         _write_data(handle, config + 0xA8, pack("<I", slot))
         _write_data(handle, config + 0xAC, pack("<I", len(QUOTA_AI_POLICE) + len(QUOTA_AI_RESERVES)))
-        _write_data(handle, config + 0xB4, pack("<I", len(QUOTA_SPEEDERS)))
+        _write_data(handle, config + 0xB4, pack("<I", len(speeders)))
         # Single-player Be the Cop values (captured on this build). +0xBC is 40 in the LAN default.
         _write_data(handle, config + 0xBC, pack("<I", QUOTA_OPTION_BC))
         _write_data(handle, config + 0xE8, pack("<I", 1))
         support = self._set_quota_support(handle, base, config)
         self.quota_config = config
-        return {"status": "solo host police roster", "support": support, "host_car": QUOTA_POLICE_CAR,
-                "host_skin": QUOTA_PLAYER_SKIN, "ai_police": len(QUOTA_AI_POLICE),
-                "ai_reserves": len(QUOTA_AI_RESERVES),
-                "speeders": [list(pair) for pair in QUOTA_SPEEDERS], "total": slot}
+        if self.sync_settings:
+            # The host sends the speeders' poses; every PC holds the same rows in the same slots.
+            self.sync_config = config
+            self.sync_cars = tuple(read_words(handle, config + 0xF8 + s * 0x54 + 0x3C, 1)[0]
+                                   for s in range(total))
+        return {"status": "police roster", "drivers": drivers, "support": support,
+                "ai_police": len(QUOTA_AI_POLICE), "ai_reserves": len(QUOTA_AI_RESERVES),
+                "speeders": [list(pair) for pair in QUOTA_SPEEDERS[:len(speeders)]], "total": slot}
+
+    def _quota_patrol_action(self, handle, base: int):
+        """Start the Be the Cop AI patrol with the native patrol routine used for paired pursuits."""
+        state, = read_words(handle, base + GAME_STATE_POINTER, 1) or (0,)
+        world, config = (read_words(handle, state + 0x44, 2) if state else None) or (0, 0)
+        network, = (read_words(handle, state + 0x68, 1) if state else None) or (0,)
+        phase, = (read_words(handle, network + 8, 1) if network else None) or (0,)
+        if (not world or not config
+                or read_words(handle, config + 0x94, 2) != (5, BE_THE_COP_RACE_KIND)):
+            self.quota_patrol_slots = set()  # the race is over
+            return None
+        if phase & 0xFFFF != 5:
+            return None  # wait until the race is running
+        if self.quota_patrol_slots <= self.patrol_seed_points.keys():
+            self.quota_patrol_slots = set()
+            return None
+        cars = read_words(handle, world + 0x14, 24) or (0,) * 24
+        wrappers = self._police_wrappers(handle, base, cars)
+        return self._plan_patrol_seed(handle, base, world, wrappers, monotonic(),
+                                      patrol_slots=self.quota_patrol_slots,
+                                      racer_slots=self.quota_racer_slots)
 
     def _set_quota_support(self, handle, base: int, config: int) -> dict:
         before = {}
@@ -3210,6 +3277,11 @@ class RaceSetupTrace:
             if self.quota_config:
                 payload["native_be_the_cop_support"] = self._set_quota_support(handle, base, self.quota_config)
                 self.quota_config = 0
+                if self.quota_patrol_slots:
+                    self.patrol_seed_points = {}
+                    self.patrol_seed_at = 0.0
+                    self._arm(handle, base, LAN_CLIENT_TICK)
+                    payload["native_be_the_cop_patrols"] = sorted(self.quota_patrol_slots)
             self.previous_bots = {address: row for address in self.bot_rows
                                   if (row := read_words(handle, address, 21)) is not None}
             self.netstats_bots = {

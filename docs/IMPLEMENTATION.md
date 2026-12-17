@@ -44,6 +44,8 @@ The player's police support comes from VA `0x502A60(type, count)`, which stores 
 
 AI speeder rows on a LAN grid reach the network branch at VA `0x4C8E72` and are not built. The native-bot redirect to VA `0x4C8E57` builds them. AI police rows reach the police constructor but did not appear on track in solo LAN tests.
 
+Roles follow the roster order, which is the join order. A local police driver gets +0x08 and the police constructor with its controller. A remote police driver keeps its network row with the police car, because +0x08 would build it as AI police. With LAN Sync configured, the mod sets the sync roster to the human cars so that the host sends the AI speeders' poses, as for Single Race bots. Only the host starts the AI patrol, with the native patrol routine at VA `0xAB860` from the LAN client tick.
+
 Target design: the first two players to join are police drivers, with one AI police car. The remaining places are human racers or AI racers, depending on how many players are connected. Next steps after the first live test:
 
 - Read the Quota constructor and its per-slot setup to find how it chooses the police player and the AI speeders, and whether it handles more than one human.
