@@ -585,45 +585,71 @@ class RaceTypeMenu(unittest.TestCase):
 class NativeBeTheCopRoster(unittest.TestCase):
     CONFIG = 0x1900_0000
 
-    def lan_race(self, g, host=(1, 0, 0), total=1, humans=1):
+    def lan_race(self, g, host=(1, 0, 0), total=1, humans=1, class_setting=40):
         c = self.CONFIG
         g.mem.put(c + 0x94, 5, tr.BE_THE_COP_RACE_KIND, 0, 0, 0, total, 0, humans, 0)
         for slot in range(24):
             g.mem.put(c + 0xF8 + slot * 0x54, *([0] * 21))
         g.mem.put(c + 0xF8, *host, 0, 0, 3, *([0] * 9), 15, 0, *([0] * 4))
         g.mem.put(c + 0xE8, 3)
+        g.mem.put(c + tr.QUOTA_CLASS_OPTION, class_setting)
 
     def row(self, g, slot):
         return g.mem.read_words(None, self.CONFIG + 0xF8 + slot * 0x54, 21)
 
-    def test_solo_host_matches_single_player(self):
-        g = Game(0)
-        self.lan_race(g)
+    def build(self, g, **kw):
         with PatchedModule(g), tempfile.TemporaryDirectory() as d:
-            t = tr.RaceSetupTrace(Path(d) / "r.jsonl", lan_be_the_cop_menu=True)
-            result = t._setup_lan_quota(None, BASE, self.CONFIG)
+            t = tr.RaceSetupTrace(Path(d) / "r.jsonl", lan_be_the_cop_menu=True, **kw)
+            return t, t._setup_lan_quota(None, BASE, self.CONFIG)
+
+    def test_solo_host_roster(self):
+        g = Game(0)
+        self.lan_race(g)                       # class 3 (kClass3 = 40)
+        t, result = self.build(g)
         self.assertEqual(result["status"], "police roster")
+        self.assertEqual(result["class"], 3)
         host = self.row(g, 0)
-        self.assertEqual((host[0], host[2], host[5], host[15], host[16]), (1, 1, 8, 7, 15))
+        self.assertEqual((host[0], host[2], host[5]), (1, 1, 8))
+        self.assertIn(host[15], tr.POLICE_BY_CLASS[3])
+        self.assertEqual(host[16], tr.PLAYER_POLICE_SKIN)
         cop = self.row(g, 1)
-        self.assertEqual((cop[0], cop[2], cop[5], cop[15]), (0, 1, 10, 7))
+        self.assertEqual((cop[0], cop[2], cop[5]), (0, 1, 10))
         reserves = [self.row(g, s) for s in (2, 3)]
-        self.assertEqual([(r[2], r[3], r[5], r[15]) for r in reserves], [(1, 1, 13, 7), (1, 1, 14, 7)])
-        speeders = [self.row(g, s) for s in range(4, 8)]
-        self.assertEqual([(r[2], r[13], r[15]) for r in speeders],
-                         [(0, p, c) for p, c in tr.QUOTA_SPEEDERS])
+        self.assertEqual([(r[2], r[3], r[5]) for r in reserves], [(1, 1, 13), (1, 1, 14)])
+        for r in (cop, *reserves):
+            self.assertIn(r[15], tr.POLICE_BY_CLASS[3])
+        speeders = [self.row(g, s) for s in range(4, 10)]
+        self.assertEqual([r[13] for r in speeders], list(tr.QUOTA_SPEEDER_PROFILES))
+        self.assertTrue(all(r[2] == 0 and tr.CAR_CLASSES[r[15]] == 3 for r in speeders))
+        self.assertEqual(len({r[15] for r in speeders}), 6)   # six different class-3 racers
         counts = g.mem.read_words(None, self.CONFIG + 0xA8, 4)
-        self.assertEqual(counts, (8, 3, 1, 4))
+        self.assertEqual(counts, (10, 3, 1, 6))
         self.assertEqual(g.mem.read_words(None, self.CONFIG + 0xE8, 1), (1,))
-        self.assertEqual(g.mem.read_words(None, self.CONFIG + 0xBC, 1), (43,))
+        self.assertEqual(g.mem.read_words(None, self.CONFIG + tr.QUOTA_CLASS_OPTION, 1), (40,))  # kept
         support = BASE + tr.POLICE_SUPPORT_COUNTS
         self.assertEqual(g.mem.read_words(None, support + 4 * 3, 1), (3,))   # backup
         self.assertEqual(g.mem.read_words(None, support + 4 * 7, 2), (3, 3))  # helicopter, roadblock
         copy = self.CONFIG + tr.RACE_SUPPORT_COUNTS
         self.assertEqual([g.mem.read_words(None, copy + 4 * k, 1)[0] for k in (3, 7, 8)], [3, 3, 3])
-        self.assertEqual(self.row(g, 8), (0,) * 21)
+        self.assertEqual(self.row(g, 10), (0,) * 21)
         # Speeders are registered for the native AI branch redirect.
-        self.assertEqual(t.bot_rows, tuple(self.CONFIG + 0xF8 + s * 0x54 for s in range(4, 8)))
+        self.assertEqual(t.bot_rows, tuple(self.CONFIG + 0xF8 + s * 0x54 for s in range(4, 10)))
+
+    def test_without_class_police_drive_diablo_or_murcielago(self):
+        for setting in (43, 44, 0):            # kRandomClass, kClassSame, unset
+            g = Game(0)
+            self.lan_race(g, class_setting=setting)
+            _, result = self.build(g)
+            self.assertIsNone(result["class"])
+            self.assertIn(self.row(g, 0)[15], (8, 16))
+            self.assertTrue(all(tr.CAR_CLASSES[self.row(g, s)[15]] == 2 for s in range(4, 10)))
+
+    def test_class_without_police_model(self):
+        g = Game(0)
+        self.lan_race(g, class_setting=38)     # class 1
+        _, result = self.build(g)
+        self.assertIn(self.row(g, 0)[15], (8, 16))
+        self.assertTrue(all(tr.CAR_CLASSES[self.row(g, s)[15]] == 1 for s in range(4, 10)))
 
     def test_patrol_start_waits_for_race_and_stops_after(self):
         g = Game(0)
@@ -637,7 +663,7 @@ class NativeBeTheCopRoster(unittest.TestCase):
             t = tr.RaceSetupTrace(Path(d) / "r.jsonl", lan_be_the_cop_menu=True)
             t._setup_lan_quota(None, BASE, self.CONFIG)
             self.assertEqual(t.quota_patrol_slots, {1})
-            self.assertEqual(t.quota_racer_slots, (0, 4, 5, 6, 7))
+            self.assertEqual(t.quota_racer_slots, (0, 4, 5, 6, 7, 8, 9))
             self.assertIsNone(t._quota_patrol_action(None, BASE))
             self.assertEqual(t.quota_patrol_slots, {1})
             t.patrol_seed_points[1] = None   # started (or already deployed by the game)
@@ -667,15 +693,16 @@ class NativeBeTheCopRoster(unittest.TestCase):
                 row = self.row(g, slot)
                 # Only the local police driver takes the police constructor; a remote one stays networked.
                 self.assertEqual(row[2], int(slot == local_slot))
-                self.assertEqual((row[15], row[16]), (7, 15))
+                self.assertIn(row[15], tr.POLICE_BY_CLASS[3])
+                self.assertEqual(row[16], tr.PLAYER_POLICE_SKIN)
             self.assertEqual((self.row(g, 2)[2], self.row(g, 2)[15]), (0, 3))
             # AI police, then speeders on grid places the human racer does not use.
-            speeders = [self.row(g, s) for s in range(6, 10)]
+            speeders = [self.row(g, s) for s in range(6, 12)]
             self.assertNotIn(5, [r[5] for r in speeders])
-            self.assertEqual(t.sync_cars, (7, 7, 3))
-            self.assertEqual(t.quota_racer_slots, (0, 1, 2, 6, 7, 8, 9))
+            self.assertEqual(t.sync_cars, (self.row(g, 0)[15], self.row(g, 1)[15], 3))
+            self.assertEqual(t.quota_racer_slots, (0, 1, 2, 6, 7, 8, 9, 10, 11))
             rosters[local_slot] = [tuple(v for i, v in enumerate(self.row(g, s)) if i not in (0, 1, 2))
-                                   for s in range(10)]
+                                   for s in range(12)]
         # Apart from the local/remote flags, every PC builds the same roster.
         self.assertEqual(rosters[0], rosters[1])
         self.assertEqual(rosters[1], rosters[2])

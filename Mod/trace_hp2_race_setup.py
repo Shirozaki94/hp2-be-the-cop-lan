@@ -99,15 +99,19 @@ BE_THE_COP_TEXT = 0x2BD
 BE_THE_COP_RACE_KIND = 10
 BE_THE_COP_MAX_HUMAN_COPS = 2
 # Single-player Be the Cop roster captured on this build (Single Challenge, Be the Cop).
-QUOTA_POLICE_CAR = 7          # Crown Victoria, for the player and the AI police
-QUOTA_PLAYER_SKIN = 15
 QUOTA_HUMAN_POLICE_GRID = (8, 9)    # first and second police driver
 QUOTA_AI_POLICE = (10,)       # target design: one AI police car on patrol; grid indices from single player
 # Backup and roadblocks draw on reserve rows (+0x0C = 1). Single player has two at grid 13 and 14.
 QUOTA_AI_RESERVES = (13, 14)
-QUOTA_SPEEDERS = ((40, 17), (37, 17), (9, 21), (11, 21))  # (AI profile +0x34, car +0x3C)
+QUOTA_SPEEDERS = ((40, 17), (37, 17), (9, 21), (11, 21), (10, 9), (39, 9))  # single player: (AI profile, car)
+QUOTA_SPEEDER_PROFILES = tuple(profile for profile, _ in QUOTA_SPEEDERS)
+# Race option +0xBC holds the host's class setting: kClass1..kClass5 = 38..42 (enum table at VA 0x6983A0);
+# kRandomClass (43) and kClassSame (44) mean no class. Without a class, police drive a Diablo or a Murcielago.
+QUOTA_CLASS_OPTION = 0xBC
+QUOTA_FIRST_CLASS = 38
+QUOTA_DEFAULT_POLICE = (8, 16)        # Lamborghini Diablo VT, Lamborghini Murcielago
+QUOTA_DEFAULT_CLASS = 2
 QUOTA_SPEEDER_GRIDS = (7, 6, 5, 4, 3, 2, 1, 0)  # the first free ones, after human racers
-QUOTA_OPTION_BC = 43
 # Player police support: VA 0x502A60(type, count) stores counts at VA 0x72CB00 + 4 * type.
 # Single-player Be the Cop calls it for type 8 (roadblock), 7 (helicopter) and 3 (backup);
 # the LAN race never does, so the HUD shows 0. Events in Top Cop.ini use at most 3 of each.
@@ -402,6 +406,35 @@ def _quota_row(grid_index: int, profile: int, car: int, police: bool = False,
     pack_into("<I", row, 0x3C, car)
     pack_into("<I", row, 0x44, 1)
     return bytes(row)
+
+
+def _quota_class(setting: int) -> int | None:
+    """The host's class (1-5) from race option +0xBC, or None when no class is set."""
+    car_class = setting - QUOTA_FIRST_CLASS + 1
+    return car_class if 1 <= car_class <= 5 else None
+
+
+def _quota_cars(car_ids: tuple[int, ...], setting: int, police_count: int,
+                speeder_count: int) -> tuple[list[int], list[int]]:
+    """Police and speeder cars for Be the Cop, the same on every PC for the same roster.
+
+    Police: random police cars of the host's class; classes without a police model and races
+    without a class use the Diablo or the Murcielago. Speeders: random racers of the class
+    (class 2 without one). The Crown Victoria is used only for class 5 police.
+    """
+    car_class = _quota_class(setting)
+    police_pool = list(POLICE_BY_CLASS.get(car_class, ())) or list(QUOTA_DEFAULT_POLICE)
+    racer_pool = [car for car in RACERS_BY_CLASS[car_class or QUOTA_DEFAULT_CLASS] if car != 7]
+    rng = _lan_lineup_random(car_ids, b"be-the-cop" + bytes((setting & 0xFF,)))
+    police = [rng.choice(police_pool) for _ in range(police_count)]
+    speeders = rng.sample(racer_pool, min(speeder_count, len(racer_pool)))
+    speeders.extend(rng.choice(racer_pool) for _ in range(speeder_count - len(speeders)))
+    return police, speeders
+
+
+def _quota_police_skin(car: int) -> int:
+    # Skin 0x10 selects a car's police appearance (VA 0x430610); the Crown Victoria uses 15.
+    return 15 if car == 7 else PLAYER_POLICE_SKIN
 
 
 def _lan_lineup_random(car_ids: tuple[int, ...], group: bytes) -> Random:
@@ -2659,6 +2692,11 @@ class RaceSetupTrace:
             row = read_words(handle, config + 0xF8 + slot * 0x54, 21)
             if row is None or row[:3] != (0, 0, 0):
                 return {"status": "skipped: roster slot in use", "slot": slot}
+        setting, = read_words(handle, config + QUOTA_CLASS_OPTION, 1) or (0,)
+        human_cops = min(BE_THE_COP_MAX_HUMAN_COPS, total)
+        ai_police = len(QUOTA_AI_POLICE) + len(QUOTA_AI_RESERVES)
+        police_cars, speeder_cars = _quota_cars(tuple(row[15] for row in rows), setting,
+                                                human_cops + ai_police, speeder_count)
         drivers = []
         human_grids = set()
         for slot, row in enumerate(rows):
@@ -2666,28 +2704,31 @@ class RaceSetupTrace:
             local = row[0] and not row[1]
             if len([d for d in drivers if d["role"] == "police"]) < BE_THE_COP_MAX_HUMAN_COPS:
                 grid = QUOTA_HUMAN_POLICE_GRID[len(drivers)]
+                car = police_cars[len(drivers)]
                 if local:
                     _write_data(handle, address + 0x08, pack("<I", 1))
                 _write_data(handle, address + 0x14, pack("<I", grid))
-                _write_data(handle, address + 0x3C, pack("<2I", QUOTA_POLICE_CAR, QUOTA_PLAYER_SKIN))
-                drivers.append({"slot": slot, "role": "police", "local": bool(local), "car": row[15]})
+                _write_data(handle, address + 0x3C, pack("<2I", car, _quota_police_skin(car)))
+                drivers.append({"slot": slot, "role": "police", "local": bool(local), "car": row[15],
+                                "police_car": car})
                 human_grids.add(grid)
             else:
                 drivers.append({"slot": slot, "role": "speeder", "local": bool(local), "car": row[15]})
                 human_grids.add(row[5])
         slot = total
         patrols = set()
+        ai_cars = iter(police_cars[human_cops:])
         for grid_index in QUOTA_AI_POLICE:
-            _write_data(handle, config + 0xF8 + slot * 0x54, _quota_row(grid_index, 0, QUOTA_POLICE_CAR, police=True))
+            _write_data(handle, config + 0xF8 + slot * 0x54, _quota_row(grid_index, 0, next(ai_cars), police=True))
             patrols.add(slot)
             slot += 1
         for grid_index in QUOTA_AI_RESERVES:
             _write_data(handle, config + 0xF8 + slot * 0x54,
-                        _quota_row(grid_index, 0, QUOTA_POLICE_CAR, police=True, reserve=True))
+                        _quota_row(grid_index, 0, next(ai_cars), police=True, reserve=True))
             slot += 1
         speeders = []
         free_grids = [grid for grid in QUOTA_SPEEDER_GRIDS if grid not in human_grids]
-        for grid_index, (profile, car) in zip(free_grids, QUOTA_SPEEDERS[:speeder_count]):
+        for grid_index, profile, car in zip(free_grids, QUOTA_SPEEDER_PROFILES, speeder_cars):
             _write_data(handle, config + 0xF8 + slot * 0x54, _quota_row(grid_index, profile, car))
             speeders.append(config + 0xF8 + slot * 0x54)
             slot += 1
@@ -2705,8 +2746,6 @@ class RaceSetupTrace:
         _write_data(handle, config + 0xA8, pack("<I", slot))
         _write_data(handle, config + 0xAC, pack("<I", len(QUOTA_AI_POLICE) + len(QUOTA_AI_RESERVES)))
         _write_data(handle, config + 0xB4, pack("<I", len(speeders)))
-        # Single-player Be the Cop values (captured on this build). +0xBC is 40 in the LAN default.
-        _write_data(handle, config + 0xBC, pack("<I", QUOTA_OPTION_BC))
         _write_data(handle, config + 0xE8, pack("<I", 1))
         support = self._set_quota_support(handle, base, config)
         self.quota_config = config
@@ -2717,7 +2756,9 @@ class RaceSetupTrace:
                                    for s in range(total))
         return {"status": "police roster", "drivers": drivers, "support": support,
                 "ai_police": len(QUOTA_AI_POLICE), "ai_reserves": len(QUOTA_AI_RESERVES),
-                "speeders": [list(pair) for pair in QUOTA_SPEEDERS[:len(speeders)]], "total": slot}
+                "class": _quota_class(setting), "class_setting": setting,
+                "ai_police_cars": police_cars[human_cops:], "speeder_cars": speeder_cars[:len(speeders)],
+                "total": slot}
 
     def _quota_patrol_action(self, handle, base: int):
         """Start the Be the Cop AI patrol with the native patrol routine used for paired pursuits."""
