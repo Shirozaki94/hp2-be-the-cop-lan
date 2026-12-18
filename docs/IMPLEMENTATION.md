@@ -38,6 +38,8 @@ The race factory at VA `0x501240` dispatches LAN races (subtype 5) to VA `0x5026
 
 `--lan-be-the-cop-menu` stops at VA `0x484288` after the stock items. It replays the Lap Knockout item block from VA `0x4841EA` once and replaces the pushed text id at VA `0x484209` with `0x2BD` and the value at VA `0x484218` with 10.
 
+Race option `+0xBC` holds the host's class setting as the game's class enum (table at VA `0x6983A0`): `kClass1`–`kClass5` are 38–42, `kRandomClass` 43 and `kClassSame` 44. The LAN network setup copies it from the host on every PC, so the mod picks police and speeder cars from it deterministically.
+
 Single-player Be the Cop on this build sets race options +0xA8 total 12, +0xAC police 5, +0xB0 humans 1, +0xB4 opponents 6, +0xB8 traffic 4, +0xBC 43 and +0xE8 1. The human row has +0x08 = 1 (police), model 7 (Crown Victoria) and skin 15. The grid builder at VA `0x4C8DE2` sends every row with +0x08 set to the police constructor at VA `0x4CA0E0`. A local human passes its controller index and drives the car. A row without a local controller index (-1), including a remote human, becomes an AI police car. Remote human police drivers therefore need their own construction path before two-PC Be the Cop can work.
 
 The player's police support comes from VA `0x502A60(type, count)`, which stores counts at VA `0x72CB00 + 4 * type`: 8 roadblocks, 7 helicopters and 3 backup units. Top Cop events read them from `m_numRoadBlock`, `m_numCopter` and `m_numBackUp`. The single-player Be the Cop screen sets all three from config `+0x904`. A virtual race routine at VA `0x502C20` copies them into the race config at `+0x8DC + 4 * type`, and the HUD (VA `0x476230`) and race code (VA `0x4FEB76`, `0x503657`) read that copy through VA `0x5356A0`. The LAN race sets neither, so the HUD shows 0. The mod writes 3 of each to both places when it builds the roster and again when the grid is complete. In single player, support can only be called during a pursuit.
@@ -48,9 +50,53 @@ Roles follow the roster order, which is the join order. A local police driver ge
 
 Busts in the Be the Cop race go through Quota vtable slot 31 at VA `0x4FB470` (police slot, suspect slot, time). The police code at VA `0x4A87EA` calls it after a bust. The mod captures that call on the PC where it happened. A guest reports it to the host over a new uplink (`GUEST_COP_EVENT`), and the host announces it as event 15 with target `(police + 1) * 24 + suspect`. Each other PC replays the same handler on its race. If the speeder's record is still racing after the replay, the host, which owns the AI speeders, also records the arrest with VA `0x503EE0`. A human speeder is arrested with F8 held for 180 steps within 15 m at or below 36 km/h, as in the F8 mode. The police PC reports event 16, and the speeder's own PC applies VA `0x503EE0`. The AI patrol's pose reaches the guest through the physical-patrol path of `--native-lan-police`. The race record helper accepts the Quota vtable `0x664828`, so a human speeder busted by AI police is reported as in Single Race.
 
+With two humans, Be the Cop uses the paired-pursuit path: five AI police rows (one patrol and four reserves) alternate ownership between host and guest, so each PC calls backup and roadblocks from its own reserves and sends the result to the other, and police radio is captured on both. The race end routine (vtable slot 3, VA `0x4FD1E0`) is shared with Single Race; on LAN only the host runs it past VA `0x4FD219`, and guests follow the network phase. The host defers every native end until each speeder's record is finished or busted, then calls the routine with 4 seconds.
+
+With a police driver on the grid, the AI spawn at VA `0x4C9DB0` gives speeders the Quota perp controller (prototype 5), and the Be the Cop race releases perps one at a time. As in Hot Pursuit on PS2, the mod clears that flag at the spawn call (VA `0x4C8E6B`, byte at `[esp+0xC]`), so speeders are stock racers (prototype 0, profile 3) that all race to the finish. The Quota bust handler leaves the speeder's record racing, so the race end counts captured busts.
+
+The Quota race leaves vtable slot 30 (lap completed, VA `0x4FB600`) empty, so racers never finish there. For speeder slots the mod redirects it to the Single Race handler at VA `0x4FEBC0`, which records laps and the finish. Police slots keep the empty handler. The race shows one car at a time, so after the start the mod enables every hidden, unbusted speeder through its controller (actor `+0x1F34`, linked back through `+0x170`) with VA `0x4CC920`, and logs each speeder's state as `lan_quota_speeder`.
+
 Target design: the first two players to join are police drivers, with one AI police car. The remaining places are human racers or AI racers, depending on how many players are connected. Next steps after the first live test:
 
 - Read the Quota constructor and its per-slot setup to find how it chooses the police player and the AI speeders, and whether it handles more than one human.
 - Assign the police role by join order in the native LAN roster at VA `0x4E4954`, with at most two human police drivers.
 - Limit native AI police to one unit and fill the remaining grid with AI racers.
 - Synchronize tickets, busts and the time limit through the existing acknowledged event stream.
+
+## Losing a pursuit by distance
+
+Two static suspect entries (VA 0x7030B0 and 0x703124, 0x74 bytes each) describe the active pursuits: +0x2C is the suspect's controller (its +0x170 the actor) and +0x60 the pursuit index (-1 when none). The police manager (static object VA 0x703348, pursuit array at +0x84) ends a pursuit as escaped with `thiscall` VA 0x4AC6E0(entry) (`ret 4`): it calls the pursuit's end at 0x4AEC10, which posts cop event 7 (`CopEventSpeederEscaped`) to every pursuing unit and releases the helicopter, then sets +0x60 to -1. The native game never calls it for a human police driver chasing a racer, so the client tick does: when the local police driver's car is farther than 250 m (`QUOTA_LOSE_DISTANCE`) from a pursued speeder for 5 s (`QUOTA_LOSE_SECONDS`), it calls the routine and logs `lan_quota_pursuit_lost`.
+
+## Busted racers are out; AI racers do not reset
+
+The Quota bust handler (vtable slot 31, VA 0x4FB470) takes (police, suspect, time) but books the arrest on the police car's record only, so an AI racer that was busted reset onto the track and raced on. After it runs (probe at its entry; the arrest is queued and handled on the next client tick), the PC that owns the AI (solo or LAN host) calls the LAN race's busted routine VA 0x503EE0 for the suspect: bust count +0x20 and DNF time +0x374 on the racer record, then VA 0x5006C0 takes the car out of the race, as an eliminated car in Lap Knockout. The race-end call it can make is deferred by the Be the Cop end rule.
+
+AI cars reset themselves in VA 0x4C3B80 / 0x4C3CF0 when (race clock - controller+0x25C) exceeds `Racer.ManualResetTime` (AI tunables at [0x83C024]+0x4C, +0x14A1C; `Racer.ResetSpeedMPH` +0x14A20, `Racer.FastResetDist` +0x14A24). Each client tick writes the race clock to +0x25C of every AI racer's controller, so a crashed or stuck racer stays where it is and can be arrested. AI police keep resetting normally.
+
+The speeders are enabled once at the start (VA 0x4CC920); after that the game hides and shows far cars itself. The first tick logs `lan_quota_start_positions` (police driver and racers).
+
+## Support: 10 of each, icons on LAN
+
+Backup, helicopter and roadblock start at 10 each (`QUOTA_SUPPORT`). The top-left icons are HudStaticArt widgets (`HSA_IND_BACKUP`, `HSA_IND_HELI`, `HSA_IND_ROADBLOCKS` in `pc.view.hud.1p.view`); VA 0x476736 shows them only for a police player outside a network game (`jne` at VA 0x476755 after VA 0x4E49A0). The mod replaces that `jne` with two `nop`s in the running game when it sets the support counts, so the icons show next to the counts on LAN. Nothing is changed on disk.
+
+Solo (`--lan-be-the-cop-menu` without a sync peer) runs the same Be the Cop client tick as LAN (`_quota_tick`): end rule, pursuit escape, busted racers out of the race, AI racers held from resetting.
+
+## Normal start grid
+
+VA 0x41B290 builds the start positions (world+0x2BC, 12 bytes per grid index). When every human row is police (+0x00 and +0x08 set) and there are AI racers, it uses the Hot Pursuit layout: the police at the police spawn points and the racers spread evenly around the whole track (they started up to 1 km apart). The builder (thiscall world, no arguments) now runs twice. The first, native pass gives the human police the track's police start points ([[game+0x24]+0x18], up to three, beside the road) with their matrices (world+0x3DC, 36 bytes per grid index). At its return (VA 0x41AFFF / 0x41B14E) the mod keeps the police positions and matrices, hides the human police flags and calls the builder again, which lines the racers up on the normal start grid; at the second return the police entries of the first pass are written back and the flags restored. Log: `lan_quota_police_starts`.
+
+## Lost suspect on the radio
+
+The native escape (VA 0x4AC370) queues speech event 0xC (suspect lost) on the speech manager ([game+0x54], VA 0x524C40, 11 arguments: event, channel, 0, 0, 0, 0, car description, 0, 0, 0, 0; car description from the table at VA 0x662338 keyed by the controller's +0x164) before it ends the pursuit. The mod's escape does the same: the radio call first, then VA 0x4AC6E0.
+
+## Race end: finished racers
+
+The lap probe works out when the LAN lap handler finishes a racer (lap reaching config+0xE4, or the first lap on a point-to-point track) and counts it as finished for the end rule, so the race ends for the police drivers once every racer has finished or been busted.
+
+## Arrest bar
+
+The cuffometer (`WCuffometer`, update VA 0x453A40) shows the viewer car's own bust meter, read through VA 0x414100 (controller suspect state +0x34: +0x14 progress over +0x10 needed), and hides itself in race kinds 10 and 4. While the local police driver's pursuit chases a racer (police controller c: pursuit [c + [[c+4]+0x10] + 0xC], suspect controller +0x2C, actor +0x170), a probe after the viewer lookup (VA 0x453A55) puts that racer's actor in ecx and `[ebp-0x10]`, clears esi and resumes at the meter read (VA 0x453A8C), so the bar fills as that racer is being busted. The probe is rearmed at VA 0x453A57 (native path) or VA 0x453A8C (redirected path).
+
+## Three AI patrols
+
+The roster has three AI police patrols (grid 10, 11, 12) next to the reserves (grid 13, 14; with two police drivers 13 to 16). Each patrol is started on the client tick at a track spawn point away from the racers; they chase racers like the police drivers do, and a bust by an AI unit goes through the same Quota bust handler, so the racer is taken out of the race.
