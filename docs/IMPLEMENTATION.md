@@ -81,13 +81,13 @@ Backup, helicopter and roadblock start at 10 each (`QUOTA_SUPPORT`). The top-lef
 
 Solo (`--lan-be-the-cop-menu` without a sync peer) runs the same Be the Cop client tick as LAN (`_quota_tick`): end rule, pursuit escape, busted racers out of the race, AI racers held from resetting.
 
-## Normal start grid
+## Normal start grid, police ahead
 
-VA 0x41B290 builds the start positions (world+0x2BC, 12 bytes per grid index). When every human row is police (+0x00 and +0x08 set) and there are AI racers, it uses the Hot Pursuit layout: the police at the police spawn points and the racers spread evenly around the whole track (they started up to 1 km apart). The builder (thiscall world, no arguments) now runs twice. The first, native pass gives the human police the track's police start points ([[game+0x24]+0x18], up to three, beside the road) with their matrices (world+0x3DC, 36 bytes per grid index). At its return (VA 0x41AFFF / 0x41B14E) the mod keeps the police positions and matrices, hides the human police flags and calls the builder again, which lines the racers up on the normal start grid; at the second return the police entries of the first pass are written back and the flags restored. Log: `lan_quota_police_starts`.
+VA 0x41B290 builds the start positions (world+0x2BC, 12 bytes per grid index) and matrices (world+0x3DC, 36 bytes each). When every human row is police (+0x00 and +0x08 set) and there are AI racers, it uses the Hot Pursuit layout: the police at the police spawn points and the racers spread evenly around the whole track. The mod clears the human police flags at its entry (probe at VA 0x41B290), so the racers line up on the normal start grid, and sets them again at its returns (VA 0x41AFFF, 0x41B14E). There it moves the human police drivers' grid entries 300 m (`QUOTA_POLICE_LEAD`) ahead of the leading racer (lowest grid index) along the racing line: spline [0x722F88] -> data +0x1C, node count +0x14, nodes +0x20 (x, y, -z floats; VA 0x4D8A90, 0x4D8CB0), walked in the race direction (back of the grid to its front). The matrix is the leading racer's, turned about the vertical by the change of road direction; a second police driver waits 25 m further. Log: `lan_quota_police_starts`.
 
 ## Lost suspect on the radio
 
-The native escape (VA 0x4AC370) queues speech event 0xC (suspect lost) on the speech manager ([game+0x54], VA 0x524C40, 11 arguments: event, channel, 0, 0, 0, 0, car description, 0, 0, 0, 0; car description from the table at VA 0x662338 keyed by the controller's +0x164) before it ends the pursuit. The mod's escape does the same: the radio call first, then VA 0x4AC6E0.
+The native escape (VA 0x4AC370) queues a speech event on the speech manager ([game+0x54], VA 0x524C40, 11 arguments: event, channel, 0, 0, 0, 0, car description, 0, 0, 0, 0; car description from the table at VA 0x662338 keyed by the controller's +0x164) before it ends the pursuit. Event 0xC is the unit calling off the chase ("I stopped ..."); the mod uses 0x1B, the suspect-lost call the native escape makes when a human racer gets away (VA 0x4AC5FB), then VA 0x4AC6E0.
 
 ## Race end: finished racers
 
@@ -100,3 +100,11 @@ The cuffometer (`WCuffometer`, update VA 0x453A40) shows the viewer car's own bu
 ## Three AI patrols
 
 The roster has three AI police patrols (grid 10, 11, 12) next to the reserves (grid 13, 14; with two police drivers 13 to 16). Each patrol is started on the client tick at a track spawn point away from the racers; they chase racers like the police drivers do, and a bust by an AI unit goes through the same Quota bust handler, so the racer is taken out of the race.
+
+## Stars on the arrest bar
+
+The cuffometer lights `[state+0]` of its five stars (`[ebp-8]` at VA 0x453B0C). While it shows a chased racer, a probe there sets the count to the support units called since that pursuit started (backup, helicopter, roadblock / spikes, read from config+0x8DC types 3, 7, 8), one star each, at most five.
+
+## AI police and racers
+
+The police manager tracks only two suspects at a time (VA 0x7030B0, 0x703124) and the AI patrols join a pursuit only when one of those exists; in Be the Cop the racers become suspects only when a police driver starts a pursuit on them, so the AI patrols come as backup to that pursuit and do not start their own.

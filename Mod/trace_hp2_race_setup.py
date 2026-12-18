@@ -131,7 +131,9 @@ QUOTA_LOSE_SECONDS = 5.0
 # 0, 0, 0, 0) with the suspect's car description from the table at VA 0x662338 (keyed by the
 # controller's +0x164: key, description, 12 bytes each, -1 ends), then ends the pursuit.
 SPEECH_EVENT = 0x124C40
-SPEECH_SUSPECT_LOST = 0xC
+# Event 0xC is the police unit calling off the chase ("I stopped ..."); 0x1B is the suspect-lost call
+# the native escape uses when a human racer gets away (VA 0x4AC5FB).
+SPEECH_SUSPECT_LOST = 0x1B
 SPEECH_CAR_TABLE = 0x262338
 # Arrest bar: the cuffometer (WCuffometer, VA 0x453A40) shows the viewer car's own bust meter
 # (VA 0x414100: controller suspect state +0x34; +0x14 progress / +0x10 needed) and hides itself in
@@ -142,6 +144,11 @@ SPEECH_CAR_TABLE = 0x262338
 CUFFO_VIEWER = 0x053A55
 CUFFO_NATIVE_NEXT = 0x053A57
 CUFFO_SHOW = 0x053A8C
+# Stars: the cuffometer lights [state+0] of its five stars ([ebp-8] at VA 0x453B0C). For the chased
+# racer they count the support the police called in this pursuit (backup, helicopter, roadblock or
+# spikes; each call one star, at most five).
+CUFFO_STARS = 0x053B0C
+SUPPORT_TYPES = (3, 7, 8)
 # AI reset: VA 0x4C3B80/0x4C3CF0 reset a stuck AI car back onto the track only when
 # (race clock - controller+0x25C) exceeds Racer.ManualResetTime. Keeping +0x25C at the race clock
 # leaves a crashed or stuck racer where it is, so the police can arrest it.
@@ -152,12 +159,15 @@ AI_LAST_RESET = 0x25C
 # start, so the human police flags are cleared while it runs and set again at its two returns.
 START_GRID_BUILD = 0x01B290
 START_GRID_RETURNS = (0x01AFFF, 0x01B14E)
-# The start grid keeps a 3x3 matrix per grid index at world+0x3DC (36 bytes each). The builder takes
-# no arguments (thiscall world). It runs twice: natively first, so the human police get the track's
-# police start points ([[game+0x24]+0x18], up to three, beside the road, with headings), then with the
-# police flags hidden for a normal racer start; the police positions and matrices of the first pass
-# are written back over the second.
+# The start grid keeps a 3x3 matrix per grid index at world+0x3DC (36 bytes each). After the builder,
+# the human police drivers' grid entries are moved QUOTA_POLICE_LEAD metres ahead of the leading racer
+# along the track's racing line: spline [0x722F88] -> data +0x1C, node count +0x14, nodes +0x20
+# (x, y, -z floats, 12 bytes each; VA 0x4D8A90 / 0x4D8CB0). The police matrix is the leading racer's
+# turned by the change of road direction; a second police driver waits QUOTA_POLICE_GAP further on.
 GRID_MATRIX_OFFSET = 0x3DC
+TRACK_SPLINE = 0x322F88
+QUOTA_POLICE_LEAD = 300.0
+QUOTA_POLICE_GAP = 25.0
 QUOTA_END_SECONDS = 4
 QUOTA_SPEEDERS = ((40, 17), (37, 17), (9, 21), (11, 21), (10, 9), (39, 9))  # single player: (AI profile, car)
 QUOTA_SPEEDER_PROFILES = tuple(profile for profile, _ in QUOTA_SPEEDERS)
@@ -354,6 +364,7 @@ VEHICLE_PROBES = {
     CUFFO_VIEWER: (b"\x8b", "quota_cuffo"),
     CUFFO_NATIVE_NEXT: (b"\x33", "quota_cuffo_rearm"),
     CUFFO_SHOW: (b"\xe8", "quota_cuffo_rearm"),
+    CUFFO_STARS: (b"\x8b", "quota_cuffo_stars"),
     START_GRID_BUILD: (b"\x55", "quota_start_grid"),
     START_GRID_RETURNS[0]: (b"\x8b", "quota_start_grid_done"),
     START_GRID_RETURNS[1]: (b"\x8b", "quota_start_grid_done"),
@@ -556,6 +567,89 @@ def _grid_row(handle, address: int) -> dict:
             "field_40": row[0x40 // 4]}
 
 
+def struct_iter_unpack(fmt: str, data: bytes):
+    import struct as _struct
+    return _struct.iter_unpack(fmt, data)
+
+
+def _flat(a, b):
+    """Planar (x, z) direction from a to b, unit length, or None."""
+    dx, dz = b[0] - a[0], b[2] - a[2]
+    length = (dx * dx + dz * dz) ** 0.5
+    return (dx / length, dz / length) if length > 1e-3 else None
+
+
+def plan_police_starts(nodes, racers: dict, count: int, lead: float, gap: float):
+    """Police start points along the racing line, `lead` metres ahead of the leading racer.
+
+    nodes: spline points (x, y, z); racers: grid index -> start position. Returns
+    (front grid, [((x, y, z), (cos, sin)), ...]) where (cos, sin) turns the leading racer's
+    heading onto the road direction at that point, or None.
+    """
+    n = len(nodes)
+    def nearest(point):
+        return min(range(n), key=lambda i: sum((a - b) ** 2 for a, b in zip(nodes[i], point)))
+    # Grid 0 is pole position: the lowest grid index leads, the race runs from the back of the
+    # grid to its front. Walk the spline that way, whichever way its nodes are stored.
+    front, back = min(racers), max(racers)
+    j = nearest(racers[front])
+    forward = _flat(nodes[j], nodes[(j + 1) % n])
+    race = _flat(racers[back], racers[front])
+    if forward is None:
+        return None
+    if race is not None and race[0] * forward[0] + race[1] * forward[1] < 0:
+        nodes = list(reversed(nodes))
+        j = n - 1 - j
+    start_dir = _flat(nodes[j], nodes[(j + 1) % n])
+    places = []
+    travelled, k = 0.0, j
+    target = lead
+    for _ in range(count):
+        steps = 0
+        while travelled < target and steps < n:
+            nxt = (k + 1) % n
+            travelled += sum((a - b) ** 2 for a, b in zip(nodes[k], nodes[nxt])) ** 0.5
+            k, steps = nxt, steps + 1
+        direction = _flat(nodes[k], nodes[(k + 1) % n]) or start_dir
+        cos = start_dir[0] * direction[0] + start_dir[1] * direction[1]
+        sin = start_dir[0] * direction[1] - start_dir[1] * direction[0]
+        places.append((tuple(nodes[k]), (cos, sin, start_dir)))
+        target += gap
+    return front, places
+
+
+def quota_stars(mark, left) -> int:
+    """One star per support unit called since the pursuit started, at most five."""
+    if mark is None or left is None:
+        return 0
+    return max(0, min(5, mark - left))
+
+
+def turn_matrix(m, cos: float, sin: float, heading):
+    """Turn a 3x3 orientation (9 floats) about the vertical axis in the (x, z) plane.
+
+    The car's axes are the rows or the columns; the set that holds a vector along `heading`
+    (the road direction at the leading racer, whose matrix this is) is the one turned.
+    """
+    rows = [m[0:3], m[3:6], m[6:9]]
+    cols = [m[0::3], m[1::3], m[2::3]]
+    def along(vectors):
+        best = 0.0
+        for x, _, z in vectors:
+            length = (x * x + z * z) ** 0.5
+            if length > 1e-3:
+                best = max(best, abs(x * heading[0] + z * heading[1]) / length)
+        return best
+    def turn(v):
+        x, y, z = v
+        return (x * cos - z * sin, y, x * sin + z * cos)
+    if along(rows) >= along(cols):
+        out = [turn(r) for r in rows]
+        return tuple(v for r in out for v in r)
+    out = [turn(c) for c in cols]
+    return tuple(out[c][r] for r in range(3) for c in range(3))
+
+
 class RaceSetupTrace:
     def __init__(self, report: Path, native_lan_bot: bool = False,
                  native_lan_traffic: bool = False, native_lan_police: bool = False,
@@ -589,6 +683,8 @@ class RaceSetupTrace:
         self.quota_finished = set()
         self.quota_cuffo_actor = 0
         self.quota_cuffo_armed = False
+        self.quota_support_mark = None
+        self.quota_stars = 0
         self.quota_grid_config = 0
         self.quota_grid_flags = []
         self.quota_grid_pass = 0
@@ -2994,20 +3090,61 @@ class RaceSetupTrace:
                 return SET_ACTOR_ENABLED, controller, (1,), None, ("quota_show", slot, controller, body)
         return None
 
-    def _quota_police_starts(self, handle, world: int) -> dict:
-        """Grid position and matrix of every human police driver after the native layout."""
+    def _spline_nodes(self, handle, base: int) -> list:
+        spline, = read_words(handle, base + TRACK_SPLINE, 1) or (0,)
+        data, = (read_words(handle, spline + 0x1C, 1) if spline else None) or (0,)
+        words = read_words(handle, data + 0x14, 4) if data else None
+        count, nodes = (words[0], words[3]) if words else (0, 0)
+        if not nodes or not 2 <= count <= 20000:
+            return []
+        raw = C.create_string_buffer(12 * count)
+        if not read_process(handle, nodes, raw, 12 * count, None):
+            return []
+        return [(x, y, -z) for x, y, z in struct_iter_unpack("<3f", raw.raw)]
+
+    def _quota_police_starts(self, handle, base: int, world: int) -> dict:
+        """Grid position and matrix of each human police driver, ahead of the leading racer."""
+        nodes = self._spline_nodes(handle, base)
+        rows = {}
+        for slot in range(24):
+            words = read_words(handle, self.quota_grid_config + 0xF8 + slot * 0x54, 6)
+            if words:
+                rows[slot] = words
+        police = [rows[s][5] for s in sorted(self.quota_police_slots)
+                  if s in rows and rows[s][0] and rows[s][2] and rows[s][5] < 24]
+        racers = [rows[s][5] for s in sorted(self.quota_speeder_slots) if s in rows and rows[s][5] < 24]
+        if not nodes or not police or not racers:
+            return {}
+        def grid_point(grid):
+            words = read_words(handle, world + GRID_POSITION_OFFSET + grid * 12, 3)
+            return unpack("<3f", pack("<3I", *words)) if words else None
+        points = {grid: grid_point(grid) for grid in racers}
+        if any(p is None for p in points.values()):
+            return {}
+        plan = plan_police_starts(nodes, points, len(police), QUOTA_POLICE_LEAD, QUOTA_POLICE_GAP)
+        if plan is None:
+            return {}
+        front, places = plan
+        matrix = read_words(handle, world + GRID_MATRIX_OFFSET + front * 36, 9)
+        if not matrix:
+            return {}
+        base_matrix = unpack("<9f", pack("<9I", *matrix))
         starts = {}
-        for slot in sorted(self.quota_police_slots):
-            row = self.quota_grid_config + 0xF8 + slot * 0x54
-            words = read_words(handle, row, 6)
-            if not words or not words[0] or not words[2] or words[5] >= 24:
-                continue
-            grid = words[5]
-            position = read_words(handle, world + GRID_POSITION_OFFSET + grid * 12, 3)
-            matrix = read_words(handle, world + GRID_MATRIX_OFFSET + grid * 36, 9)
-            if position and matrix and all(isfinite(v) for v in unpack("<3f", pack("<3I", *position))):
-                starts[grid] = pack("<3I", *position), pack("<9I", *matrix)
+        for grid, (position, turn) in zip(police, places):
+            starts[grid] = (pack("<3f", *position), pack("<9f", *turn_matrix(base_matrix, *turn)))
         return starts
+
+    def _quota_support_left(self, handle, base: int):
+        """Backup, helicopter and roadblock units left (the race's copy at config+0x8DC)."""
+        state, = read_words(handle, base + GAME_STATE_POINTER, 1) or (0,)
+        config, = (read_words(handle, state + 0x48, 1) if state else None) or (0,)
+        if not config:
+            return None
+        left = []
+        for kind in SUPPORT_TYPES:
+            count, = read_words(handle, config + RACE_SUPPORT_COUNTS + 4 * kind, 1) or (0,)
+            left.append(count if count < 0x80000000 else 0)
+        return sum(left)
 
     def _quota_chased_actor(self, handle, world: int) -> int:
         """The actor of the racer the local police driver's pursuit chases, or 0.
@@ -3141,7 +3278,12 @@ class RaceSetupTrace:
         self.quota_replaying = False
         self._arm(handle, base, QUOTA_LAP_CALLBACK)
         self._quota_hold_resets(handle, base, world)
-        self.quota_cuffo_actor = self._quota_chased_actor(handle, world)
+        chased = self._quota_chased_actor(handle, world)
+        used = self._quota_support_left(handle, base)
+        if chased != self.quota_cuffo_actor:
+            self.quota_support_mark = used           # a new pursuit starts with no stars
+        self.quota_cuffo_actor = chased
+        self.quota_stars = quota_stars(self.quota_support_mark, used) if chased else 0
         if self.quota_local_police is not None and not self.quota_cuffo_armed:
             self.quota_cuffo_armed = True
             self._arm(handle, base, CUFFO_VIEWER)
@@ -3691,43 +3833,32 @@ class RaceSetupTrace:
             if name.startswith("race_type_"):
                 self._race_type_menu(handle, base, name, context)
             quota_lap = None
-            if name == "quota_start_grid" and self.quota_race and self.quota_grid_config:
-                if self.quota_grid_pass == 0:
-                    # Pass 1, native: every human is police, so the police get the track's
-                    # police start points (beside the road) with their headings.
-                    self.quota_grid_world = context.ecx
-                    self.quota_grid_pass = 1
-                elif self.quota_grid_pass == 2:
-                    # Pass 2: a normal race start for the racers; hide the human police flags.
-                    for slot in sorted(self.quota_police_slots):
-                        row = self.quota_grid_config + 0xF8 + slot * 0x54
-                        human, _, police = read_words(handle, row, 3) or (0, 0, 0)
-                        if human and police:
-                            _write_data(handle, row + 8, pack("<I", 0))
-                            self.quota_grid_flags.append((row + 8, police))
+            if name == "quota_start_grid" and self.quota_race and self.quota_grid_config and self.quota_grid_pass == 0:
+                # A normal race start for the racers: hide the human police flags from the builder.
+                self.quota_grid_world = context.ecx
+                self.quota_grid_pass = 1
+                for slot in sorted(self.quota_police_slots):
+                    row = self.quota_grid_config + 0xF8 + slot * 0x54
+                    human, _, police = read_words(handle, row, 3) or (0, 0, 0)
+                    if human and police:
+                        _write_data(handle, row + 8, pack("<I", 0))
+                        self.quota_grid_flags.append((row + 8, police))
                 for offset in START_GRID_RETURNS:
                     self._arm(handle, base, offset)
-            elif name == "quota_start_grid_done" and self.quota_grid_pass == 1 and self.quota_grid_world:
-                # Keep the police start points, then build the grid again for the racers.
-                self.quota_police_starts = self._quota_police_starts(handle, self.quota_grid_world)
-                self.quota_grid_pass = 2
-                self._arm(handle, base, START_GRID_BUILD)
-                _write_data(handle, context.esp - 4, pack("<I", address))
-                context.esp -= 4
-                context.ecx = self.quota_grid_world
-                context.eip = base + START_GRID_BUILD
             elif name == "quota_start_grid_done":
                 for address_8, police in self.quota_grid_flags:
                     _write_data(handle, address_8, pack("<I", police))
                 self.quota_grid_flags = []
-                if self.quota_grid_pass == 2 and self.quota_grid_world:
-                    for grid, (position, matrix) in self.quota_police_starts.items():
+                if self.quota_grid_pass == 1 and self.quota_grid_world:
+                    # The police drivers wait QUOTA_POLICE_LEAD ahead of the leading racer.
+                    starts = self._quota_police_starts(handle, base, self.quota_grid_world)
+                    for grid, (position, matrix) in starts.items():
                         _write_data(handle, self.quota_grid_world + GRID_POSITION_OFFSET + grid * 12, position)
                         _write_data(handle, self.quota_grid_world + GRID_MATRIX_OFFSET + grid * 36, matrix)
                     self._quota_log({"probe": "lan_quota_police_starts", "positions": {
                         str(grid): [round(v, 1) for v in unpack("<3f", position)]
-                        for grid, (position, _) in self.quota_police_starts.items()}})
-                self.quota_grid_pass = 3
+                        for grid, (position, _) in starts.items()}})
+                self.quota_grid_pass = 2
             if name == "quota_cuffo":
                 if self.quota_race and self.quota_cuffo_actor:
                     # Show the chased racer's bust meter on the police driver's cuffometer.
@@ -3736,8 +3867,11 @@ class RaceSetupTrace:
                     context.esi = 0
                     context.eip = base + CUFFO_SHOW
                     self._arm(handle, base, CUFFO_SHOW)
+                    self._arm(handle, base, CUFFO_STARS)
                 else:
                     self._arm(handle, base, CUFFO_NATIVE_NEXT)
+            elif name == "quota_cuffo_stars":
+                _write_data(handle, context.ebp - 8, pack("<I", self.quota_stars))
             elif name == "quota_cuffo_rearm":
                 if self.quota_race:
                     self._arm(handle, base, CUFFO_VIEWER)
@@ -3765,7 +3899,7 @@ class RaceSetupTrace:
 
         if (netstats_probe or observer_probe or name == "native_patrol_seed_point"
                 or name in ("race_type_item_text", "race_type_item_value", "race_type_items_rearm",
-                            "quota_cuffo", "quota_cuffo_rearm",
+                            "quota_cuffo", "quota_cuffo_rearm", "quota_cuffo_stars",
                             "quota_start_grid", "quota_start_grid_done")
                 or name.startswith(("police_replica_", "replica_vehicle_render", "cop_"))):
             return

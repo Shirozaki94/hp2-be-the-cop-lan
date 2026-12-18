@@ -879,19 +879,36 @@ class QuotaTick(unittest.TestCase):
         self.assertEqual((args[0], args[6], len(args)), (tr.SPEECH_SUSPECT_LOST, 0x40, 11))
         self.assertEqual(completion[:3], ("quota_escape_radio", 1, entry))
 
-    def test_police_start_points_are_kept(self):
-        self.end_setup()
-        config = 0x1A00_0000
-        self.t.quota_grid_config = config
-        self.t.quota_police_slots = frozenset({0})
-        self.game.mem.put(config + 0xF8, 1, 0, 1, 0, 0, 8)           # human police on grid 8
-        position = struct.unpack("<3I", struct.pack("<3f", 10.0, -70.0, 500.0))
-        self.game.mem.put(WORLD + tr.GRID_POSITION_OFFSET + 8 * 12, *position)
-        self.game.mem.put(WORLD + tr.GRID_MATRIX_OFFSET + 8 * 36, *range(1, 10))
-        starts = self.t._quota_police_starts(None, WORLD)
-        self.assertEqual(list(starts), [8])
-        self.assertEqual(struct.unpack("<3f", starts[8][0]), (10.0, -70.0, 500.0))
-        self.assertEqual(struct.unpack("<9I", starts[8][1]), tuple(range(1, 10)))
+    def test_police_start_ahead_of_the_leading_racer(self):
+        # A straight road along +x, a node every 10 m; racers lined up from x=0 to x=50.
+        nodes = [(10.0 * i, 0.0, 0.0) for i in range(100)]
+        racers = {7: (0.0, 0.0, 1.0), 5: (30.0, 0.0, -1.0), 2: (50.0, 0.0, 1.0)}   # grid 2 leads
+        for road in (nodes, nodes[::-1]):        # either storage order of the spline
+            front, places = tr.plan_police_starts(road, racers, 2, 300.0, 25.0)
+            self.assertEqual(front, 2)
+            self.assertEqual([p[0][0] for p in places], [350.0, 380.0])   # 300 m, then 25 m+ further
+            cos, sin, heading = places[0][1]
+            self.assertAlmostEqual(cos, 1.0)
+            self.assertAlmostEqual(sin, 0.0)
+
+    def test_stars_count_support_called_in_the_pursuit(self):
+        self.assertEqual(tr.quota_stars(30, 30), 0)
+        self.assertEqual(tr.quota_stars(30, 28), 2)    # backup, then a roadblock
+        self.assertEqual(tr.quota_stars(30, 20), 5)    # at most five stars
+        self.assertEqual(tr.quota_stars(None, 20), 0)
+
+    def test_turn_matrix_follows_the_road(self):
+        # Car axes as rows, forward along +x; the road turns to +z.
+        m = (1.0, 0.0, 0.0,  0.0, 1.0, 0.0,  0.0, 0.0, 1.0)
+        turned = tr.turn_matrix(m, 0.0, 1.0, (1.0, 0.0))
+        self.assertEqual(tuple(round(v, 6) + 0.0 for v in turned[0:3]), (0.0, 0.0, 1.0))
+        # A yaw-only matrix stored by columns: the forward column is turned, not the row.
+        c, s_ = 0.6, 0.8                       # forward column (0.6, 0, 0.8)
+        m = (c, 0.0, -s_,  0.0, 1.0, 0.0,  s_, 0.0, c)
+        turned = tr.turn_matrix(m, 0.0, 1.0, (c, s_))
+        forward = (turned[0], turned[3], turned[6])
+        self.assertAlmostEqual(forward[0], -s_)
+        self.assertAlmostEqual(forward[2], c)
 
     def test_cuffometer_follows_the_chased_racer(self):
         self.end_setup()
