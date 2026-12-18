@@ -100,13 +100,13 @@ BE_THE_COP_RACE_KIND = 10
 BE_THE_COP_MAX_HUMAN_COPS = 2
 # Single-player Be the Cop roster captured on this build (Single Challenge, Be the Cop).
 QUOTA_HUMAN_POLICE_GRID = (8, 9)    # first and second police driver
-QUOTA_AI_POLICE = (10, 11, 12)  # three AI police cars on patrol that chase and bust the racers too
+QUOTA_AI_POLICE = (10,)       # one AI police car on patrol next to the police drivers
 # Backup and roadblocks draw on reserve rows (+0x0C = 1). Single player has two at grid 13 and 14.
 QUOTA_AI_RESERVES = (13, 14)
 # Two police drivers share the paired-pursuit path: each PC owns alternate police rows and sends
 # its units, roadblocks, spikes and helicopter to the other. The host owns the patrol and two
 # reserves, the guest two reserves, so both can call backup and roadblocks.
-QUOTA_PAIRED_RESERVES = (13, 14, 15, 16)
+QUOTA_PAIRED_RESERVES = (11, 12, 13, 14)
 QUOTA_PAIRED_POLICE = len(QUOTA_AI_POLICE) + len(QUOTA_PAIRED_RESERVES)
 # The race ends when every speeder has finished or been busted. Until then the host defers any
 # native end (VA 0x4FD219); then it calls the race's end routine (vtable slot 3, VA 0x4FD1E0).
@@ -157,8 +157,13 @@ SUPPORT_TYPES = (3, 7, 8)
 # QUOTA_MAX_PURSUITS racers chased at once (the manager tracks two suspects).
 AI_REQUEST_PURSUIT = 0x0A9CD0
 QUOTA_AI_SIGHT = 150.0
-QUOTA_MAX_PURSUITS = 2
+QUOTA_MAX_PURSUITS = 1         # the AI patrol hunts only while no racer is chased
 QUOTA_AI_HUNT_SECONDS = 1.0
+# Siren assist: the police driver's own target pick (VA 0x4C2090) runs once per key press and takes
+# only a car ahead within a narrow angle. While the siren is on (actor+0x62B) without a pursuit, the
+# mod asks (VA 0x4C1C90, slot 57) for the nearest racer within QUOTA_SIREN_REACH, any direction.
+DRIVER_REQUEST_PURSUIT = 0x0C1C90
+QUOTA_SIREN_REACH = 120.0
 # AI reset: VA 0x4C3B80/0x4C3CF0 reset a stuck AI car back onto the track only when
 # (race clock - controller+0x25C) exceeds Racer.ManualResetTime. Keeping +0x25C at the race clock
 # leaves a crashed or stuck racer where it is, so the police can arrest it.
@@ -600,17 +605,15 @@ def plan_police_starts(nodes, racers: dict, count: int, lead: float, gap: float)
     n = len(nodes)
     def nearest(point):
         return min(range(n), key=lambda i: sum((a - b) ** 2 for a, b in zip(nodes[i], point)))
-    # Grid 0 is pole position: the lowest grid index leads, the race runs from the back of the
-    # grid to its front. Walk the spline that way, whichever way its nodes are stored.
-    front, back = min(racers), max(racers)
-    j = nearest(racers[front])
-    forward = _flat(nodes[j], nodes[(j + 1) % n])
-    race = _flat(racers[back], racers[front])
+    # The AI racing line runs in the race direction: the leading racer is the one furthest along it.
+    centre = tuple(sum(p[k] for p in racers.values()) / len(racers) for k in range(3))
+    i = nearest(centre)
+    forward = _flat(nodes[i], nodes[(i + 1) % n])
     if forward is None:
         return None
-    if race is not None and race[0] * forward[0] + race[1] * forward[1] < 0:
-        nodes = list(reversed(nodes))
-        j = n - 1 - j
+    front = max(racers, key=lambda g: (racers[g][0] - centre[0]) * forward[0]
+                + (racers[g][2] - centre[2]) * forward[1])
+    j = nearest(racers[front])
     start_dir = _flat(nodes[j], nodes[(j + 1) % n])
     places = []
     travelled, k = 0.0, j
@@ -698,6 +701,7 @@ class RaceSetupTrace:
         self.quota_stars = 0
         self.quota_ai_police = frozenset()
         self.quota_hunt_at = 0.0
+        self.quota_siren_at = 0.0
         self.quota_grid_config = 0
         self.quota_grid_flags = []
         self.quota_grid_pass = 0
@@ -3183,16 +3187,9 @@ class RaceSetupTrace:
             return 0, None
         return controller, self._body_point(handle, body)
 
-    def _quota_hunt_action(self, handle, base: int, world: int):
-        """An idle AI patrol asks for a pursuit on the nearest racer nobody chases."""
-        if not self.quota_ai_police or not world or (self.sync is not None and not self.sync.hosting):
-            return None
-        now = monotonic()
-        if now < self.quota_hunt_at:
-            return None
-        self.quota_hunt_at = now + QUOTA_AI_HUNT_SECONDS
-        racers = []
-        chased = 0
+    def _free_racers(self, handle, world: int):
+        """(racers nobody chases as (slot, controller, point), number of racers chased)."""
+        racers, chased = [], 0
         for slot in sorted(self.quota_speeder_slots - self.quota_busted - self.quota_finished):
             controller, point = self._controller_of(handle, world, slot)
             if not controller or point is None:
@@ -3201,6 +3198,44 @@ class RaceSetupTrace:
                 chased += 1
             else:
                 racers.append((slot, controller, point))
+        return racers, chased
+
+    def _quota_siren_action(self, handle, base: int, world: int):
+        """Siren on without a pursuit: chase the nearest racer around the police driver."""
+        if self.quota_local_police is None or not world:
+            return None
+        now = monotonic()
+        if now < self.quota_siren_at:
+            return None
+        self.quota_siren_at = now + 0.5
+        actor, _ = self._human_actor(handle, world, self.quota_local_police)
+        siren = (read_words(handle, actor + COP_SIREN_FLAG, 1) or (0,))[0] & 0xFF if actor else 0
+        controller, point = self._controller_of(handle, world, self.quota_local_police)
+        if not siren or not controller or point is None or self._pursuit_of(handle, controller):
+            return None
+        table, = read_words(handle, controller, 1) or (0,)
+        request, = (read_words(handle, table + 0xE4, 1) if table else None) or (0,)
+        if request != base + DRIVER_REQUEST_PURSUIT:
+            return None
+        racers, _ = self._free_racers(handle, world)
+        if not racers:
+            return None
+        distance, racer_slot, racer = min(
+            (sum((a - b) ** 2 for a, b in zip(point, p)) ** 0.5, s, c) for s, c, p in racers)
+        if distance > QUOTA_SIREN_REACH:
+            return None
+        return (DRIVER_REQUEST_PURSUIT, controller, (racer, 0), None,
+                ("quota_ai_pursuit", self.quota_local_police, controller, (racer_slot, round(distance, 1))))
+
+    def _quota_hunt_action(self, handle, base: int, world: int):
+        """An idle AI patrol asks for a pursuit on the nearest racer nobody chases."""
+        if not self.quota_ai_police or not world or (self.sync is not None and not self.sync.hosting):
+            return None
+        now = monotonic()
+        if now < self.quota_hunt_at:
+            return None
+        self.quota_hunt_at = now + QUOTA_AI_HUNT_SECONDS
+        racers, chased = self._free_racers(handle, world)
         if chased >= QUOTA_MAX_PURSUITS or not racers:
             return None
         for slot in sorted(self.quota_ai_police):
@@ -3219,16 +3254,20 @@ class RaceSetupTrace:
         return None
 
     def _quota_support_left(self, handle, base: int):
-        """Backup, helicopter and roadblock units left (the race's copy at config+0x8DC)."""
+        """Backup, helicopter and roadblock units left: the lower total of the race's copy
+        (config+0x8DC) and the global table (VA 0x72CB00), whichever the calls draw on."""
         state, = read_words(handle, base + GAME_STATE_POINTER, 1) or (0,)
         config, = (read_words(handle, state + 0x48, 1) if state else None) or (0,)
-        if not config:
-            return None
-        left = []
-        for kind in SUPPORT_TYPES:
-            count, = read_words(handle, config + RACE_SUPPORT_COUNTS + 4 * kind, 1) or (0,)
-            left.append(count if count < 0x80000000 else 0)
-        return sum(left)
+        totals = []
+        for table in ((config + RACE_SUPPORT_COUNTS) if config else 0, base + POLICE_SUPPORT_COUNTS):
+            if not table:
+                continue
+            left = 0
+            for kind in SUPPORT_TYPES:
+                count, = read_words(handle, table + 4 * kind, 1) or (0,)
+                left += count if count < 0x80000000 else 0
+            totals.append(left)
+        return min(totals) if totals else None
 
     def _quota_chased_actor(self, handle, world: int) -> int:
         """The actor of the racer the local police driver's pursuit chases, or 0.
@@ -3372,12 +3411,16 @@ class RaceSetupTrace:
         if chased != self.quota_cuffo_actor:
             self.quota_support_mark = used           # a new pursuit starts with no stars
         self.quota_cuffo_actor = chased
-        self.quota_stars = quota_stars(self.quota_support_mark, used) if chased else 0
+        stars = quota_stars(self.quota_support_mark, used) if chased else 0
+        if stars != self.quota_stars:
+            self._quota_log({"probe": "lan_quota_stars", "stars": stars, "support_left": used})
+        self.quota_stars = stars
         if self.quota_local_police is not None and not self.quota_cuffo_armed:
             self.quota_cuffo_armed = True
             self._arm(handle, base, CUFFO_VIEWER)
         end = (self._quota_end_action(handle, base) or self._quota_escape_action(handle, base)
-               or self._quota_show_action(handle, base) or self._quota_hunt_action(handle, base, world))
+               or self._quota_show_action(handle, base) or self._quota_siren_action(handle, base, world)
+               or self._quota_hunt_action(handle, base, world))
         if end:
             return end
         if self.quota_bust_queue:
