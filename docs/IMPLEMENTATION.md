@@ -83,7 +83,7 @@ Solo (`--lan-be-the-cop-menu` without a sync peer) runs the same Be the Cop clie
 
 ## Normal start grid
 
-VA 0x41B290 builds the start positions (world+0x2BC, 12 bytes per grid index). When every human row is police (+0x00 and +0x08 set) and there are AI racers, it uses the Hot Pursuit layout: the police at the police spawn points and the racers spread evenly around the whole track (they started up to 1 km apart). The mod clears the human police flags at its entry (probe at VA 0x41B290) and sets them again at its two returns (VA 0x41AFFF, 0x41B14E), so the racers line up on the start grid like a normal race and the police driver starts behind them.
+VA 0x41B290 builds the start positions (world+0x2BC, 12 bytes per grid index). When every human row is police (+0x00 and +0x08 set) and there are AI racers, it uses the Hot Pursuit layout: the police at the police spawn points and the racers spread evenly around the whole track (they started up to 1 km apart). The builder (thiscall world, no arguments) now runs twice. The first, native pass gives the human police the track's police start points ([[game+0x24]+0x18], up to three, beside the road) with their matrices (world+0x3DC, 36 bytes per grid index). At its return (VA 0x41AFFF / 0x41B14E) the mod keeps the police positions and matrices, hides the human police flags and calls the builder again, which lines the racers up on the normal start grid; at the second return the police entries of the first pass are written back and the flags restored. Log: `lan_quota_police_starts`.
 
 ## Lost suspect on the radio
 
@@ -92,3 +92,11 @@ The native escape (VA 0x4AC370) queues speech event 0xC (suspect lost) on the sp
 ## Race end: finished racers
 
 The lap probe works out when the LAN lap handler finishes a racer (lap reaching config+0xE4, or the first lap on a point-to-point track) and counts it as finished for the end rule, so the race ends for the police drivers once every racer has finished or been busted.
+
+## Arrest bar
+
+The cuffometer (`WCuffometer`, update VA 0x453A40) shows the viewer car's own bust meter, read through VA 0x414100 (controller suspect state +0x34: +0x14 progress over +0x10 needed), and hides itself in race kinds 10 and 4. While the local police driver's pursuit chases a racer (police controller c: pursuit [c + [[c+4]+0x10] + 0xC], suspect controller +0x2C, actor +0x170), a probe after the viewer lookup (VA 0x453A55) puts that racer's actor in ecx and `[ebp-0x10]`, clears esi and resumes at the meter read (VA 0x453A8C), so the bar fills as that racer is being busted. The probe is rearmed at VA 0x453A57 (native path) or VA 0x453A8C (redirected path).
+
+## Three AI patrols
+
+The roster has three AI police patrols (grid 10, 11, 12) next to the reserves (grid 13, 14; with two police drivers 13 to 16). Each patrol is started on the client tick at a track spawn point away from the racers; they chase racers like the police drivers do, and a bust by an AI unit goes through the same Quota bust handler, so the racer is taken out of the race.
