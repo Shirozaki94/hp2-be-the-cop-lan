@@ -146,19 +146,14 @@ SUSPECT_REFS = (   # (code RVA of the 32-bit immediate, old VA, True for a loop 
 )
 SUSPECT_LIMITS = (0x0AAB39, 0x0AAB79, 0x0AAC92)   # imm16 of `cmp ax, 2`
 PURSUIT_ESCAPED = 0x0AC6E0
+SUSPECT_STATE = 0x58
+SUSPECT_ESCAPED = 3
 QUOTA_LOSE_DISTANCE = 250.0
 QUOTA_LOSE_SECONDS = 5.0
-# Radio for a lost suspect: the native escape (VA 0x4AC370) first queues speech event 0xC on the speech
-# manager ([game+0x54], VA 0x524C40, 11 arguments: event, channel, 0, 0, 0, 0, car description,
-# 0, 0, 0, 0) with the suspect's car description from the table at VA 0x662338 (keyed by the
-# controller's +0x164: key, description, 12 bytes each, -1 ends), then ends the pursuit.
-SPEECH_EVENT = 0x124C40
-# Event 0xC is the police unit calling off the chase ("I stopped ..."), 0x1B a bust call. When a racer
-# gets away from the police the native escape (VA 0x4AC466) calls event 7 on the radio channel at
-# speech+0x40 with the third argument 1: the suspect-lost lines.
-SPEECH_SUSPECT_LOST = 7
-SPEECH_CHANNEL = 0x40
-SPEECH_CAR_TABLE = 0x262338
+# Lost suspect, as in single player: suspect entry +0x58 = 3 (escaped). The manager's update
+# (VA 0x4ABDA0) then runs the escape handler VA 0x4AC370(entry, index): in Be the Cop it takes the
+# pursuing unit's voice channel (VA 0x5261F0), queues the game's own radio call on the speech manager
+# ([game+0x54], VA 0x524C40) and ends the pursuit (VA 0x4AC6E0).
 # Arrest bar: the cuffometer (WCuffometer, VA 0x453A40) shows the viewer car's own bust meter
 # (VA 0x414100: controller suspect state +0x34; +0x14 progress / +0x10 needed) and hides itself in
 # Be the Cop (race kind 10 or 4). While the local police driver chases a racer, the probe after the
@@ -2786,11 +2781,6 @@ class RaceSetupTrace:
                         shown, = read_words(handle, detail + 0x2D8, 1) or (0,)
                         self._quota_log({"probe": "lan_quota_speeder_shown", "slot": slot,
                                          "shown": shown & 0xFF})
-                    elif kind == "quota_escape_radio":
-                        # The radio call is queued: now end the pursuit itself.
-                        action = (PURSUIT_ESCAPED, base + POLICE_MANAGER_OBJECT, (native,), None,
-                                  ("quota_escape", slot, native, detail))
-                        return self._invoke_hazard(handle, base, address, tid, original, action)
                     elif kind == "quota_ai_pursuit":
                         # Why a request did or did not start a pursuit: the manager allows two at once
                         # (+0x58) and keeps two suspect entries (+0x2C suspect, +0x60 pursuit index).
@@ -3433,28 +3423,15 @@ class RaceSetupTrace:
             since = self.quota_far.setdefault(entry, now)
             if now - since >= QUOTA_LOSE_SECONDS:
                 self.quota_far.pop(entry, None)
-                speech, = read_words(handle, state + 0x54, 1) or (0,)
-                if speech:
-                    car, = read_words(handle, suspect + 0x164, 1) or (0xFFFFFFFF,)
-                    channel, = read_words(handle, speech + SPEECH_CHANNEL, 1) or (0,)
-                    words = (SPEECH_SUSPECT_LOST, channel, 1, 0, 0, 0, self._speech_car(handle, base, car),
-                             0, 0, 0, 0)
-                    return (SPEECH_EVENT, speech, words, None,
-                            ("quota_escape_radio", slot, entry, round(distance, 1)))
-                return (PURSUIT_ESCAPED, base + POLICE_MANAGER_OBJECT, (entry,), None,
-                        ("quota_escape", slot, entry, round(distance, 1)))
+                # As in single player: the suspect entry goes to state 3 (escaped) and the manager's
+                # own update (VA 0x4ABDA0, case 3) runs the escape handler VA 0x4AC370 next frame,
+                # which picks the pursuing unit's voice channel (VA 0x5261F0), plays the game's own
+                # lost-suspect radio call and ends the pursuit (VA 0x4AC6E0).
+                _write_data(handle, entry + SUSPECT_STATE, pack("<I", SUSPECT_ESCAPED))
+                self._quota_log({"probe": "lan_quota_pursuit_lost", "slot": slot,
+                                 "entry": hex(entry), "distance": round(distance, 1)})
+                return None
         return None
-
-    @staticmethod
-    def _speech_car(handle, base: int, car: int) -> int:
-        """VA 0x4A8130: the radio description of a car model, 0 when it has none."""
-        for index in range(64):
-            entry = read_words(handle, base + SPEECH_CAR_TABLE + 12 * index, 2)
-            if entry is None or entry[0] == 0xFFFFFFFF:
-                return 0
-            if entry[0] == car:
-                return entry[1]
-        return 0
 
     @staticmethod
     def _body_point(handle, body: int):

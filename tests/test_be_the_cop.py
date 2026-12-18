@@ -859,26 +859,6 @@ class QuotaTick(unittest.TestCase):
         self.t.quota_busted.add(1)                 # a busted speeder stays as the race left it
         self.assertIsNone(self.t._quota_show_action(None, BASE))
 
-    def test_lost_suspect_is_called_on_the_radio_first(self):
-        self.end_setup()
-        self.game.mem.put(STATE + 0x44, WORLD)
-        self.game.mem.put(STATE + 0x54, 0x1F00_0000)
-        self.t.quota_local_police = 0
-        entry, wrapper = BASE + tr.PURSUIT_SUSPECTS[0], 0x1D00_0000
-        self.game.mem.put(entry + 0x2C, wrapper)
-        self.game.mem.put(entry + 0x60, 0)
-        self.game.mem.put(wrapper + 0x170, ACTORS[1])
-        self.game.mem.put(wrapper + 0x164, 5)
-        self.game.mem.put(BASE + tr.SPEECH_CAR_TABLE, 5, 0x40)
-        self.game.mem.put(BASE + tr.SPEECH_CAR_TABLE + 12, 0xFFFFFFFF)
-        self.game.place(1, (400.0, 0.0, 0.0), (30.0, 0.0, 0.0))
-        self.t._quota_escape_action(None, BASE)
-        self.t.quota_far[entry] -= tr.QUOTA_LOSE_SECONDS
-        routine, native, args, _, completion = self.t._quota_escape_action(None, BASE)
-        self.assertEqual((routine, native), (tr.SPEECH_EVENT, 0x1F00_0000))
-        self.assertEqual((args[0], args[6], len(args)), (tr.SPEECH_SUSPECT_LOST, 0x40, 11))
-        self.assertEqual(completion[:3], ("quota_escape_radio", 1, entry))
-
     def test_idle_ai_patrol_chases_a_nearby_racer(self):
         self.end_setup()
         self.game.mem.put(STATE + 0x44, WORLD)
@@ -1089,10 +1069,11 @@ class QuotaTick(unittest.TestCase):
         self.game.place(1, (400.0, 0.0, 0.0), (30.0, 0.0, 0.0))
         self.assertIsNone(self.t._quota_escape_action(None, BASE))      # far, timer starts
         self.t.quota_far[entry] -= tr.QUOTA_LOSE_SECONDS
-        routine, native, args, _, completion = self.t._quota_escape_action(None, BASE)
-        self.assertEqual((routine, native, args),
-                         (tr.PURSUIT_ESCAPED, BASE + tr.POLICE_MANAGER_OBJECT, (entry,)))
-        self.assertEqual(completion[:2], ("quota_escape", 1))
+        writes = {}
+        with mock.patch.object(tr, "_write_data", lambda h, a, data: writes.__setitem__(a, data)):
+            self.assertIsNone(self.t._quota_escape_action(None, BASE))
+        # Single-player path: the entry goes to state 3 and the game's update plays the radio call.
+        self.assertEqual(writes, {entry + 0x58: struct.pack("<I", 3)})
         # Close again: the timer resets.
         self.game.place(1, (10.0, 0.0, 0.0), (0.0, 0.0, 0.0))
         self.assertIsNone(self.t._quota_escape_action(None, BASE))

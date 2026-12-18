@@ -65,7 +65,7 @@ Target design: the first two players to join are police drivers, with one AI pol
 
 ## Losing a pursuit by distance
 
-Two static suspect entries (VA 0x7030B0 and 0x703124, 0x74 bytes each) describe the active pursuits: +0x2C is the suspect's controller (its +0x170 the actor) and +0x60 the pursuit index (-1 when none). The police manager (static object VA 0x703348, pursuit array at +0x84) ends a pursuit as escaped with `thiscall` VA 0x4AC6E0(entry) (`ret 4`): it calls the pursuit's end at 0x4AEC10, which posts cop event 7 (`CopEventSpeederEscaped`) to every pursuing unit and releases the helicopter, then sets +0x60 to -1. The native game never calls it for a human police driver chasing a racer, so the client tick does: when the local police driver's car is farther than 250 m (`QUOTA_LOSE_DISTANCE`) from a pursued speeder for 5 s (`QUOTA_LOSE_SECONDS`), it calls the routine and logs `lan_quota_pursuit_lost`.
+Two static suspect entries (VA 0x7030B0 and 0x703124, 0x74 bytes each) describe the active pursuits: +0x2C is the suspect's controller (its +0x170 the actor) and +0x60 the pursuit index (-1 when none). The police manager (static object VA 0x703348, pursuit array at +0x84) ends a pursuit as escaped with `thiscall` VA 0x4AC6E0(entry) (`ret 4`): it calls the pursuit's end at 0x4AEC10, which posts cop event 7 (`CopEventSpeederEscaped`) to every pursuing unit and releases the helicopter, then sets +0x60 to -1. The native game never lets a racer escape a human police driver in this race, so the client tick does: when every police car is farther than 250 m (`QUOTA_LOSE_DISTANCE`) from a pursued speeder for 5 s (`QUOTA_LOSE_SECONDS`), it marks the entry escaped (state 3, see below) and logs `lan_quota_pursuit_lost`.
 
 ## Busted racers are out; AI racers do not reset
 
@@ -87,7 +87,7 @@ VA 0x41B290 builds the start positions (world+0x2BC, 12 bytes per grid index) an
 
 ## Lost suspect on the radio
 
-The native escape (VA 0x4AC370) queues a speech event on the speech manager ([game+0x54], VA 0x524C40, 11 arguments: event, channel, 0, 0, 0, 0, car description, 0, 0, 0, 0; car description from the table at VA 0x662338 keyed by the controller's +0x164) before it ends the pursuit. Event 0xC is the unit calling off the chase ("I stopped ...") and 0x1B a bust call; the mod uses event 7 on the channel at speech+0x40 with the third argument 1, the suspect-lost call the native escape makes when a racer gets away (VA 0x4AC466), then VA 0x4AC6E0.
+The mod does what single player does: it sets the suspect entry's state (+0x58) to 3, escaped. On the next frame the manager's own update (VA 0x4ABDA0, case 3) calls the escape handler VA 0x4AC370(entry, index). In Be the Cop (race kind 10 or 4) that handler takes the voice channel of the unit that chased the racer (VA 0x5261F0), queues the game's own radio call on the speech manager ([game+0x54], VA 0x524C40) and ends the pursuit with VA 0x4AC6E0. The voice lines come from the SusLost / TermPursuit banks (audio/speech/english/spchbnks.ini); the game picks the variant.
 
 ## Race end: finished racers
 
