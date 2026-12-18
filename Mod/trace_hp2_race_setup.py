@@ -131,9 +131,11 @@ QUOTA_LOSE_SECONDS = 5.0
 # 0, 0, 0, 0) with the suspect's car description from the table at VA 0x662338 (keyed by the
 # controller's +0x164: key, description, 12 bytes each, -1 ends), then ends the pursuit.
 SPEECH_EVENT = 0x124C40
-# Event 0xC is the police unit calling off the chase ("I stopped ..."); 0x1B is the suspect-lost call
-# the native escape uses when a human racer gets away (VA 0x4AC5FB).
-SPEECH_SUSPECT_LOST = 0x1B
+# Event 0xC is the police unit calling off the chase ("I stopped ..."), 0x1B a bust call. When a racer
+# gets away from the police the native escape (VA 0x4AC466) calls event 7 on the radio channel at
+# speech+0x40 with the third argument 1: the suspect-lost lines.
+SPEECH_SUSPECT_LOST = 7
+SPEECH_CHANNEL = 0x40
 SPEECH_CAR_TABLE = 0x262338
 # Arrest bar: the cuffometer (WCuffometer, VA 0x453A40) shows the viewer car's own bust meter
 # (VA 0x414100: controller suspect state +0x34; +0x14 progress / +0x10 needed) and hides itself in
@@ -3365,7 +3367,8 @@ class RaceSetupTrace:
                 speech, = read_words(handle, state + 0x54, 1) or (0,)
                 if speech:
                     car, = read_words(handle, suspect + 0x164, 1) or (0xFFFFFFFF,)
-                    words = (SPEECH_SUSPECT_LOST, 0, 0, 0, 0, 0, self._speech_car(handle, base, car),
+                    channel, = read_words(handle, speech + SPEECH_CHANNEL, 1) or (0,)
+                    words = (SPEECH_SUSPECT_LOST, channel, 1, 0, 0, 0, self._speech_car(handle, base, car),
                              0, 0, 0, 0)
                     return (SPEECH_EVENT, speech, words, None,
                             ("quota_escape_radio", slot, entry, round(distance, 1)))

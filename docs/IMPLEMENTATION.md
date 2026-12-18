@@ -87,7 +87,7 @@ VA 0x41B290 builds the start positions (world+0x2BC, 12 bytes per grid index) an
 
 ## Lost suspect on the radio
 
-The native escape (VA 0x4AC370) queues a speech event on the speech manager ([game+0x54], VA 0x524C40, 11 arguments: event, channel, 0, 0, 0, 0, car description, 0, 0, 0, 0; car description from the table at VA 0x662338 keyed by the controller's +0x164) before it ends the pursuit. Event 0xC is the unit calling off the chase ("I stopped ..."); the mod uses 0x1B, the suspect-lost call the native escape makes when a human racer gets away (VA 0x4AC5FB), then VA 0x4AC6E0.
+The native escape (VA 0x4AC370) queues a speech event on the speech manager ([game+0x54], VA 0x524C40, 11 arguments: event, channel, 0, 0, 0, 0, car description, 0, 0, 0, 0; car description from the table at VA 0x662338 keyed by the controller's +0x164) before it ends the pursuit. Event 0xC is the unit calling off the chase ("I stopped ...") and 0x1B a bust call; the mod uses event 7 on the channel at speech+0x40 with the third argument 1, the suspect-lost call the native escape makes when a racer gets away (VA 0x4AC466), then VA 0x4AC6E0.
 
 ## Race end: finished racers
 
