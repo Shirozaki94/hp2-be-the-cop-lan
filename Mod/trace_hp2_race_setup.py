@@ -100,13 +100,13 @@ BE_THE_COP_RACE_KIND = 10
 BE_THE_COP_MAX_HUMAN_COPS = 2
 # Single-player Be the Cop roster captured on this build (Single Challenge, Be the Cop).
 QUOTA_HUMAN_POLICE_GRID = (8, 9)    # first and second police driver
-QUOTA_AI_POLICE = (10, 11, 12)  # three AI police cars on patrol that chase and bust the racers too
+QUOTA_AI_POLICE = (10,)       # one AI police car on patrol next to the police drivers
 # Backup and roadblocks draw on reserve rows (+0x0C = 1). Single player has two at grid 13 and 14.
 QUOTA_AI_RESERVES = (13, 14)
 # Two police drivers share the paired-pursuit path: each PC owns alternate police rows and sends
 # its units, roadblocks, spikes and helicopter to the other. The host owns the patrol and two
 # reserves, the guest two reserves, so both can call backup and roadblocks.
-QUOTA_PAIRED_RESERVES = (13, 14, 15, 16)
+QUOTA_PAIRED_RESERVES = (11, 12, 13, 14)
 QUOTA_PAIRED_POLICE = len(QUOTA_AI_POLICE) + len(QUOTA_PAIRED_RESERVES)
 # The race ends when every speeder has finished or been busted. Until then the host defers any
 # native end (VA 0x4FD219); then it calls the race's end routine (vtable slot 3, VA 0x4FD1E0).
@@ -131,7 +131,9 @@ QUOTA_LOSE_SECONDS = 5.0
 # 0, 0, 0, 0) with the suspect's car description from the table at VA 0x662338 (keyed by the
 # controller's +0x164: key, description, 12 bytes each, -1 ends), then ends the pursuit.
 SPEECH_EVENT = 0x124C40
-SPEECH_SUSPECT_LOST = 0xC
+# Event 0xC is the police unit calling off the chase ("I stopped ..."); 0x1B is the suspect-lost call
+# the native escape uses when a human racer gets away (VA 0x4AC5FB).
+SPEECH_SUSPECT_LOST = 0x1B
 SPEECH_CAR_TABLE = 0x262338
 # Arrest bar: the cuffometer (WCuffometer, VA 0x453A40) shows the viewer car's own bust meter
 # (VA 0x414100: controller suspect state +0x34; +0x14 progress / +0x10 needed) and hides itself in
@@ -142,6 +144,30 @@ SPEECH_CAR_TABLE = 0x262338
 CUFFO_VIEWER = 0x053A55
 CUFFO_NATIVE_NEXT = 0x053A57
 CUFFO_SHOW = 0x053A8C
+# Stars: the cuffometer lights [state+0] of its five stars ([ebp-8] at VA 0x453B0C). For the chased
+# racer they count the support the police called in this pursuit (backup, helicopter, roadblock or
+# spikes; each call one star, at most five).
+CUFFO_STARS = 0x053B0C
+SUPPORT_TYPES = (3, 7, 8)
+# AI police hunt: the police manager only starts a pursuit when a police controller asks for one,
+# vtable slot 57 (+0xE4) RequestPursuit(suspect controller, 0): VA 0x4C1C90 for the police driver,
+# VA 0x4A9CD0 for an AI police car (vtable VA 0x6625B0), both into VA 0x4AAC10 on the manager.
+# The AI patrols never ask on their own for racers, so the PC that owns the AI asks for them: an idle
+# patrol within QUOTA_AI_SIGHT of a racer nobody chases starts a pursuit, at most
+# QUOTA_MAX_PURSUITS racers chased at once (the manager tracks two suspects).
+AI_REQUEST_PURSUIT = 0x0A9CD0
+QUOTA_AI_SIGHT = 150.0
+QUOTA_MAX_PURSUITS = 1         # the AI patrol hunts only while no racer is chased
+QUOTA_AI_HUNT_SECONDS = 1.0
+# Siren assist: the police driver's own target pick (VA 0x4C2090) runs once per key press and takes
+# only a car ahead within a narrow angle. While the siren is on (actor+0x62B) without a pursuit, the
+# mod asks (VA 0x4C1C90, slot 57) for the nearest racer within QUOTA_SIREN_REACH, any direction.
+DRIVER_REQUEST_PURSUIT = 0x0C1C90
+# One-pursuit lock: the manager (VA 0x4AAC10) refuses a pursuit on a Quota-style suspect while the
+# byte at VA 0x70319A (or 0x70319B) is set, and sets it when such a pursuit starts. Once the AI patrol
+# chases a racer, the police driver could not start his own; the siren assist clears the lock first.
+PURSUIT_LOCKS = 0x30319A
+QUOTA_SIREN_REACH = 120.0
 # AI reset: VA 0x4C3B80/0x4C3CF0 reset a stuck AI car back onto the track only when
 # (race clock - controller+0x25C) exceeds Racer.ManualResetTime. Keeping +0x25C at the race clock
 # leaves a crashed or stuck racer where it is, so the police can arrest it.
@@ -152,12 +178,16 @@ AI_LAST_RESET = 0x25C
 # start, so the human police flags are cleared while it runs and set again at its two returns.
 START_GRID_BUILD = 0x01B290
 START_GRID_RETURNS = (0x01AFFF, 0x01B14E)
-# The start grid keeps a 3x3 matrix per grid index at world+0x3DC (36 bytes each). The builder takes
-# no arguments (thiscall world). It runs twice: natively first, so the human police get the track's
-# police start points ([[game+0x24]+0x18], up to three, beside the road, with headings), then with the
-# police flags hidden for a normal racer start; the police positions and matrices of the first pass
-# are written back over the second.
+# The start grid keeps a 3x3 matrix per grid index at world+0x3DC (36 bytes each). After the builder,
+# the human police drivers' grid entries are moved QUOTA_POLICE_LEAD metres ahead of the leading racer
+# along the track's racing line: spline [0x722F88] -> data +0x1C, node count +0x14, nodes +0x20
+# (x, y, -z floats, 12 bytes each; VA 0x4D8A90 / 0x4D8CB0). The police matrix is the leading racer's
+# turned by the change of road direction; a second police driver waits QUOTA_POLICE_GAP further on.
 GRID_MATRIX_OFFSET = 0x3DC
+TRACK_SPLINE = 0x322F88
+QUOTA_POLICE_LEAD = 300.0
+QUOTA_POLICE_GAP = 25.0
+QUOTA_POLICE_DROP = 25.0
 QUOTA_END_SECONDS = 4
 QUOTA_SPEEDERS = ((40, 17), (37, 17), (9, 21), (11, 21), (10, 9), (39, 9))  # single player: (AI profile, car)
 QUOTA_SPEEDER_PROFILES = tuple(profile for profile, _ in QUOTA_SPEEDERS)
@@ -354,6 +384,7 @@ VEHICLE_PROBES = {
     CUFFO_VIEWER: (b"\x8b", "quota_cuffo"),
     CUFFO_NATIVE_NEXT: (b"\x33", "quota_cuffo_rearm"),
     CUFFO_SHOW: (b"\xe8", "quota_cuffo_rearm"),
+    CUFFO_STARS: (b"\x8b", "quota_cuffo_stars"),
     START_GRID_BUILD: (b"\x55", "quota_start_grid"),
     START_GRID_RETURNS[0]: (b"\x8b", "quota_start_grid_done"),
     START_GRID_RETURNS[1]: (b"\x8b", "quota_start_grid_done"),
@@ -556,6 +587,87 @@ def _grid_row(handle, address: int) -> dict:
             "field_40": row[0x40 // 4]}
 
 
+def struct_iter_unpack(fmt: str, data: bytes):
+    import struct as _struct
+    return _struct.iter_unpack(fmt, data)
+
+
+def _flat(a, b):
+    """Planar (x, z) direction from a to b, unit length, or None."""
+    dx, dz = b[0] - a[0], b[2] - a[2]
+    length = (dx * dx + dz * dz) ** 0.5
+    return (dx / length, dz / length) if length > 1e-3 else None
+
+
+def plan_police_starts(nodes, racers: dict, count: int, lead: float, gap: float):
+    """Police start points along the racing line, `lead` metres ahead of the leading racer.
+
+    nodes: spline points (x, y, z); racers: grid index -> start position. Returns
+    (front grid, [((x, y, z), (cos, sin)), ...]) where (cos, sin) turns the leading racer's
+    heading onto the road direction at that point, or None.
+    """
+    n = len(nodes)
+    def nearest(point):
+        return min(range(n), key=lambda i: sum((a - b) ** 2 for a, b in zip(nodes[i], point)))
+    # The AI racing line runs in the race direction: the leading racer is the one furthest along it.
+    centre = tuple(sum(p[k] for p in racers.values()) / len(racers) for k in range(3))
+    i = nearest(centre)
+    forward = _flat(nodes[i], nodes[(i + 1) % n])
+    if forward is None:
+        return None
+    front = max(racers, key=lambda g: (racers[g][0] - centre[0]) * forward[0]
+                + (racers[g][2] - centre[2]) * forward[1])
+    j = nearest(racers[front])
+    start_dir = _flat(nodes[j], nodes[(j + 1) % n])
+    places = []
+    travelled, k = 0.0, j
+    target = lead
+    for _ in range(count):
+        steps = 0
+        while travelled < target and steps < n:
+            nxt = (k + 1) % n
+            travelled += sum((a - b) ** 2 for a, b in zip(nodes[k], nodes[nxt])) ** 0.5
+            k, steps = nxt, steps + 1
+        direction = _flat(nodes[k], nodes[(k + 1) % n]) or start_dir
+        cos = start_dir[0] * direction[0] + start_dir[1] * direction[1]
+        sin = start_dir[0] * direction[1] - start_dir[1] * direction[0]
+        places.append((tuple(nodes[k]), (cos, sin, start_dir)))
+        target += gap
+    return front, places
+
+
+def quota_stars(mark, left) -> int:
+    """One star per support unit called since the pursuit started, at most five."""
+    if mark is None or left is None:
+        return 0
+    return max(0, min(5, mark - left))
+
+
+def turn_matrix(m, cos: float, sin: float, heading):
+    """Turn a 3x3 orientation (9 floats) about the vertical axis in the (x, z) plane.
+
+    The car's axes are the rows or the columns; the set that holds a vector along `heading`
+    (the road direction at the leading racer, whose matrix this is) is the one turned.
+    """
+    rows = [m[0:3], m[3:6], m[6:9]]
+    cols = [m[0::3], m[1::3], m[2::3]]
+    def along(vectors):
+        best = 0.0
+        for x, _, z in vectors:
+            length = (x * x + z * z) ** 0.5
+            if length > 1e-3:
+                best = max(best, abs(x * heading[0] + z * heading[1]) / length)
+        return best
+    def turn(v):
+        x, y, z = v
+        return (x * cos - z * sin, y, x * sin + z * cos)
+    if along(rows) >= along(cols):
+        out = [turn(r) for r in rows]
+        return tuple(v for r in out for v in r)
+    out = [turn(c) for c in cols]
+    return tuple(out[c][r] for r in range(3) for c in range(3))
+
+
 class RaceSetupTrace:
     def __init__(self, report: Path, native_lan_bot: bool = False,
                  native_lan_traffic: bool = False, native_lan_police: bool = False,
@@ -589,6 +701,12 @@ class RaceSetupTrace:
         self.quota_finished = set()
         self.quota_cuffo_actor = 0
         self.quota_cuffo_armed = False
+        self.quota_support_mark = None
+        self.quota_stars = 0
+        self.quota_support_seen = None
+        self.quota_ai_police = frozenset()
+        self.quota_hunt_at = 0.0
+        self.quota_siren_at = 0.0
         self.quota_grid_config = 0
         self.quota_grid_flags = []
         self.quota_grid_pass = 0
@@ -2643,6 +2761,22 @@ class RaceSetupTrace:
                         action = (PURSUIT_ESCAPED, base + POLICE_MANAGER_OBJECT, (native,), None,
                                   ("quota_escape", slot, native, detail))
                         return self._invoke_hazard(handle, base, address, tid, original, action)
+                    elif kind == "quota_ai_pursuit":
+                        # Why a request did or did not start a pursuit: the manager allows two at once
+                        # (+0x58) and keeps two suspect entries (+0x2C suspect, +0x60 pursuit index).
+                        manager = base + POLICE_MANAGER_OBJECT
+                        active = (read_words(handle, manager + 0x58, 1) or (0,))[0] & 0xFFFF
+                        entries = [read_words(handle, base + e + 0x2C, 1) + read_words(handle, base + e + 0x60, 1)
+                                   if read_words(handle, base + e, 1) else None for e in PURSUIT_SUSPECTS]
+                        flag_buffer = C.create_string_buffer(2)
+                        flags = (flag_buffer.raw if read_process(handle, base + 0x30319A, flag_buffer, 2, None)
+                                 else None)
+                        self._quota_log({"probe": "lan_quota_ai_pursuit", "police_slot": slot,
+                                         "suspect_slot": detail[0], "distance": detail[1],
+                                         "started": context.eax & 0xFF, "active": active,
+                                         "entries": [[hex(v) for v in e] if e else None for e in entries],
+                                         "flags": list(flags) if flags else None,
+                                         "police_pursuit": hex(self._pursuit_of(handle, native))})
                     elif kind == "quota_escape":
                         self._quota_log({"probe": "lan_quota_pursuit_lost", "suspect_slot": slot,
                                          "distance": detail})
@@ -2860,6 +2994,7 @@ class RaceSetupTrace:
         self.bot_rows = tuple(speeders)
         # The LAN race registers the AI patrol but never starts it; the host starts it on the client tick.
         self.quota_patrol_slots = patrols
+        self.quota_ai_police = frozenset(patrols)
         self.quota_racer_slots = (*range(total), *range(slot - len(speeders), slot))
         self.quota_race = True
         self.quota_police_slots = frozenset(d["slot"] for d in drivers if d["role"] == "police")
@@ -2994,20 +3129,151 @@ class RaceSetupTrace:
                 return SET_ACTOR_ENABLED, controller, (1,), None, ("quota_show", slot, controller, body)
         return None
 
-    def _quota_police_starts(self, handle, world: int) -> dict:
-        """Grid position and matrix of every human police driver after the native layout."""
+    def _spline_nodes(self, handle, base: int) -> list:
+        spline, = read_words(handle, base + TRACK_SPLINE, 1) or (0,)
+        data, = (read_words(handle, spline + 0x1C, 1) if spline else None) or (0,)
+        words = read_words(handle, data + 0x14, 4) if data else None
+        count, nodes = (words[0], words[3]) if words else (0, 0)
+        if not nodes or not 2 <= count <= 20000:
+            return []
+        raw = C.create_string_buffer(12 * count)
+        if not read_process(handle, nodes, raw, 12 * count, None):
+            return []
+        return [(x, y, -z) for x, y, z in struct_iter_unpack("<3f", raw.raw)]
+
+    def _quota_police_starts(self, handle, base: int, world: int) -> dict:
+        """Grid position and matrix of each human police driver, ahead of the leading racer."""
+        nodes = self._spline_nodes(handle, base)
+        rows = {}
+        for slot in range(24):
+            words = read_words(handle, self.quota_grid_config + 0xF8 + slot * 0x54, 6)
+            if words:
+                rows[slot] = words
+        police = [rows[s][5] for s in sorted(self.quota_police_slots)
+                  if s in rows and rows[s][0] and rows[s][2] and rows[s][5] < 24]
+        racers = [rows[s][5] for s in sorted(self.quota_speeder_slots) if s in rows and rows[s][5] < 24]
+        if not nodes or not police or not racers:
+            return {}
+        def grid_point(grid):
+            words = read_words(handle, world + GRID_POSITION_OFFSET + grid * 12, 3)
+            return unpack("<3f", pack("<3I", *words)) if words else None
+        points = {grid: grid_point(grid) for grid in racers}
+        if any(p is None for p in points.values()):
+            return {}
+        plan = plan_police_starts(nodes, points, len(police), QUOTA_POLICE_LEAD, QUOTA_POLICE_GAP)
+        if plan is None:
+            return {}
+        front, places = plan
+        matrix = read_words(handle, world + GRID_MATRIX_OFFSET + front * 36, 9)
+        if not matrix:
+            return {}
+        base_matrix = unpack("<9f", pack("<9I", *matrix))
         starts = {}
-        for slot in sorted(self.quota_police_slots):
-            row = self.quota_grid_config + 0xF8 + slot * 0x54
-            words = read_words(handle, row, 6)
-            if not words or not words[0] or not words[2] or words[5] >= 24:
-                continue
-            grid = words[5]
-            position = read_words(handle, world + GRID_POSITION_OFFSET + grid * 12, 3)
-            matrix = read_words(handle, world + GRID_MATRIX_OFFSET + grid * 36, 9)
-            if position and matrix and all(isfinite(v) for v in unpack("<3f", pack("<3I", *position))):
-                starts[grid] = pack("<3I", *position), pack("<9I", *matrix)
+        # The racing line is flat (its nodes have y = 0): start from above the road and drop onto it.
+        lift = max(p[1] for p in points.values()) + QUOTA_POLICE_DROP
+        for grid, (position, turn) in zip(police, places):
+            x, _, z = position
+            starts[grid] = (pack("<3f", x, lift, z), pack("<9f", *turn_matrix(base_matrix, *turn)))
         return starts
+
+    def _pursuit_of(self, handle, controller: int) -> int:
+        """The pursuit a controller takes part in ([c + [[c+4]+0x10] + 0xC]), 0 when none."""
+        bases, = (read_words(handle, controller + 4, 1) if controller else None) or (0,)
+        offset, = (read_words(handle, bases + 0x10, 1) if bases else None) or (0,)
+        if not offset or offset > 0x1000:
+            return 0
+        pursuit, = read_words(handle, controller + offset + 0xC, 1) or (0,)
+        return pursuit
+
+    def _controller_of(self, handle, world: int, slot: int):
+        actor, body = self._human_actor(handle, world, slot)
+        controller, = (read_words(handle, actor + ACTOR_CONTROLLER, 1) if actor else None) or (0,)
+        if not controller or read_words(handle, controller + 0x170, 1) != (actor,):
+            return 0, None
+        return controller, self._body_point(handle, body)
+
+    def _free_racers(self, handle, world: int):
+        """(racers nobody chases as (slot, controller, point), number of racers chased)."""
+        racers, chased = [], 0
+        for slot in sorted(self.quota_speeder_slots - self.quota_busted - self.quota_finished):
+            controller, point = self._controller_of(handle, world, slot)
+            if not controller or point is None:
+                continue
+            if self._pursuit_of(handle, controller):
+                chased += 1
+            else:
+                racers.append((slot, controller, point))
+        return racers, chased
+
+    def _quota_siren_action(self, handle, base: int, world: int):
+        """Siren on without a pursuit: chase the nearest racer around the police driver."""
+        if self.quota_local_police is None or not world:
+            return None
+        now = monotonic()
+        if now < self.quota_siren_at:
+            return None
+        self.quota_siren_at = now + 0.5
+        actor, _ = self._human_actor(handle, world, self.quota_local_police)
+        siren = (read_words(handle, actor + COP_SIREN_FLAG, 1) or (0,))[0] & 0xFF if actor else 0
+        controller, point = self._controller_of(handle, world, self.quota_local_police)
+        if not siren or not controller or point is None or self._pursuit_of(handle, controller):
+            return None
+        table, = read_words(handle, controller, 1) or (0,)
+        request, = (read_words(handle, table + 0xE4, 1) if table else None) or (0,)
+        if request != base + DRIVER_REQUEST_PURSUIT:
+            return None
+        racers, _ = self._free_racers(handle, world)
+        if not racers:
+            return None
+        distance, racer_slot, racer = min(
+            (sum((a - b) ** 2 for a, b in zip(point, p)) ** 0.5, s, c) for s, c, p in racers)
+        if distance > QUOTA_SIREN_REACH:
+            return None
+        _write_data(handle, base + PURSUIT_LOCKS, b"\x00\x00")   # the AI patrol's pursuit must not block
+        return (DRIVER_REQUEST_PURSUIT, controller, (racer, 0), None,
+                ("quota_ai_pursuit", self.quota_local_police, controller, (racer_slot, round(distance, 1))))
+
+    def _quota_hunt_action(self, handle, base: int, world: int):
+        """An idle AI patrol asks for a pursuit on the nearest racer nobody chases."""
+        if not self.quota_ai_police or not world or (self.sync is not None and not self.sync.hosting):
+            return None
+        now = monotonic()
+        if now < self.quota_hunt_at:
+            return None
+        self.quota_hunt_at = now + QUOTA_AI_HUNT_SECONDS
+        racers, chased = self._free_racers(handle, world)
+        if chased >= QUOTA_MAX_PURSUITS or not racers:
+            return None
+        for slot in sorted(self.quota_ai_police):
+            controller, point = self._controller_of(handle, world, slot)
+            if not controller or point is None or self._pursuit_of(handle, controller):
+                continue
+            table, = read_words(handle, controller, 1) or (0,)
+            request, = (read_words(handle, table + 0xE4, 1) if table else None) or (0,)
+            if request != base + AI_REQUEST_PURSUIT:
+                continue
+            distance, racer_slot, racer = min(
+                (sum((a - b) ** 2 for a, b in zip(point, p)) ** 0.5, s, c) for s, c, p in racers)
+            if distance <= QUOTA_AI_SIGHT:
+                return (AI_REQUEST_PURSUIT, controller, (racer, 0), None,
+                        ("quota_ai_pursuit", slot, controller, (racer_slot, round(distance, 1))))
+        return None
+
+    def _quota_support_left(self, handle, base: int):
+        """Backup, helicopter and roadblock units left: the lower total of the race's copy
+        (config+0x8DC) and the global table (VA 0x72CB00), whichever the calls draw on."""
+        state, = read_words(handle, base + GAME_STATE_POINTER, 1) or (0,)
+        config, = (read_words(handle, state + 0x48, 1) if state else None) or (0,)
+        totals = []
+        for table in ((config + RACE_SUPPORT_COUNTS) if config else 0, base + POLICE_SUPPORT_COUNTS):
+            if not table:
+                continue
+            left = 0
+            for kind in SUPPORT_TYPES:
+                count, = read_words(handle, table + 4 * kind, 1) or (0,)
+                left += count if count < 0x80000000 else 0
+            totals.append(left)
+        return min(totals) if totals else None
 
     def _quota_chased_actor(self, handle, world: int) -> int:
         """The actor of the racer the local police driver's pursuit chases, or 0.
@@ -3057,7 +3323,7 @@ class RaceSetupTrace:
                              "positions": {str(k): v for k, v in start.items()}})
 
     def _quota_escape_action(self, handle, base: int):
-        """End a pursuit whose speeder has stayed far from the local police driver."""
+        """End a pursuit whose speeder has stayed far from every police car (driver or AI patrol)."""
         if self.quota_local_police is None:
             return None
         state, = read_words(handle, base + GAME_STATE_POINTER, 1) or (0,)
@@ -3067,6 +3333,11 @@ class RaceSetupTrace:
         now = monotonic()
         if cop is None:
             return None
+        police = [cop]
+        for patrol in sorted(self.quota_ai_police):
+            _, patrol_point = self._controller_of(handle, world, patrol)
+            if patrol_point is not None:
+                police.append(patrol_point)
         for offset in PURSUIT_SUSPECTS:
             entry = base + offset
             suspect, = read_words(handle, entry + 0x2C, 1) or (0,)
@@ -3077,7 +3348,7 @@ class RaceSetupTrace:
             if not suspect or pursuit == 0xFFFFFFFF or point is None:
                 self.quota_far.pop(entry, None)
                 continue
-            distance = sum((a - b) ** 2 for a, b in zip(cop, point)) ** 0.5
+            distance = min(sum((a - b) ** 2 for a, b in zip(car, point)) ** 0.5 for car in police)
             if distance <= QUOTA_LOSE_DISTANCE:
                 self.quota_far.pop(entry, None)
                 continue
@@ -3141,12 +3412,24 @@ class RaceSetupTrace:
         self.quota_replaying = False
         self._arm(handle, base, QUOTA_LAP_CALLBACK)
         self._quota_hold_resets(handle, base, world)
-        self.quota_cuffo_actor = self._quota_chased_actor(handle, world)
+        chased = self._quota_chased_actor(handle, world)
+        used = self._quota_support_left(handle, base)
+        if used != self.quota_support_seen:
+            self.quota_support_seen = used
+            self._quota_log({"probe": "lan_quota_support", "left": used, "chasing": bool(chased)})
+        if chased != self.quota_cuffo_actor:
+            self.quota_support_mark = used           # a new pursuit starts with no stars
+        self.quota_cuffo_actor = chased
+        stars = quota_stars(self.quota_support_mark, used) if chased else 0
+        if stars != self.quota_stars:
+            self._quota_log({"probe": "lan_quota_stars", "stars": stars, "support_left": used})
+        self.quota_stars = stars
         if self.quota_local_police is not None and not self.quota_cuffo_armed:
             self.quota_cuffo_armed = True
             self._arm(handle, base, CUFFO_VIEWER)
         end = (self._quota_end_action(handle, base) or self._quota_escape_action(handle, base)
-               or self._quota_show_action(handle, base))
+               or self._quota_show_action(handle, base) or self._quota_siren_action(handle, base, world)
+               or self._quota_hunt_action(handle, base, world))
         if end:
             return end
         if self.quota_bust_queue:
@@ -3691,43 +3974,32 @@ class RaceSetupTrace:
             if name.startswith("race_type_"):
                 self._race_type_menu(handle, base, name, context)
             quota_lap = None
-            if name == "quota_start_grid" and self.quota_race and self.quota_grid_config:
-                if self.quota_grid_pass == 0:
-                    # Pass 1, native: every human is police, so the police get the track's
-                    # police start points (beside the road) with their headings.
-                    self.quota_grid_world = context.ecx
-                    self.quota_grid_pass = 1
-                elif self.quota_grid_pass == 2:
-                    # Pass 2: a normal race start for the racers; hide the human police flags.
-                    for slot in sorted(self.quota_police_slots):
-                        row = self.quota_grid_config + 0xF8 + slot * 0x54
-                        human, _, police = read_words(handle, row, 3) or (0, 0, 0)
-                        if human and police:
-                            _write_data(handle, row + 8, pack("<I", 0))
-                            self.quota_grid_flags.append((row + 8, police))
+            if name == "quota_start_grid" and self.quota_race and self.quota_grid_config and self.quota_grid_pass == 0:
+                # A normal race start for the racers: hide the human police flags from the builder.
+                self.quota_grid_world = context.ecx
+                self.quota_grid_pass = 1
+                for slot in sorted(self.quota_police_slots):
+                    row = self.quota_grid_config + 0xF8 + slot * 0x54
+                    human, _, police = read_words(handle, row, 3) or (0, 0, 0)
+                    if human and police:
+                        _write_data(handle, row + 8, pack("<I", 0))
+                        self.quota_grid_flags.append((row + 8, police))
                 for offset in START_GRID_RETURNS:
                     self._arm(handle, base, offset)
-            elif name == "quota_start_grid_done" and self.quota_grid_pass == 1 and self.quota_grid_world:
-                # Keep the police start points, then build the grid again for the racers.
-                self.quota_police_starts = self._quota_police_starts(handle, self.quota_grid_world)
-                self.quota_grid_pass = 2
-                self._arm(handle, base, START_GRID_BUILD)
-                _write_data(handle, context.esp - 4, pack("<I", address))
-                context.esp -= 4
-                context.ecx = self.quota_grid_world
-                context.eip = base + START_GRID_BUILD
             elif name == "quota_start_grid_done":
                 for address_8, police in self.quota_grid_flags:
                     _write_data(handle, address_8, pack("<I", police))
                 self.quota_grid_flags = []
-                if self.quota_grid_pass == 2 and self.quota_grid_world:
-                    for grid, (position, matrix) in self.quota_police_starts.items():
+                if self.quota_grid_pass == 1 and self.quota_grid_world:
+                    # The police drivers wait QUOTA_POLICE_LEAD ahead of the leading racer.
+                    starts = self._quota_police_starts(handle, base, self.quota_grid_world)
+                    for grid, (position, matrix) in starts.items():
                         _write_data(handle, self.quota_grid_world + GRID_POSITION_OFFSET + grid * 12, position)
                         _write_data(handle, self.quota_grid_world + GRID_MATRIX_OFFSET + grid * 36, matrix)
                     self._quota_log({"probe": "lan_quota_police_starts", "positions": {
                         str(grid): [round(v, 1) for v in unpack("<3f", position)]
-                        for grid, (position, _) in self.quota_police_starts.items()}})
-                self.quota_grid_pass = 3
+                        for grid, (position, _) in starts.items()}})
+                self.quota_grid_pass = 2
             if name == "quota_cuffo":
                 if self.quota_race and self.quota_cuffo_actor:
                     # Show the chased racer's bust meter on the police driver's cuffometer.
@@ -3736,8 +4008,11 @@ class RaceSetupTrace:
                     context.esi = 0
                     context.eip = base + CUFFO_SHOW
                     self._arm(handle, base, CUFFO_SHOW)
+                    self._arm(handle, base, CUFFO_STARS)
                 else:
                     self._arm(handle, base, CUFFO_NATIVE_NEXT)
+            elif name == "quota_cuffo_stars":
+                _write_data(handle, context.ebp - 8, pack("<I", self.quota_stars))
             elif name == "quota_cuffo_rearm":
                 if self.quota_race:
                     self._arm(handle, base, CUFFO_VIEWER)
@@ -3765,7 +4040,7 @@ class RaceSetupTrace:
 
         if (netstats_probe or observer_probe or name == "native_patrol_seed_point"
                 or name in ("race_type_item_text", "race_type_item_value", "race_type_items_rearm",
-                            "quota_cuffo", "quota_cuffo_rearm",
+                            "quota_cuffo", "quota_cuffo_rearm", "quota_cuffo_stars",
                             "quota_start_grid", "quota_start_grid_done")
                 or name.startswith(("police_replica_", "replica_vehicle_render", "cop_"))):
             return
