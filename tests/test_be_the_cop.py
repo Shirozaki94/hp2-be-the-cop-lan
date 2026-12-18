@@ -921,7 +921,10 @@ class QuotaTick(unittest.TestCase):
         self.assertIsNone(self.t._quota_siren_action(None, BASE, WORLD))   # siren off
         self.t.quota_siren_at = 0.0
         self.game.mem.put(ACTORS[0] + tr.COP_SIREN_FLAG, 1)
-        routine, native, args, _, _ = self.t._quota_siren_action(None, BASE, WORLD)
+        writes = {}
+        with mock.patch.object(tr, "_write_data", lambda h, a, data: writes.__setitem__(a, data)):
+            routine, native, args, _, _ = self.t._quota_siren_action(None, BASE, WORLD)
+        self.assertEqual(writes.get(BASE + tr.PURSUIT_LOCKS), b"\x00\x00")   # lock released first
         self.assertEqual((routine, native, args), (tr.DRIVER_REQUEST_PURSUIT, cop, (racer, 0)))
 
     def test_police_start_ahead_of_the_leading_racer(self):

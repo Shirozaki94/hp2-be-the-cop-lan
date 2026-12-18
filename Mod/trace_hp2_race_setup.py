@@ -163,6 +163,10 @@ QUOTA_AI_HUNT_SECONDS = 1.0
 # only a car ahead within a narrow angle. While the siren is on (actor+0x62B) without a pursuit, the
 # mod asks (VA 0x4C1C90, slot 57) for the nearest racer within QUOTA_SIREN_REACH, any direction.
 DRIVER_REQUEST_PURSUIT = 0x0C1C90
+# One-pursuit lock: the manager (VA 0x4AAC10) refuses a pursuit on a Quota-style suspect while the
+# byte at VA 0x70319A (or 0x70319B) is set, and sets it when such a pursuit starts. Once the AI patrol
+# chases a racer, the police driver could not start his own; the siren assist clears the lock first.
+PURSUIT_LOCKS = 0x30319A
 QUOTA_SIREN_REACH = 120.0
 # AI reset: VA 0x4C3B80/0x4C3CF0 reset a stuck AI car back onto the track only when
 # (race clock - controller+0x25C) exceeds Racer.ManualResetTime. Keeping +0x25C at the race clock
@@ -699,6 +703,7 @@ class RaceSetupTrace:
         self.quota_cuffo_armed = False
         self.quota_support_mark = None
         self.quota_stars = 0
+        self.quota_support_seen = None
         self.quota_ai_police = frozenset()
         self.quota_hunt_at = 0.0
         self.quota_siren_at = 0.0
@@ -3224,6 +3229,7 @@ class RaceSetupTrace:
             (sum((a - b) ** 2 for a, b in zip(point, p)) ** 0.5, s, c) for s, c, p in racers)
         if distance > QUOTA_SIREN_REACH:
             return None
+        _write_data(handle, base + PURSUIT_LOCKS, b"\x00\x00")   # the AI patrol's pursuit must not block
         return (DRIVER_REQUEST_PURSUIT, controller, (racer, 0), None,
                 ("quota_ai_pursuit", self.quota_local_police, controller, (racer_slot, round(distance, 1))))
 
@@ -3408,6 +3414,9 @@ class RaceSetupTrace:
         self._quota_hold_resets(handle, base, world)
         chased = self._quota_chased_actor(handle, world)
         used = self._quota_support_left(handle, base)
+        if used != self.quota_support_seen:
+            self.quota_support_seen = used
+            self._quota_log({"probe": "lan_quota_support", "left": used, "chasing": bool(chased)})
         if chased != self.quota_cuffo_actor:
             self.quota_support_mark = used           # a new pursuit starts with no stars
         self.quota_cuffo_actor = chased
