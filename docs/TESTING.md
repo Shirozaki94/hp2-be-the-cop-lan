@@ -67,7 +67,7 @@ py -3 Mod/trace_hp2_race_setup.py Joc/HP2RampTest.exe --lan-be-the-cop-menu
 2. Check that the guest's server list shows the race type as Be the Cop.
 3. Start with the host alone, then with both PCs. Record which car each player drives, whether each player is a police car, whether AI speeders appear, and whether tickets, the timer and the results screen work on both screens.
 
-The mod rebuilds the roster the way single-player Be the Cop does. Roles follow the join order: the first two human drivers drive police cars and any other human races. Police cars are random police models of the class set by the host. A class without a police model, or a race without a class, uses the Lamborghini Diablo or Murcielago. One AI police patrol, two AI police reserves and up to six AI speeders join. The speeders are random racers of the same class, or class 2 without one. As in Hot Pursuit on PS2, all speeders race from the start; a police driver switches on the siren near one to start a pursuit and busts it. The player gets three backup units, roadblocks and helicopters. After the start, the host sends the AI patrol out from a track spawn point at least 70 m from every car.
+The mod rebuilds the roster the way single-player Be the Cop does. Roles follow the join order: the first two human drivers drive police cars and any other human races. Police cars are random police models of the class set by the host. A class without a police model, or a race without a class, uses the Lamborghini Diablo or Murcielago. Two AI police patrols, two AI police reserves and up to six AI speeders join. The speeders are random racers of the same class, or class 2 without one. As in Hot Pursuit on PS2, all speeders race from the start; a police driver switches on the siren near one to start a pursuit and busts it. The player gets three backup units, roadblocks and helicopters. After the start, the host sends the AI patrols out from a track spawn point at least 70 m from every car.
 
 For two PCs, configure `HP2 LAN Sync.ini` on both and launch without `--lan-sync-settings`, so that the host sends the AI speeders' positions:
 
@@ -75,7 +75,7 @@ For two PCs, configure `HP2 LAN Sync.ini` on both and launch without `--lan-sync
 py -3 Mod/trace_hp2_race_setup.py Joc/HP2RampTest.exe --lan-be-the-cop-menu
 ```
 
-With two police drivers, the race uses the paired-pursuit path of the LAN mod. The host owns the AI patrol and two reserves, the guest owns two reserves, and each PC sends its own pursuit, roadblocks, spikes and helicopter to the other. Police radio plays on both PCs. The race ends four seconds after every speeder has finished or been busted. Until then the host holds back the game's own end, including the time limit.
+With two police drivers, the race uses the paired-pursuit path of the LAN mod. The host owns the AI patrols and two reserves, the guest owns two reserves, and each PC sends its own pursuit, roadblocks, spikes and helicopter to the other. Police radio plays on both PCs. The race ends four seconds after every speeder has finished or been busted. Until then the host holds back the game's own end, including the time limit.
 
 Record on both screens: who drives a police car, whether the speeders appear in the same places, and whether each police driver can call support and bust a speeder. Check that each player sees the other's pursuit, backup, roadblock and helicopter and hears the radio. Logs: `lan_sync_active` with `police_scope: paired`, `lan_pursuit_hazards_sent`, `lan_pursuit_hazards_received`, `lan_police_radio`, `lan_race_end_check` with `deferred`, and `lan_quota_race_end` on the host.
 
@@ -84,7 +84,8 @@ Pursuit loss: start a pursuit, then let the speeder pull more than 250 m ahead (
 Bust: a busted AI racer stops and leaves the race (log `lan_quota_bust_applied`, then `lan_quota_arrest_applied` with `suspect_after` not `racing`); it does not reset and race on. A racer that crashes or gets stuck stays there. The log starts with `lan_quota_start_positions`.
 
 - Bust an AI speeder on each PC. The other PC should show `Busted #N by #M` and the speeder should stop on both screens. Logs: `quota_bust` on the PC that busted, `lan_quota_bust_applied` on the others.
-- Check that the AI patrol moves on both screens. The host sends its pose and the guest places its copy.
+- Check that the AI patrols move on both screens.
+- Check that both police drivers and both AI patrols can each chase a different racer at the same time (roster log: `suspects` status `moved`). The host sends its pose and the guest places its copy.
 - With a third player as a human speeder, a police driver holds **F8** for three seconds within 15 m while both cars are at or below 36 km/h. The speeder's PC should show Busted. Logs: `lan_quota_arrest` on the police PC, `lan_quota_arrest_applied` on the speeder's PC.
 
 The log should contain `lan_race_type_menu` when the list is built and `race_factory` with `race_type: 10, subtype: 5` when the race starts. `vehicle_budget` reports `native_be_the_cop` with the roster that was written, and `race_options` and `roster` with the values before the change. Keep the `*.crash.jsonl` file if the game stops.

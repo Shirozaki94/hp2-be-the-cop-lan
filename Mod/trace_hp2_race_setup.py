@@ -10,7 +10,7 @@ import json
 from math import cos, dist, isfinite, sin, tau
 from pathlib import Path, PureWindowsPath
 from random import Random
-from struct import pack, pack_into, unpack
+from struct import pack, pack_into, unpack, unpack_from
 from time import perf_counter as monotonic  # monotonic() moves in steps of 15.6 ms on Windows: half a metre at speed
 from zlib import crc32
 
@@ -100,13 +100,13 @@ BE_THE_COP_RACE_KIND = 10
 BE_THE_COP_MAX_HUMAN_COPS = 2
 # Single-player Be the Cop roster captured on this build (Single Challenge, Be the Cop).
 QUOTA_HUMAN_POLICE_GRID = (8, 9)    # first and second police driver
-QUOTA_AI_POLICE = (10,)       # one AI police car on patrol next to the police drivers
+QUOTA_AI_POLICE = (10, 11)    # two AI police cars on patrol next to the police drivers
 # Backup and roadblocks draw on reserve rows (+0x0C = 1). Single player has two at grid 13 and 14.
 QUOTA_AI_RESERVES = (13, 14)
 # Two police drivers share the paired-pursuit path: each PC owns alternate police rows and sends
 # its units, roadblocks, spikes and helicopter to the other. The host owns the patrol and two
 # reserves, the guest two reserves, so both can call backup and roadblocks.
-QUOTA_PAIRED_RESERVES = (11, 12, 13, 14)
+QUOTA_PAIRED_RESERVES = (12, 13, 14, 15)
 QUOTA_PAIRED_POLICE = len(QUOTA_AI_POLICE) + len(QUOTA_PAIRED_RESERVES)
 # The race ends when every speeder has finished or been busted. Until then the host defers any
 # native end (VA 0x4FD219); then it calls the race's end routine (vtable slot 3, VA 0x4FD1E0).
@@ -123,6 +123,28 @@ ACTOR_CONTROLLER = 0x1F34     # an actor's AI or human controller; its +0x170 po
 # is lost, the reverse of a racer escaping the police.
 POLICE_MANAGER_OBJECT = 0x303348
 PURSUIT_SUSPECTS = (0x3030B0, 0x303124)
+# Four pursuits: the manager keeps its suspects in a static array of two 0x74-byte entries (VA 0x7030B0,
+# constructed by VA 0x4A84B0) and refuses a third pursuit (word +0x58 < 2 at VA 0x4AAC90; entry
+# accessors VA 0x4AAB30 / 0x4AAB70 take an index below 2). For two police drivers and two AI patrols
+# the mod moves the array to four entries in the game's memory once, before the first Be the Cop race:
+# every code reference to the array (base, end, +0x2C and +0x58 loops) is rewritten and the limits
+# become four. The new entries copy an idle one. Image addresses assume base 0x400000.
+SUSPECT_ENTRY = 0x74
+SUSPECT_ENTRIES = 4
+SUSPECT_TABLE = 0x7030B0
+SUSPECT_REFS = (   # (code RVA of the 32-bit immediate, old VA, True for a loop end)
+    (0x0AA68F, 0x7030B0, False), (0x0AA6BA, 0x7030B0, False), (0x0AA783, 0x7030B0, False), (0x0AA793, 0x703198, True),
+    (0x0AA845, 0x7030B0, False), (0x0AA85C, 0x703198, True), (0x0AA896, 0x7030B0, False), (0x0AA8AC, 0x703198, True),
+    (0x0AA96C, 0x7030B0, False), (0x0AA97C, 0x703198, True), (0x0AAA86, 0x7030B0, False), (0x0AAA9C, 0x703198, True),
+    (0x0AAB46, 0x7030B0, False), (0x0AAB86, 0x7030B0, False), (0x0AACA2, 0x7030B0, False), (0x0AACC2, 0x703198, True),
+    (0x0AACD2, 0x7030B0, False), (0x0AB0AA, 0x7030B0, False), (0x0AB0CD, 0x703198, True), (0x0AB288, 0x7030B0, False),
+    (0x0AB2AD, 0x703198, True), (0x0AB3FA, 0x7030B0, False), (0x0AB41D, 0x703198, True), (0x0AB567, 0x7030B0, False),
+    (0x0AB58D, 0x703198, True), (0x0AB68B, 0x7030B0, False), (0x0AB6AA, 0x703198, True), (0x0ABC62, 0x7030B0, False),
+    (0x0ABC82, 0x703198, True), (0x0AD5F5, 0x7030B0, False), (0x0AD614, 0x703198, True), (0x0AD622, 0x7030B0, False),
+    (0x0AD63B, 0x703198, True),
+    (0x0ABD81, 0x703108, False), (0x0ABD8F, 0x7031F0, True), (0x0ABDAD, 0x7030DC, False), (0x0ABEA2, 0x7031C4, True),
+)
+SUSPECT_LIMITS = (0x0AAB39, 0x0AAB79, 0x0AAC92)   # imm16 of `cmp ax, 2`
 PURSUIT_ESCAPED = 0x0AC6E0
 QUOTA_LOSE_DISTANCE = 250.0
 QUOTA_LOSE_SECONDS = 5.0
@@ -157,10 +179,12 @@ SUPPORT_USED = 0x37C           # race record: calls made, per support type
 # VA 0x4A9CD0 for an AI police car (vtable VA 0x6625B0), both into VA 0x4AAC10 on the manager.
 # The AI patrols never ask on their own for racers, so the PC that owns the AI asks for them: an idle
 # patrol within QUOTA_AI_SIGHT of a racer nobody chases starts a pursuit, at most
-# QUOTA_MAX_PURSUITS racers chased at once (the manager tracks two suspects).
+# QUOTA_MAX_PURSUITS racers chased at once: four once the suspect table is moved (two police
+# drivers and two AI patrols), two on the stock table, where the AI patrols leave room for the drivers.
 AI_REQUEST_PURSUIT = 0x0A9CD0
 QUOTA_AI_SIGHT = 150.0
-QUOTA_MAX_PURSUITS = 1         # the AI patrol hunts only while no racer is chased
+QUOTA_MAX_PURSUITS = 4
+QUOTA_STOCK_AI_PURSUITS = 1    # stock table: the AI patrols hunt only while no racer is chased
 QUOTA_AI_HUNT_SECONDS = 1.0
 # Siren assist: the police driver's own target pick (VA 0x4C2090) runs once per key press and takes
 # only a car ahead within a narrow angle. While the siren is on (actor+0x62B) without a pursuit, the
@@ -459,6 +483,8 @@ write_process = _api("WriteProcessMemory", W.BOOL, W.HANDLE, C.c_void_p, C.c_voi
                      C.c_size_t, C.POINTER(C.c_size_t))
 flush_instruction_cache = _api("FlushInstructionCache", W.BOOL, W.HANDLE,
                                C.c_void_p, C.c_size_t)
+virtual_alloc = _api("VirtualAllocEx", C.c_void_p, W.HANDLE, C.c_void_p, C.c_size_t,
+                     W.DWORD, W.DWORD)
 set_context = _api("Wow64SetThreadContext", W.BOOL, W.HANDLE, C.POINTER(Wow64Context))
 user32 = C.WinDLL("user32")
 get_foreground_window = user32.GetForegroundWindow
@@ -709,6 +735,7 @@ class RaceSetupTrace:
         self.quota_support_seen = None
         self.quota_ai_police = frozenset()
         self.quota_hunt_at = 0.0
+        self.suspect_entries = None
         self.quota_siren_at = 0.0
         self.quota_grid_config = 0
         self.quota_grid_flags = []
@@ -2769,8 +2796,8 @@ class RaceSetupTrace:
                         # (+0x58) and keeps two suspect entries (+0x2C suspect, +0x60 pursuit index).
                         manager = base + POLICE_MANAGER_OBJECT
                         active = (read_words(handle, manager + 0x58, 1) or (0,))[0] & 0xFFFF
-                        entries = [read_words(handle, base + e + 0x2C, 1) + read_words(handle, base + e + 0x60, 1)
-                                   if read_words(handle, base + e, 1) else None for e in PURSUIT_SUSPECTS]
+                        entries = [read_words(handle, e + 0x2C, 1) + read_words(handle, e + 0x60, 1)
+                                   if read_words(handle, e, 1) else None for e in self._suspect_entries(base)]
                         flag_buffer = C.create_string_buffer(2)
                         flags = (flag_buffer.raw if read_process(handle, base + 0x30319A, flag_buffer, 2, None)
                                  else None)
@@ -3012,6 +3039,7 @@ class RaceSetupTrace:
         _write_data(handle, config + 0xB4, pack("<I", len(speeders)))
         _write_data(handle, config + 0xE8, pack("<I", 1))
         support = self._set_quota_support(handle, base, config)
+        suspects = self._relocate_suspects(handle, base)
         self.quota_config = config
         self.quota_grid_config = config
         self.quota_grid_pass = 0
@@ -3023,7 +3051,7 @@ class RaceSetupTrace:
             self.sync_config = config
             self.sync_cars = tuple(read_words(handle, config + 0xF8 + s * 0x54 + 0x3C, 1)[0]
                                    for s in range(total))
-        return {"status": "police roster", "drivers": drivers, "support": support,
+        return {"status": "police roster", "drivers": drivers, "support": support, "suspects": suspects,
                 "ai_police": len(QUOTA_AI_POLICE), "ai_reserves": len(reserves),
                 "class": _quota_class(setting), "class_setting": setting,
                 "ai_police_cars": police_cars[human_cops:], "speeder_cars": speeder_cars[:len(speeders)],
@@ -3245,7 +3273,8 @@ class RaceSetupTrace:
             return None
         self.quota_hunt_at = now + QUOTA_AI_HUNT_SECONDS
         racers, chased = self._free_racers(handle, world)
-        if chased >= QUOTA_MAX_PURSUITS or not racers:
+        moved = self.suspect_entries is not None and len(self.suspect_entries) >= QUOTA_MAX_PURSUITS
+        if chased >= (QUOTA_MAX_PURSUITS if moved else QUOTA_STOCK_AI_PURSUITS) or not racers:
             return None
         for slot in sorted(self.quota_ai_police):
             controller, point = self._controller_of(handle, world, slot)
@@ -3258,6 +3287,9 @@ class RaceSetupTrace:
             distance, racer_slot, racer = min(
                 (sum((a - b) ** 2 for a, b in zip(point, p)) ** 0.5, s, c) for s, c, p in racers)
             if distance <= QUOTA_AI_SIGHT:
+                if moved:
+                    # StartPursuit (VA 0x4AAC10) refuses a second racer pursuit while these are set.
+                    _write_data(handle, base + PURSUIT_LOCKS, b"\x00\x00")
                 return (AI_REQUEST_PURSUIT, controller, (racer, 0), None,
                         ("quota_ai_pursuit", slot, controller, (racer_slot, round(distance, 1))))
         return None
@@ -3283,6 +3315,44 @@ class RaceSetupTrace:
             used = used if used < 0x80000000 else 0
             left += max(0, allowed - used)
         return left
+
+    def _relocate_suspects(self, handle, base: int) -> dict:
+        """Give the police manager four suspect entries instead of two (once per game)."""
+        if self.suspect_entries is not None and len(self.suspect_entries) == SUSPECT_ENTRIES:
+            return {"status": "already"}
+        image = base - 0x400000
+        for rva, old, _ in SUSPECT_REFS:
+            if read_words(handle, base + rva, 1) != (old + image,):
+                return {"status": "code differs", "rva": hex(rva)}
+        for rva in SUSPECT_LIMITS:
+            buffer = C.create_string_buffer(2)
+            if not read_process(handle, base + rva, buffer, 2, None) or buffer.raw != b"\x02\x00":
+                return {"status": "limit differs", "rva": hex(rva)}
+        old_table = SUSPECT_TABLE + image
+        size = 2 * SUSPECT_ENTRY
+        current = C.create_string_buffer(size)
+        if not read_process(handle, old_table, current, size, None):
+            return {"status": "table unreadable"}
+        entry = bytearray(current.raw[:SUSPECT_ENTRY])
+        if unpack_from("<I", entry, 0x58)[0]:
+            return {"status": "pursuit active"}
+        table = virtual_alloc(handle, None, SUSPECT_ENTRIES * SUSPECT_ENTRY + 0x10, 0x3000, 0x04)
+        if not table:
+            return {"status": "no memory"}
+        _write_data(handle, table, current.raw + bytes(entry) * (SUSPECT_ENTRIES - 2))
+        extra = (SUSPECT_ENTRIES - 2) * SUSPECT_ENTRY
+        for rva, old, end in SUSPECT_REFS:
+            new = table + (old - SUSPECT_TABLE) + (extra if end else 0)
+            _write_data(handle, base + rva, pack("<I", new))
+            flush_instruction_cache(handle, base + rva, 4)
+        for rva in SUSPECT_LIMITS:
+            _write_data(handle, base + rva, pack("<H", SUSPECT_ENTRIES))
+            flush_instruction_cache(handle, base + rva, 2)
+        self.suspect_entries = tuple(table + i * SUSPECT_ENTRY for i in range(SUSPECT_ENTRIES))
+        return {"status": "moved", "entries": SUSPECT_ENTRIES, "table": hex(table)}
+
+    def _suspect_entries(self, base: int) -> tuple:
+        return self.suspect_entries or tuple(base + offset for offset in PURSUIT_SUSPECTS)
 
     def _quota_chased_actor(self, handle, world: int) -> int:
         """The actor of the racer the local police driver's pursuit chases, or 0.
@@ -3347,8 +3417,7 @@ class RaceSetupTrace:
             _, patrol_point = self._controller_of(handle, world, patrol)
             if patrol_point is not None:
                 police.append(patrol_point)
-        for offset in PURSUIT_SUSPECTS:
-            entry = base + offset
+        for entry in self._suspect_entries(base):
             suspect, = read_words(handle, entry + 0x2C, 1) or (0,)
             pursuit, = read_words(handle, entry + 0x60, 1) or (0xFFFFFFFF,)
             actor, = (read_words(handle, suspect + 0x170, 1) if suspect else None) or (0,)
