@@ -178,6 +178,7 @@ GRID_MATRIX_OFFSET = 0x3DC
 TRACK_SPLINE = 0x322F88
 QUOTA_POLICE_LEAD = 300.0
 QUOTA_POLICE_GAP = 25.0
+QUOTA_POLICE_DROP = 25.0
 QUOTA_END_SECONDS = 4
 QUOTA_SPEEDERS = ((40, 17), (37, 17), (9, 21), (11, 21), (10, 9), (39, 9))  # single player: (AI profile, car)
 QUOTA_SPEEDER_PROFILES = tuple(profile for profile, _ in QUOTA_SPEEDERS)
@@ -2752,8 +2753,21 @@ class RaceSetupTrace:
                                   ("quota_escape", slot, native, detail))
                         return self._invoke_hazard(handle, base, address, tid, original, action)
                     elif kind == "quota_ai_pursuit":
+                        # Why a request did or did not start a pursuit: the manager allows two at once
+                        # (+0x58) and keeps two suspect entries (+0x2C suspect, +0x60 pursuit index).
+                        manager = base + POLICE_MANAGER_OBJECT
+                        active = (read_words(handle, manager + 0x58, 1) or (0,))[0] & 0xFFFF
+                        entries = [read_words(handle, base + e + 0x2C, 1) + read_words(handle, base + e + 0x60, 1)
+                                   if read_words(handle, base + e, 1) else None for e in PURSUIT_SUSPECTS]
+                        flag_buffer = C.create_string_buffer(2)
+                        flags = (flag_buffer.raw if read_process(handle, base + 0x30319A, flag_buffer, 2, None)
+                                 else None)
                         self._quota_log({"probe": "lan_quota_ai_pursuit", "police_slot": slot,
-                                         "suspect_slot": detail[0], "distance": detail[1]})
+                                         "suspect_slot": detail[0], "distance": detail[1],
+                                         "started": context.eax & 0xFF, "active": active,
+                                         "entries": [[hex(v) for v in e] if e else None for e in entries],
+                                         "flags": list(flags) if flags else None,
+                                         "police_pursuit": hex(self._pursuit_of(handle, native))})
                     elif kind == "quota_escape":
                         self._quota_log({"probe": "lan_quota_pursuit_lost", "suspect_slot": slot,
                                          "distance": detail})
@@ -3146,8 +3160,11 @@ class RaceSetupTrace:
             return {}
         base_matrix = unpack("<9f", pack("<9I", *matrix))
         starts = {}
+        # The racing line is flat (its nodes have y = 0): start from above the road and drop onto it.
+        lift = max(p[1] for p in points.values()) + QUOTA_POLICE_DROP
         for grid, (position, turn) in zip(police, places):
-            starts[grid] = (pack("<3f", *position), pack("<9f", *turn_matrix(base_matrix, *turn)))
+            x, _, z = position
+            starts[grid] = (pack("<3f", x, lift, z), pack("<9f", *turn_matrix(base_matrix, *turn)))
         return starts
 
     def _pursuit_of(self, handle, controller: int) -> int:
