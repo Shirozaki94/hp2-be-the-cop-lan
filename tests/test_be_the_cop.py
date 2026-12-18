@@ -879,6 +879,33 @@ class QuotaTick(unittest.TestCase):
         self.assertEqual((args[0], args[6], len(args)), (tr.SPEECH_SUSPECT_LOST, 0x40, 11))
         self.assertEqual(completion[:3], ("quota_escape_radio", 1, entry))
 
+    def test_idle_ai_patrol_chases_a_nearby_racer(self):
+        self.end_setup()
+        self.game.mem.put(STATE + 0x44, WORLD)
+        self.t.quota_ai_police = frozenset({0})
+        cop, racer, table, links = 0x1C10_0000, 0x1C20_0000, 0x1C30_0000, 0x1C40_0000
+        self.game.mem.put(links + 0x10, 0x200)
+        for actor, controller in ((ACTORS[0], cop), (ACTORS[1], racer)):
+            self.game.mem.put(actor + tr.ACTOR_CONTROLLER, controller)
+            self.game.mem.put(controller + 0x170, actor)
+            self.game.mem.put(controller + 4, links)
+        self.game.mem.put(cop, table)
+        self.game.mem.put(table + 0xE4, BASE + tr.AI_REQUEST_PURSUIT)
+        self.game.place(0, (0.0, 0.0, 0.0), (0.0, 0.0, 0.0))
+        self.game.place(1, (100.0, 0.0, 0.0), (30.0, 0.0, 0.0))
+        routine, native, args, _, completion = self.t._quota_hunt_action(None, BASE, WORLD)
+        self.assertEqual((routine, native, args), (tr.AI_REQUEST_PURSUIT, cop, (racer, 0)))
+        self.assertEqual(completion[0], "quota_ai_pursuit")
+        # Once a second has passed: a racer already chased is left alone.
+        self.t.quota_hunt_at = 0.0
+        self.game.mem.put(racer + 0x200 + 0xC, 0x1C50_0000)
+        self.assertIsNone(self.t._quota_hunt_action(None, BASE, WORLD))
+        # Too far to see.
+        self.t.quota_hunt_at = 0.0
+        self.game.mem.put(racer + 0x200 + 0xC, 0)
+        self.game.place(1, (400.0, 0.0, 0.0), (30.0, 0.0, 0.0))
+        self.assertIsNone(self.t._quota_hunt_action(None, BASE, WORLD))
+
     def test_police_start_ahead_of_the_leading_racer(self):
         # A straight road along +x, a node every 10 m; racers lined up from x=0 to x=50.
         nodes = [(10.0 * i, 0.0, 0.0) for i in range(100)]

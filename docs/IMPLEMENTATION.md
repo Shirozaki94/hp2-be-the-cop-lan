@@ -105,6 +105,6 @@ The roster has three AI police patrols (grid 10, 11, 12) next to the reserves (g
 
 The cuffometer lights `[state+0]` of its five stars (`[ebp-8]` at VA 0x453B0C). While it shows a chased racer, a probe there sets the count to the support units called since that pursuit started (backup, helicopter, roadblock / spikes, read from config+0x8DC types 3, 7, 8), one star each, at most five.
 
-## AI police and racers
+## AI police hunt racers
 
-The police manager tracks only two suspects at a time (VA 0x7030B0, 0x703124) and the AI patrols join a pursuit only when one of those exists; in Be the Cop the racers become suspects only when a police driver starts a pursuit on them, so the AI patrols come as backup to that pursuit and do not start their own.
+The police manager tracks two suspects at a time (VA 0x7030B0, 0x703124) and starts a pursuit only when a police controller asks for one through vtable slot 57 (+0xE4), RequestPursuit(suspect controller, 0): VA 0x4C1C90 for the police driver (siren on the closest car ahead, VA 0x4C2090), VA 0x4A9CD0 for an AI police car (vtable VA 0x6625B0); both go to the manager's VA 0x4AAC10. A controller's pursuit is `[c + [[c+4]+0x10] + 0xC]` (0 when none). The AI patrols never ask for racers on their own in Be the Cop, so once a second the PC that owns the AI (solo or LAN host) lets an idle patrol (its slot 57 checked to be VA 0x4A9CD0) within 150 m of a racer nobody chases ask for that pursuit, while fewer than two racers are chased. Log: `lan_quota_ai_pursuit`. A pursuit is lost when the racer stays 250 m from every police car, the police driver and the AI patrols alike.
