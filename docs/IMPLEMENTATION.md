@@ -103,7 +103,7 @@ The roster has one AI police patrol (grid 10) next to the reserves (grid 13, 14;
 
 ## Stars on the arrest bar
 
-The cuffometer lights `[state+0]` of its five stars (`[ebp-8]` at VA 0x453B0C). While it shows a chased racer, a probe there sets the count to the support units called since that pursuit started (backup, helicopter, roadblock / spikes, read from config+0x8DC types 3, 7, 8), one star each, at most five. Calls are counted on whichever table goes down, the race's copy or the global one (VA 0x72CB00); `lan_quota_stars` logs each change and `lan_quota_support` every change of the units left.
+The cuffometer lights `[state+0]` of its five stars (`[ebp-8]` at VA 0x453B0C). While it shows a chased racer, a probe there sets the count to the support units called since that pursuit started (backup, helicopter, roadblock / spikes, read from config+0x8DC types 3, 7, 8), one star each, at most five. The race allows config+0x8DC+4*type calls of each kind (VA 0x5356A0) and counts each driver's calls on its race record (race+0x248+slot*0x3DC), +0x37C+4*type: VA 0x503630 adds a call, VA 0x503680 takes a failed one back; the allowed counts themselves never go down; `lan_quota_stars` logs each change and `lan_quota_support` every change of the units left.
 
 ## AI police hunt racers
 

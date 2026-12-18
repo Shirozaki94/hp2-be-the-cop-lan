@@ -149,6 +149,7 @@ CUFFO_SHOW = 0x053A8C
 # spikes; each call one star, at most five).
 CUFFO_STARS = 0x053B0C
 SUPPORT_TYPES = (3, 7, 8)
+SUPPORT_USED = 0x37C           # race record: calls made, per support type
 # AI police hunt: the police manager only starts a pursuit when a police controller asks for one,
 # vtable slot 57 (+0xE4) RequestPursuit(suspect controller, 0): VA 0x4C1C90 for the police driver,
 # VA 0x4A9CD0 for an AI police car (vtable VA 0x6625B0), both into VA 0x4AAC10 on the manager.
@@ -3260,20 +3261,26 @@ class RaceSetupTrace:
         return None
 
     def _quota_support_left(self, handle, base: int):
-        """Backup, helicopter and roadblock units left: the lower total of the race's copy
-        (config+0x8DC) and the global table (VA 0x72CB00), whichever the calls draw on."""
+        """Backup, helicopter and roadblock calls the local police driver has left.
+
+        The race allows config+0x8DC+4*type of each (VA 0x5356A0) and counts each driver's calls
+        on the race record, +0x37C+4*type (VA 0x503630 adds one, VA 0x503680 takes a failed one back).
+        """
+        if self.quota_local_police is None:
+            return None
         state, = read_words(handle, base + GAME_STATE_POINTER, 1) or (0,)
         config, = (read_words(handle, state + 0x48, 1) if state else None) or (0,)
-        totals = []
-        for table in ((config + RACE_SUPPORT_COUNTS) if config else 0, base + POLICE_SUPPORT_COUNTS):
-            if not table:
-                continue
-            left = 0
-            for kind in SUPPORT_TYPES:
-                count, = read_words(handle, table + 4 * kind, 1) or (0,)
-                left += count if count < 0x80000000 else 0
-            totals.append(left)
-        return min(totals) if totals else None
+        _, record = self._race_record(handle, base, state, self.quota_local_police) if state else (0, 0)
+        if not config or not record:
+            return None
+        left = 0
+        for kind in SUPPORT_TYPES:
+            allowed, = read_words(handle, config + RACE_SUPPORT_COUNTS + 4 * kind, 1) or (0,)
+            used, = read_words(handle, record + SUPPORT_USED + 4 * kind, 1) or (0,)
+            allowed = allowed if allowed < 0x80000000 else 0
+            used = used if used < 0x80000000 else 0
+            left += max(0, allowed - used)
+        return left
 
     def _quota_chased_actor(self, handle, world: int) -> int:
         """The actor of the racer the local police driver's pursuit chases, or 0.

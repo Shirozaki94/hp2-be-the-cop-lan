@@ -943,6 +943,18 @@ class QuotaTick(unittest.TestCase):
         self.assertEqual(front, 7)
         self.assertEqual(places[0][0][0], -300.0)
 
+    def test_support_left_counts_the_drivers_calls(self):
+        self.end_setup()
+        self.t.quota_local_police = 0
+        config, record = 0x1D10_0000, 0x1D20_0000
+        self.game.mem.put(STATE + 0x48, config)
+        for kind in tr.SUPPORT_TYPES:
+            self.game.mem.put(config + tr.RACE_SUPPORT_COUNTS + 4 * kind, 10)
+        self.game.mem.put(record + tr.SUPPORT_USED + 4 * 3, 2)    # two backups
+        self.game.mem.put(record + tr.SUPPORT_USED + 4 * 7, 1)    # one helicopter
+        with mock.patch.object(self.t, "_race_record", lambda *a: (RACE, record)):
+            self.assertEqual(self.t._quota_support_left(None, BASE), 27)
+
     def test_stars_count_support_called_in_the_pursuit(self):
         self.assertEqual(tr.quota_stars(30, 30), 0)
         self.assertEqual(tr.quota_stars(30, 28), 2)    # backup, then a roadblock
