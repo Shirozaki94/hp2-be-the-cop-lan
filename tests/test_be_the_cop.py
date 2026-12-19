@@ -587,12 +587,13 @@ class RaceTypeMenu(unittest.TestCase):
 class NativeBeTheCopRoster(unittest.TestCase):
     CONFIG = 0x1900_0000
 
-    def lan_race(self, g, host=(1, 0, 0), total=1, humans=1, class_setting=40):
+    def lan_race(self, g, host=(1, 0, 0), total=1, humans=1, class_setting=40, police=True):
         c = self.CONFIG
         g.mem.put(c + 0x94, 5, tr.BE_THE_COP_RACE_KIND, 0, 0, 0, total, 0, humans, 0)
         for slot in range(24):
             g.mem.put(c + 0xF8 + slot * 0x54, *([0] * 21))
-        g.mem.put(c + 0xF8, *host, 0, 0, 3, *([0] * 9), 15, 0, *([0] * 4))
+        skin = tr.PLAYER_POLICE_SKIN if police else 0       # the Choose Car role toggle
+        g.mem.put(c + 0xF8, *host, 0, 0, 3, *([0] * 9), 15, skin, *([0] * 4))
         g.mem.put(c + 0xE8, 3)
         g.mem.put(c + tr.QUOTA_CLASS_OPTION, class_setting)
 
@@ -676,13 +677,45 @@ class NativeBeTheCopRoster(unittest.TestCase):
             self.assertIsNone(t._quota_patrol_action(None, BASE))
             self.assertEqual(t.quota_patrol_slots, set())
 
-    def three_humans(self, g, local_slot):
+    def three_humans(self, g, local_slot, roles=("police", "police", "racer")):
         """Host, then two guests in join order, seen from the PC driving local_slot."""
         self.lan_race(g, total=3, humans=3)
         for slot, (car, grid) in enumerate(((15, 7), (8, 6), (3, 5))):
             local = slot == local_slot
+            skin = tr.PLAYER_POLICE_SKIN if roles[slot] == "police" else 0
             g.mem.put(self.CONFIG + 0xF8 + slot * 0x54, int(local), int(not local), 0, 0, 0, grid,
-                      *([0] * 9), car, 0, *([0] * 4))
+                      *([0] * 9), car, skin, *([0] * 4))
+
+    def test_roles_follow_the_choose_car_toggle(self):
+        g = Game(0)
+        self.three_humans(g, 0, roles=("racer", "police", "police"))
+        t, result = self.build(g)
+        self.assertEqual([d["role"] for d in result["drivers"]], ["speeder", "police", "police"])
+        self.assertEqual(t.quota_police_slots, frozenset({1, 2}))
+        self.assertEqual(self.row(g, 0)[15:17], (15, 0))                  # the host races its own car
+        # Class 3 has a police Corvette (5): a police driver who picked it keeps it.
+        g = Game(0)
+        self.three_humans(g, 0, roles=("police", "racer", "racer"))
+        g.mem.put(self.CONFIG + 0xF8 + 0x3C, 5)
+        t, result = self.build(g)
+        self.assertEqual([d["role"] for d in result["drivers"]], ["police", "speeder", "speeder"])
+        self.assertEqual(self.row(g, 0)[15:17], (5, tr.PLAYER_POLICE_SKIN))
+
+    def test_third_police_choice_races(self):
+        g = Game(0)
+        self.three_humans(g, 0, roles=("police", "police", "police"))
+        _, result = self.build(g)
+        self.assertEqual([d["role"] for d in result["drivers"]], ["police", "police", "speeder"])
+        self.assertEqual(self.row(g, 2)[16], 0)                         # not drawn as a police car
+
+    def test_solo_racer_against_ai_police(self):
+        g = Game(0)
+        self.lan_race(g, police=False)
+        t, result = self.build(g)
+        self.assertEqual(result["drivers"][0]["role"], "speeder")
+        self.assertEqual(t.quota_police_slots, frozenset())
+        self.assertEqual(t.quota_speeder_humans, frozenset({0}))
+        self.assertTrue(t.quota_ai_police)
 
     def test_first_two_humans_police_on_every_pc(self):
         rosters = {}
@@ -716,7 +749,7 @@ class NativeBeTheCopRoster(unittest.TestCase):
     def test_two_police_drivers_share_paired_police(self):
         g = Game(0)
         self.lan_race(g, total=2, humans=2)
-        g.mem.put(self.CONFIG + 0xF8 + 0x54, 0, 1, 0, 0, 0, 6, *([0] * 9), 8, 0, *([0] * 4))
+        g.mem.put(self.CONFIG + 0xF8 + 0x54, 0, 1, 0, 0, 0, 6, *([0] * 9), 8, tr.PLAYER_POLICE_SKIN, *([0] * 4))
         t, result = self.build(g, sync_settings=("127.0.0.1", KEY))
         self.assertEqual([d["role"] for d in result["drivers"]], ["police", "police"])
         police = [self.row(g, s) for s in range(2, 8)]
@@ -761,6 +794,38 @@ class QuotaTick(unittest.TestCase):
         self.host.close()
         self.guest.close()
         self.dir.cleanup()
+
+    def damage(self, now):
+        self.t._quota_damage_tick(None, BASE, STATE, WORLD, 1, now)
+
+    def test_human_racer_is_busted_by_police_hits(self):
+        self.t.quota_all_police = frozenset({0})
+        self.game.place(1, (0.0, 0.0, 0.0), (0.0, 0.0, 30.0))
+        self.game.place(0, (10.0, 0.0, 0.0), (0.0, 0.0, 30.0))
+        self.damage(1.0)
+        self.assertEqual(self.t.quota_damage, {})                          # not touching
+        self.game.place(0, (3.0, 0.0, 0.0), (-20.0, 0.0, 30.0))           # 72 km/h into the side
+        self.damage(1.1)
+        self.assertAlmostEqual(self.t.quota_damage[0], 72.0 - tr.QUOTA_HIT_FLOOR, places=3)
+        self.damage(1.2)                                                   # same contact: no new hit
+        self.assertAlmostEqual(self.t.quota_damage[0], 64.0, places=3)
+        self.assertIsNone(self.t.quota_arrest_pending)
+        self.game.place(0, (20.0, 0.0, 0.0), (0.0, 0.0, 30.0))            # apart again
+        self.damage(1.3)
+        self.game.place(0, (4.0, 0.0, 0.0), (-12.5, 0.0, 30.0))           # 45 km/h: past 100 %
+        self.damage(1.4)
+        self.assertEqual(self.t.quota_arrest_pending, (0, 1))
+        self.assertIn((tr.QUOTA_ARREST, tr.quota_target(0, 1)), self.t.quota_applied)
+
+    def test_held_racer_is_busted(self):
+        self.t.quota_all_police = frozenset({0})
+        self.game.place(1, (0.0, 0.0, 0.0), (0.0, 0.0, 1.0))               # nearly stopped
+        self.game.place(0, (0.0, 0.0, 4.5), (0.0, 0.0, 1.0))               # boxed in, no impact
+        now = 10.0
+        for _ in range(17):
+            self.damage(now)
+            now += 0.25
+        self.assertEqual(self.t.quota_arrest_pending, (0, 1))               # 25 % a second, 4 s
 
     def tick(self):
         result = self.t._quota_tick(None, BASE, STATE, WORLD, 200.0)
@@ -1023,6 +1088,68 @@ class QuotaTick(unittest.TestCase):
         self.assertEqual(completion[:2], ("quota_patrol_start", 0))
         self.assertIsNone(self.t.patrol_seed_points[0])                     # the seed leaves it there
         self.assertIsNone(self.t._quota_patrol_place_action(None, BASE, WORLD))  # once
+
+    def test_role_toggle_is_added_to_the_choose_car_dialog(self):
+        files = [("pc\\pc.frm1", b"[a.GText]\r\n"), (tr.ROLE_GUI_FILE, b"[<CARLIST>.GListBox]\r\n\r\n")]
+        header = 16 + sum(8 + len(name) + 1 for name, _ in files)
+        start = header + (-header) % 4
+        directory, data, offset = b"", b"", start
+        for name, body in files:
+            directory += pack(">II", offset, len(body)) + name.encode() + b"\0"
+            data += body + bytes((-len(body)) % 4)
+            offset = start + len(data)
+        viv = b"BIGF" + pack(">III", start + len(data), len(files), header) + directory
+        viv += bytes(start - len(viv)) + data
+        patched = tr.add_role_toggle(viv)
+        self.assertIsNone(tr.add_role_toggle(patched))                     # once
+        entries, position = {}, 16
+        for _ in range(2):
+            offset, size = unpack(">II", patched[position:position + 8])
+            end = patched.index(b"\0", position + 8)
+            entries[patched[position + 8:end].decode()] = patched[offset:offset + size]
+            position = end + 1
+        self.assertEqual(entries["pc\\pc.frm1"], b"[a.GText]\r\n")         # untouched
+        dialog = entries[tr.ROLE_GUI_FILE]
+        self.assertTrue(dialog.startswith(b"[<CARLIST>.GListBox]"))
+        self.assertIn(b"[<ROLE>.ToggleButton]", dialog)
+        self.assertIn(b"GS_HIDE", dialog)
+
+    def test_role_toggle_is_filled_and_read(self):
+        g = Game(0)
+        dialog, toggle, transmission, stack = 0x1E10_0000, 0x1E20_0000, 0x1E30_0000, 0x1E40_0100
+        g.mem.put(dialog + tr.DIALOG_TRANSMISSION, transmission)
+        g.mem.put(toggle + tr.GUI_STYLE, 0x206)
+        armed = []
+        with PatchedModule(g), tempfile.TemporaryDirectory() as d, \
+                mock.patch.object(tr, "virtual_alloc", lambda *a: 0x1E50_0000):
+            t = tr.RaceSetupTrace(Path(d) / "r.jsonl", lan_be_the_cop_menu=True)
+            t._arm = lambda h, b, offset: armed.append(offset)
+            context = tr.Wow64Context()
+            context.edi, context.esp, context.ebp, context.eip = dialog, stack, stack + 0x100, BASE + tr.CHOOSECAR_END
+            call = t._role_dialog(None, BASE, "role_dialog_end", 7, context)
+            # The dialog asks for its <ROLE> control by name and comes back to the probe.
+            self.assertEqual((call.eip, call.ecx), (BASE + tr.GUI_FIND_CONTROL, dialog))
+            self.assertEqual(g.mem.read_words(None, call.esp, 2), (BASE + tr.CHOOSECAR_END, 0x1E50_0000))
+            call.eax = toggle
+            replay = t._role_dialog(None, BASE, "role_dialog_end", 7, call)
+            self.assertEqual((replay.eip, replay.esp), (BASE + tr.CHOOSECAR_BLOCK, stack))
+            self.assertEqual(g.mem.read_words(None, dialog + tr.DIALOG_TRANSMISSION, 1), (toggle,))
+            for name, value in (("role_text_first", 0x6A1), ("role_value_first", 0),
+                                ("role_text_second", 0x18), ("role_value_second", 1)):
+                t._role_dialog(None, BASE, name, 7, replay)
+                self.assertEqual(g.mem.read_words(None, stack, 1), (value,))
+            t._role_dialog(None, BASE, "role_dialog_end", 7, replay)
+            self.assertEqual(g.mem.read_words(None, dialog + tr.DIALOG_TRANSMISSION, 1), (transmission,))
+            self.assertEqual(g.mem.read_words(None, toggle + tr.GUI_STYLE, 1), (0x204,))    # shown
+            # Choose Car with Police selected: the row's skin becomes the police appearance.
+            select = tr.Wow64Context()
+            select.esp, select.ebp, select.eip = stack, stack + 0x100, BASE + tr.CHOOSECAR_SELECT
+            call = t._role_dialog(None, BASE, "role_select", 7, select)
+            self.assertEqual((call.eip, call.ecx), (BASE + tr.TOGGLE_VALUE, toggle))
+            call.eax = tr.ROLE_POLICE
+            back = t._role_dialog(None, BASE, "role_select", 7, call)
+            self.assertEqual(back.eip, BASE + tr.CHOOSECAR_SELECT)
+            self.assertEqual(g.mem.read_words(None, stack + 0x100 - 0x50, 1), (tr.PLAYER_POLICE_SKIN,))
 
     def test_support_left_counts_the_drivers_calls(self):
         self.end_setup()

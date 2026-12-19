@@ -90,3 +90,11 @@ Bust: a busted AI racer stops and leaves the race (log `lan_quota_bust_applied`,
 - With a third player as a human speeder, a police driver holds **F8** for three seconds within 15 m while both cars are at or below 36 km/h. The speeder's PC should show Busted. Logs: `lan_quota_arrest` on the police PC, `lan_quota_arrest_applied` on the speeder's PC.
 
 The log should contain `lan_race_type_menu` when the list is built and `race_factory` with `race_type: 10, subtype: 5` when the race starts. `vehicle_budget` reports `native_be_the_cop` with the roster that was written, and `race_options` and `roster` with the values before the change. Keep the `*.crash.jsonl` file if the game stops.
+
+
+## Cops vs racers
+
+1. Start with a start script; the log's `role_gui` line says `added` the first time, `present` after.
+2. In the Choose Car dialog, check the new "Cop vs. Perp" toggle under Transmission: Racer or Police. Log: `role_toggle` with a non-zero control.
+3. Pick Police and a car, then Choose Car. Log: `role_choice` police. In the race the roster entry lists you as `police`.
+4. Pick Racer: you race against the AI police (and a friend who picked Police). Let a police car hit or box you in: `lan_quota_damage` rises; at 100 % `lan_quota_damage_bust` and you are out of the race.

@@ -7,7 +7,7 @@ from ctypes import wintypes as W
 from datetime import datetime
 from hashlib import sha256
 import json
-from math import cos, dist, isfinite, sin, tau
+from math import cos, dist, isfinite, sin, sqrt, tau
 from pathlib import Path, PureWindowsPath
 from random import Random
 from struct import pack, pack_into, unpack, unpack_from
@@ -98,6 +98,40 @@ RACE_TYPE_ITEMS_NEXT = 0x08428E      # push esi
 BE_THE_COP_TEXT = 0x2BD
 BE_THE_COP_RACE_KIND = 10
 BE_THE_COP_MAX_HUMAN_COPS = 2
+# Cops vs racers: the LAN Choose Car dialog (pc\pc.dlg.client.choosecar, class vtable 0x663AD0, init
+# VA 0x4DEF60) gets a <ROLE> toggle, Racer or Police. The mod adds the control to the game copy's
+# FrontEnd\gui\GUI.viv (hidden) and, when the dialog opens, finds it (VA 0x58F4E0, by name), replays
+# the transmission item block (VA 0x4DF23F) on it with texts 0x6A1 "Racer" (value 0) and 0x18 "Police"
+# (value 1), and shows it. On Choose Car (VA 0x4DF8E0, result 2) a Police choice sets the row's skin
+# (+0x40) to 0x10, the police appearance; it reaches every PC with the roster.
+ROLE_GUI_FILE = "pc\\pc.dlg.client.choosecar"
+ROLE_GUI_SECTION = (
+    "[<ROLE>.ToggleButton]\r\n"
+    "CHILDREN=pc\\pc.cnt.toggle\r\n"
+    "GUI.mStyle=GS_TAB|GS_OVERLAP|GS_MOUSEFOCUS|GS_NOTIFY|GS_HIDE\r\n"
+    "GUI.mBounds=[220, 234] 200, 18\r\n"
+    "GUI.mFont=Pmedium\r\n"
+    "GUI.mPalette=P_TOGGLE\r\n"
+    "GUI.mTabOrder=7\r\n"
+    "GUI.mZOrder=19\r\n"
+    "GUI.mText=kTxtCopVSPerp\r\n\r\n\r\n")
+ROLE_CONTROL_NAME = b"<ROLE>\0"
+CHOOSECAR_BLOCK = 0x0DF23F       # transmission items: [dialog+0x12C], texts 0x2B2 / 1, values 1 / 0
+CHOOSECAR_END = 0x0DF3ED         # or edi, -1 (edi = dialog until here)
+CHOOSECAR_END_NEXT = 0x0DF3F0
+ROLE_TEXT_FIRST = 0x0DF254       # after push 0x2B2
+ROLE_VALUE_FIRST = 0x0DF271      # after push 1
+ROLE_TEXT_SECOND = 0x0DF31E      # after push 1 (text)
+ROLE_VALUE_SECOND = 0x0DF33A     # after push esi (value 0)
+CHOOSECAR_SELECT = 0x0DF9A5      # Choose Car: row being built at [ebp-0x90], skin at [ebp-0x50]; esi = dialog
+CHOOSECAR_SELECT_NEXT = 0x0DF9AA
+GUI_FIND_CONTROL = 0x18F4E0      # thiscall dialog, (name) -> control
+TOGGLE_VALUE = 0x0911E0          # thiscall toggle -> selected item's value
+DIALOG_TRANSMISSION = 0x12C
+GUI_STYLE = 0x3C
+GS_HIDE = 2
+ROLE_RACER, ROLE_POLICE = 0, 1
+ROLE_TEXTS = (0x6A1, 0x18)
 # Single-player Be the Cop roster captured on this build (Single Challenge, Be the Cop).
 QUOTA_HUMAN_POLICE_GRID = (8, 9)    # first and second police driver
 QUOTA_AI_POLICE = (10, 11)    # two AI police cars on patrol next to the police drivers
@@ -257,6 +291,16 @@ COP_ARREST_KEY = 0x77  # F8
 COP_ARREST_DISTANCE = 15.0
 COP_ARREST_SPEED = 10.0
 COP_ARREST_STEPS = 180  # 3 seconds of game simulation
+# Human racers are busted by damage, as in the PS2 Cops vs Racers: the racer's own PC watches every
+# police car (human or AI). Contact starts below QUOTA_CONTACT metres between the cars' centres and
+# ends beyond QUOTA_CONTACT_END; each new contact adds 1 % per km/h of relative speed above
+# QUOTA_HIT_FLOOR, and being held in contact below QUOTA_PIN_SPEED adds QUOTA_PIN_RATE % a second.
+# At 100 % the racer is busted; the police car with the most damage makes the arrest.
+QUOTA_CONTACT = 5.0
+QUOTA_CONTACT_END = 6.5
+QUOTA_HIT_FLOOR = 8.0
+QUOTA_PIN_SPEED = 8.0          # m/s, about 29 km/h
+QUOTA_PIN_RATE = 25.0
 COP_ARREST_MAX_GAP = 15
 COP_NOTICE_SECONDS = 4.0
 POLICE_ROSTER_SPAWN = 0x0C8DFD
@@ -415,6 +459,14 @@ VEHICLE_PROBES = {
     CUFFO_NATIVE_NEXT: (b"\x33", "quota_cuffo_rearm"),
     CUFFO_SHOW: (b"\xe8", "quota_cuffo_rearm"),
     CUFFO_STARS: (b"\x8b", "quota_cuffo_stars"),
+    CHOOSECAR_END: (b"\x83", "role_dialog_end"),
+    CHOOSECAR_END_NEXT: (b"\x89", "role_dialog_rearm"),
+    ROLE_TEXT_FIRST: (b"\x8d", "role_text_first"),
+    ROLE_VALUE_FIRST: (b"\x8d", "role_value_first"),
+    ROLE_TEXT_SECOND: (b"\x8d", "role_text_second"),
+    ROLE_VALUE_SECOND: (b"\x8d", "role_value_second"),
+    CHOOSECAR_SELECT: (b"\xb8", "role_select"),
+    CHOOSECAR_SELECT_NEXT: (b"\x89", "role_select_rearm"),
     START_GRID_BUILD: (b"\x55", "quota_start_grid"),
     START_GRID_RETURNS[0]: (b"\x8b", "quota_start_grid_done"),
     START_GRID_RETURNS[1]: (b"\x8b", "quota_start_grid_done"),
@@ -566,6 +618,63 @@ def _quota_cars(car_ids: tuple[int, ...], setting: int, police_count: int,
     speeders = rng.sample(racer_pool, min(speeder_count, len(racer_pool)))
     speeders.extend(rng.choice(racer_pool) for _ in range(speeder_count - len(speeders)))
     return police, speeders
+
+
+def add_role_toggle(viv: bytes) -> bytes | None:
+    """GUI.viv with the <ROLE> toggle in the Choose Car dialog; None when it is already there.
+
+    BIGF: magic, archive size, file count and header size (big-endian), then per file offset,
+    size (big-endian) and a NUL-terminated name. The dialog's new text is appended at the end
+    and only its directory entry and the archive size change.
+    """
+    if viv[:4] != b"BIGF":
+        raise ValueError("GUI.viv is not a BIGF archive")
+    count, = unpack(">I", viv[8:12])
+    position = 16
+    for _ in range(count):
+        offset, size = unpack(">II", viv[position:position + 8])
+        end = viv.index(b"\0", position + 8)
+        name = viv[position + 8:end].decode("latin-1")
+        if name == ROLE_GUI_FILE:
+            text = viv[offset:offset + size]
+            if b"<ROLE>" in text:
+                return None
+            new = text + ROLE_GUI_SECTION.encode("ascii")
+            start = len(viv) + (-len(viv)) % 4
+            out = bytearray(viv) + bytes(start - len(viv)) + new
+            pack_into(">II", out, position, start, len(new))
+            total, = unpack(">I", viv[4:8])
+            pack_into(">I", out, 4, total + (len(out) - len(viv)))
+            return bytes(out)
+        position = end + 1
+    raise ValueError("GUI.viv has no Choose Car dialog")
+
+
+def ensure_role_toggle(game_dir: Path) -> str:
+    """Add the role toggle to the game copy's GUI.viv once (keeps GUI.viv.orig)."""
+    path = game_dir / "FrontEnd" / "gui" / "GUI.viv"
+    if "program files" in str(path).casefold():
+        return "skipped: game copy in Program Files"
+    patched = add_role_toggle(path.read_bytes())
+    if patched is None:
+        return "present"
+    backup = path.with_name("GUI.viv.orig")
+    if not backup.exists():
+        backup.write_bytes(path.read_bytes())
+    path.write_bytes(patched)
+    return "added"
+
+
+def quota_human_cops(rows) -> tuple[int, ...]:
+    """Roster slots of the humans who chose Police (skin 0x10), at most two, in join order."""
+    return tuple(slot for slot, row in enumerate(rows) if row[16] == PLAYER_POLICE_SKIN)[:BE_THE_COP_MAX_HUMAN_COPS]
+
+
+def quota_police_version(car: int, fallback: int, setting: int) -> int:
+    """The chosen car as a police car when the race's class has its police version, else the random pick."""
+    car_class = _quota_class(setting)
+    pool = POLICE_BY_CLASS.get(car_class, ()) if car_class else QUOTA_DEFAULT_POLICE
+    return car if car in pool and car in PLAYER_POLICE_CARS else fallback
 
 
 def _quota_police_skin(car: int) -> int:
@@ -741,6 +850,18 @@ class RaceSetupTrace:
         self.quota_ai_police = frozenset()
         self.quota_hunt_at = 0.0
         self.suspect_entries = None
+        self.quota_all_police = frozenset()
+        self.quota_damage = {}
+        self.quota_contacts = set()
+        self.quota_damage_at = None
+        self.quota_damage_logged = 0
+        self.quota_damage_done = set()
+        self.role_call = None
+        self.role_name = 0
+        self.role_control = 0
+        self.role_transmission = 0
+        self.role_filling = False
+        self.role_choice = None
         self.quota_patrol_targets = {}
         self.quota_patrols_placed = set()
         self.quota_patrol_since = None
@@ -2985,18 +3106,20 @@ class RaceSetupTrace:
             if row is None or row[:3] != (0, 0, 0):
                 return {"status": "skipped: roster slot in use", "slot": slot}
         setting, = read_words(handle, config + QUOTA_CLASS_OPTION, 1) or (0,)
-        human_cops = min(BE_THE_COP_MAX_HUMAN_COPS, total)
+        human_cops = len(quota_human_cops(rows))
         ai_police = len(QUOTA_AI_POLICE) + len(reserves)
         police_cars, speeder_cars = _quota_cars(tuple(row[15] for row in rows), setting,
                                                 human_cops + ai_police, speeder_count)
         drivers = []
         human_grids = set()
+        cop_rows = quota_human_cops(rows)
         for slot, row in enumerate(rows):
             address = config + 0xF8 + slot * 0x54
             local = row[0] and not row[1]
-            if len([d for d in drivers if d["role"] == "police"]) < BE_THE_COP_MAX_HUMAN_COPS:
-                grid = QUOTA_HUMAN_POLICE_GRID[len(drivers)]
-                car = police_cars[len(drivers)]
+            if slot in cop_rows:
+                index = len([d for d in drivers if d["role"] == "police"])
+                grid = QUOTA_HUMAN_POLICE_GRID[index]
+                car = quota_police_version(row[15], police_cars[index], setting)
                 if local:
                     _write_data(handle, address + 0x08, pack("<I", 1))
                 _write_data(handle, address + 0x14, pack("<I", grid))
@@ -3005,6 +3128,10 @@ class RaceSetupTrace:
                                 "police_car": car})
                 human_grids.add(grid)
             else:
+                if row[16] == PLAYER_POLICE_SKIN:
+                    _write_data(handle, address + 0x40, pack("<I", 0))   # police places taken: race
+                if row[15] == 7:
+                    _write_data(handle, address + 0x3C, pack("<I", speeder_cars[0] if speeder_cars else 1))
                 drivers.append({"slot": slot, "role": "speeder", "local": bool(local), "car": row[15]})
                 human_grids.add(row[5])
         slot = total
@@ -3039,6 +3166,12 @@ class RaceSetupTrace:
         self.quota_police_slots = frozenset(d["slot"] for d in drivers if d["role"] == "police")
         self.quota_local_police = next((d["slot"] for d in drivers if d["role"] == "police" and d["local"]), None)
         self.quota_speeder_humans = frozenset(d["slot"] for d in drivers if d["role"] == "speeder")
+        self.quota_all_police = frozenset((*self.quota_police_slots, *police_slots))
+        self.quota_damage = {}
+        self.quota_contacts = set()
+        self.quota_damage_at = None
+        self.quota_damage_logged = 0
+        self.quota_damage_done = set()
         # The host sends the AI patrol's pose and the others place their copy (physical patrols).
         self.police_rows = tuple(config + 0xF8 + s * 0x54 for s in sorted(police_slots))
         self.quota_speeder_slots = frozenset((*self.quota_speeder_humans,
@@ -3576,6 +3709,8 @@ class RaceSetupTrace:
                 return (LAN_PLAYER_BUSTED, race, (police & 0xFFFFFFFF, suspect, 0), None,
                         ("quota_arrest", suspect, race, (police, record)))
         local = self._local_lan_slot(handle, state)
+        if local in self.quota_speeder_humans:
+            self._quota_damage_tick(handle, base, state, world, local, now)
         if local not in self.quota_police_slots:
             self.quota_hold = None
             return None
@@ -3616,6 +3751,77 @@ class RaceSetupTrace:
         self._quota_log({"probe": "lan_quota_arrest", "police_slot": local, "suspect_slot": suspect,
                          "host": self.sync.hosting})
         return None
+
+    @staticmethod
+    def _body_motion(handle, body: int):
+        position = read_words(handle, body + 0x2A8, 3) if body else None
+        velocity = read_words(handle, body + BODY_VELOCITY, 3) if body else None
+        if position is None or velocity is None:
+            return None
+        point = unpack("<3f", pack("<3I", *position))
+        speed = unpack("<3f", pack("<3I", *velocity))
+        if not all(isfinite(x) and abs(x) <= 100_000 for x in (*point, *speed)):
+            return None
+        return point, speed
+
+    def _quota_damage_tick(self, handle, base: int, state: int, world: int, local: int, now: float) -> None:
+        """Damage from police contact on this PC's human racer; a bust at 100 %."""
+        previous, self.quota_damage_at = self.quota_damage_at, now
+        dt = min(0.25, max(0.0, now - previous)) if previous is not None else 0.0
+        if (QUOTA_ARREST, local) in self.quota_damage_done:
+            return
+        _, record = self._race_record(handle, base, state, local)
+        if self._cop_slot_state(handle, record) != "racing":
+            return
+        _, body = self._human_actor(handle, world, local)
+        mine = self._body_motion(handle, body)
+        if mine is None:
+            return
+        (x, y, z), velocity = mine
+        own_speed = sqrt(sum(v * v for v in velocity))
+        touching = []
+        for slot in sorted(self.quota_all_police):
+            _, police_body = self._human_actor(handle, world, slot)
+            motion = self._body_motion(handle, police_body)
+            if motion is None:
+                self.quota_contacts.discard(slot)
+                continue
+            (px, py, pz), police_velocity = motion
+            distance = sqrt((px - x) ** 2 + (py - y) ** 2 + (pz - z) ** 2)
+            if slot in self.quota_contacts:
+                if distance > QUOTA_CONTACT_END:
+                    self.quota_contacts.discard(slot)
+                    continue
+            elif distance < QUOTA_CONTACT:
+                self.quota_contacts.add(slot)
+                relative = sqrt(sum((a - b) ** 2 for a, b in zip(velocity, police_velocity))) * 3.6
+                hit = max(0.0, relative - QUOTA_HIT_FLOOR)
+                if hit:
+                    self.quota_damage[slot] = self.quota_damage.get(slot, 0.0) + hit
+            else:
+                continue
+            touching.append((distance, slot))
+        if touching and own_speed < QUOTA_PIN_SPEED and dt:
+            _, nearest = min(touching)
+            self.quota_damage[nearest] = self.quota_damage.get(nearest, 0.0) + QUOTA_PIN_RATE * dt
+        total = sum(self.quota_damage.values())
+        if int(total // 10) != self.quota_damage_logged // 10 and total < 100:
+            self.quota_damage_logged = int(total)
+            self._quota_log({"probe": "lan_quota_damage", "damage": round(total, 1),
+                             "by": {str(k): round(v, 1) for k, v in self.quota_damage.items()}})
+        if total < 100:
+            return
+        police = max(self.quota_damage, key=self.quota_damage.get)
+        target = quota_target(police if police <= 8 else -1, local)
+        self.quota_damage_done.add((QUOTA_ARREST, local))
+        self.quota_applied.add((QUOTA_ARREST, target))
+        self.quota_arrest_pending = (police if police <= 8 else -1), local
+        if self.sync is not None:
+            event = self.sync.report_cop_event(QUOTA_ARREST, target, now)
+            if event is not None:
+                self._display_sync_event(event, now)
+        self._quota_log({"probe": "lan_quota_damage_bust", "police_slot": police, "suspect_slot": local,
+                         "damage": {str(k): round(v, 1) for k, v in self.quota_damage.items()}})
 
     def _set_quota_support(self, handle, base: int, config: int) -> dict:
         before = {}
@@ -3870,6 +4076,96 @@ class RaceSetupTrace:
         elif name == "race_type_item_value" and self.race_type_injecting:
             _write_data(handle, context.esp + 4, pack("<I", BE_THE_COP_RACE_KIND))
 
+    def _role_native_call(self, handle, base, address, tid, context, routine, this, args, stage):
+        """Call a game routine from a probe; it returns to the re-armed probe with the result in eax."""
+        frame = context.esp - 4 * (1 + len(args))
+        try:
+            _write_data(handle, frame, pack(f"<{1 + len(args)}I", address, *args))
+        except OSError:
+            return context
+        self._arm(handle, base, address - base)
+        self.role_call = tid, Wow64Context.from_buffer_copy(bytes(context)), stage
+        call = Wow64Context.from_buffer_copy(bytes(context))
+        call.esp = frame
+        call.ecx = this
+        call.eip = base + routine
+        return call
+
+    def _role_scratch(self, handle) -> int:
+        if not self.role_name:
+            memory = virtual_alloc(handle, None, 0x1000, 0x3000, 0x04)
+            if not memory:
+                return 0
+            _write_data(handle, memory, ROLE_CONTROL_NAME)
+            self.role_name = memory
+        return self.role_name
+
+    def _role_dialog(self, handle, base: int, name: str, tid: int, context):
+        """Racer / Police toggle in the LAN Choose Car dialog (see ROLE_GUI_SECTION)."""
+        returned = None
+        if self.role_call is not None and self.role_call[0] == tid and name in ("role_dialog_end", "role_select"):
+            _, saved, stage = self.role_call
+            self.role_call = None
+            returned, result = stage, context.eax
+            context = saved
+        if name == "role_dialog_end":
+            dialog = context.edi
+            if returned == "find":
+                self.role_control = result
+                self._quota_log({"probe": "role_toggle", "control": hex(result)})
+                if not result:
+                    self._arm(handle, base, CHOOSECAR_END_NEXT)
+                    return context
+                self.role_transmission, = read_words(handle, dialog + DIALOG_TRANSMISSION, 1) or (0,)
+                _write_data(handle, dialog + DIALOG_TRANSMISSION, pack("<I", result))
+                for offset in (ROLE_TEXT_FIRST, ROLE_VALUE_FIRST, ROLE_TEXT_SECOND, ROLE_VALUE_SECOND,
+                               CHOOSECAR_END):
+                    self._arm(handle, base, offset)
+                self.role_filling = True
+                context.esi = 0
+                context.eip = base + CHOOSECAR_BLOCK            # replay the item block on the toggle
+                return context
+            if self.role_filling:
+                # Second pass done: give the transmission toggle back and show the role toggle.
+                self.role_filling = False
+                _write_data(handle, dialog + DIALOG_TRANSMISSION, pack("<I", self.role_transmission))
+                style, = read_words(handle, self.role_control + GUI_STYLE, 1) or (0,)
+                _write_data(handle, self.role_control + GUI_STYLE, pack("<I", style & ~GS_HIDE))
+                self._arm(handle, base, CHOOSECAR_END_NEXT)
+                return context
+            name_address = self._role_scratch(handle)
+            if not name_address:
+                self._arm(handle, base, CHOOSECAR_END_NEXT)
+                return context
+            return self._role_native_call(handle, base, base + CHOOSECAR_END, tid, context,
+                                          GUI_FIND_CONTROL, dialog, (name_address,), "find")
+        if name == "role_dialog_rearm":
+            self._arm(handle, base, CHOOSECAR_END)
+        elif name == "role_text_first" and self.role_filling:
+            _write_data(handle, context.esp, pack("<I", ROLE_TEXTS[ROLE_RACER]))
+        elif name == "role_value_first" and self.role_filling:
+            _write_data(handle, context.esp, pack("<I", ROLE_RACER))
+        elif name == "role_text_second" and self.role_filling:
+            _write_data(handle, context.esp, pack("<I", ROLE_TEXTS[ROLE_POLICE]))
+        elif name == "role_value_second" and self.role_filling:
+            _write_data(handle, context.esp, pack("<I", ROLE_POLICE))
+        elif name == "role_select":
+            if returned == "value":
+                self.role_choice = result
+                if result == ROLE_POLICE:
+                    _write_data(handle, context.ebp - 0x50, pack("<I", PLAYER_POLICE_SKIN))
+                self._quota_log({"probe": "role_choice", "role": "police" if result == ROLE_POLICE else "racer"})
+                self._arm(handle, base, CHOOSECAR_SELECT_NEXT)
+                return context
+            if not self.role_control:
+                self._arm(handle, base, CHOOSECAR_SELECT_NEXT)
+                return context
+            return self._role_native_call(handle, base, base + CHOOSECAR_SELECT, tid, context,
+                                          TOGGLE_VALUE, self.role_control, (), "value")
+        elif name == "role_select_rearm":
+            self._arm(handle, base, CHOOSECAR_SELECT)
+        return context
+
     def _arm(self, handle, base: int, offset: int) -> None:
         if offset == GRID_COMPLETE:
             probe = (b"\x8a", "grid_complete")
@@ -3990,6 +4286,8 @@ class RaceSetupTrace:
                 self._arm(handle, base, LAN_AI_TUNE)
             if self.lan_be_the_cop_menu:
                 self._arm(handle, base, RACE_TYPE_ITEMS_ADDED)
+                self._arm(handle, base, CHOOSECAR_END)
+                self._arm(handle, base, CHOOSECAR_SELECT)
             return
 
         if event.code != EXCEPTION:
@@ -4096,6 +4394,8 @@ class RaceSetupTrace:
                     context.eip = base + PROJECTILE_LOCAL_RETURN
             if name.startswith("race_type_"):
                 self._race_type_menu(handle, base, name, context)
+            if name.startswith("role_"):
+                context = self._role_dialog(handle, base, name, event.tid, context)
             quota_lap = None
             if name == "quota_start_grid" and self.quota_race and self.quota_grid_config and self.quota_grid_pass == 0:
                 # A normal race start for the racers: hide the human police flags from the builder.
@@ -4402,6 +4702,12 @@ class RaceSetupTrace:
             config = context.ebx
             race = read_words(handle, config + 0x94, 8)
             state = 0
+            if self.lan_be_the_cop_menu and race and race[0] == 5 and race[1] != BE_THE_COP_RACE_KIND:
+                # The Police role only means something in Be the Cop: race in the chosen car's colours.
+                for slot in range(race[5] if 0 < race[5] <= LAN_MAX_HUMANS else 0):
+                    row = config + 0xF8 + slot * 0x54
+                    if read_words(handle, row + 0x40, 1) == (PLAYER_POLICE_SKIN,):
+                        _write_data(handle, row + 0x40, pack("<I", 0))
             if self.lan_be_the_cop_menu:
                 # Compare single-player and LAN Be the Cop: race options +0x94..+0xF4 and the roster.
                 options = read_words(handle, config + 0x94, (0xF8 - 0x94) // 4)
@@ -4780,6 +5086,10 @@ def main() -> None:
                                    "native_lan_police": args.native_lan_police,
                                    "lan_be_the_cop": args.lan_be_the_cop,
                                    "lan_be_the_cop_menu": args.lan_be_the_cop_menu}) + "\n")
+        if args.lan_be_the_cop_menu:
+            role_gui = ensure_role_toggle(game.parent)
+            with report.open("a", encoding="utf-8") as file:
+                file.write(json.dumps({"probe": "role_gui", "status": role_gui}) + "\n")
         flags = ("+nomovie",)
         if args.quick_race:
             flags += ("-nofrontend", "-track", "0", "-aicars", "1", "-aicops", "0", "-laps", "1")
