@@ -200,7 +200,8 @@ SUSPECT_STATE = 0x58
 SUSPECT_ESCAPED = 3
 SPEECH_EVENT = 0x124C40       # thiscall speech manager [game+0x54], 11 arguments
 SPEECH_PURSUER_CHANNEL = 0x1261F0   # thiscall speech, (entry): the chasing unit's channel, 0 for the player
-SPEECH_LOST_EVENT = 0xC
+SPEECH_LOST_EVENT = 7         # VA 0x4AC481: the police lose a racer (the line single player plays when the
+SPEECH_POLICE_CHANNEL = 0x40  # player escapes the police): event 7, channel [speech+0x40], argument 1
 SPEECH_CAR_TABLE = 0x262338   # (car, radio description, ...) 12 bytes each, VA 0x4A8130
 SUSPECT_RESULT = 0x0A8C20   # thiscall entry, (result) ret 4: 1 escaped, 2 busted
 QUOTA_ESCAPE_STUCK = 10.0
@@ -2992,23 +2993,21 @@ class RaceSetupTrace:
                         self._quota_log({"probe": "lan_quota_pursuit_lost", "suspect_slot": slot,
                                          "entry": hex(native), "distance": detail,
                                          "state": state_after, "result": result})
-                        # The radio call single player makes for an escaped racer in Be the Cop
-                        # (VA 0x4AC540): event 0xC on the chasing unit's channel. In a LAN race
-                        # the escape handler skips it (it checks config +0xB0, the race mode).
+                        # Radio: the escape handler's own call in Be the Cop (VA 0x4AC5A2) is event
+                        # 0xC on the chasing unit's channel, which is 0 when a player chases: silent.
                         game, = read_words(handle, base + GAME_STATE_POINTER, 1) or (0,)
                         speech, = (read_words(handle, game + 0x54, 1) if game else None) or (0,)
                         if speech:
-                            action = (SPEECH_PURSUER_CHANNEL, speech, (native,), None,
-                                      ("quota_escape_channel", slot, native, speech))
+                            # Event 0xC on the player's channel (0), single player's own call when
+                            # the player chases, is silent: use the police channel's lost-racer line.
+                            channel, = read_words(handle, speech + SPEECH_POLICE_CHANNEL, 1) or (0,)
+                            suspect, = read_words(handle, native + 0x2C, 1) or (0,)
+                            car, = (read_words(handle, suspect + 0x164, 1) if suspect else None) or (0xFFFFFFFF,)
+                            words = (SPEECH_LOST_EVENT, channel, 1, 0, 0, 0,
+                                     self._speech_car(handle, base, car), 0, 0, 0, 0)
+                            action = (SPEECH_EVENT, speech, words, None,
+                                      ("quota_escape_radio", slot, native, channel))
                             return self._invoke_hazard(handle, base, address, tid, original, action)
-                    elif kind == "quota_escape_channel":
-                        speech, channel = detail, context.eax
-                        suspect, = read_words(handle, native + 0x2C, 1) or (0,)
-                        car, = (read_words(handle, suspect + 0x164, 1) if suspect else None) or (0xFFFFFFFF,)
-                        words = (SPEECH_LOST_EVENT, channel, 0, 0, 0, 0,
-                                 self._speech_car(handle, base, car), 0, 0, 0, 0)
-                        action = (SPEECH_EVENT, speech, words, None, ("quota_escape_radio", slot, native, channel))
-                        return self._invoke_hazard(handle, base, address, tid, original, action)
                     elif kind == "quota_escape_radio":
                         self._quota_log({"probe": "lan_quota_escape_radio", "suspect_slot": slot,
                                          "channel": hex(detail)})
