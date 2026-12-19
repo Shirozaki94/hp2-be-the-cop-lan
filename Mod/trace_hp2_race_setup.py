@@ -4105,6 +4105,20 @@ class RaceSetupTrace:
             self.role_name = memory
         return self.role_name
 
+    def _role_items(self, handle) -> dict:
+        """Diagnostics: the toggle's item list (+0x138; count +0x148) and each item's value and flags."""
+        control = self.role_control
+        words = read_words(handle, control + 0x138, 8) if control else None
+        if not words:
+            return {}
+        report = {"list": [hex(w) for w in words]}
+        for array in words[1:4]:
+            items = read_words(handle, array, 2) if 0x10000 < array < 0x7FFF0000 else None
+            if items and all(0x10000 < item < 0x7FFF0000 for item in items):
+                report["items"] = [read_words(handle, item + 0x18, 2) for item in items]
+                break
+        return report
+
     def _role_dialog(self, handle, base: int, name: str, tid: int, context):
         """Racer / Police toggle in the LAN Choose Car dialog (see ROLE_GUI_SECTION)."""
         returned = None
@@ -4136,6 +4150,7 @@ class RaceSetupTrace:
                 _write_data(handle, dialog + DIALOG_TRANSMISSION, pack("<I", self.role_transmission))
                 style, = read_words(handle, self.role_control + GUI_STYLE, 1) or (0,)
                 _write_data(handle, self.role_control + GUI_STYLE, pack("<I", style & ~GS_HIDE))
+                self._quota_log({"probe": "role_filled", **self._role_items(handle)})
                 self._arm(handle, base, CHOOSECAR_END_NEXT)
                 return context
             name_address = self._role_scratch(handle)
@@ -4159,7 +4174,8 @@ class RaceSetupTrace:
                 self.role_choice = result
                 if result == ROLE_POLICE:
                     _write_data(handle, context.ebp - 0x50, pack("<I", PLAYER_POLICE_SKIN))
-                self._quota_log({"probe": "role_choice", "role": "police" if result == ROLE_POLICE else "racer"})
+                self._quota_log({"probe": "role_choice", "role": "police" if result == ROLE_POLICE else "racer",
+                                 "value": result, **self._role_items(handle)})
                 self._arm(handle, base, CHOOSECAR_SELECT_NEXT)
                 return context
             if not self.role_control:
