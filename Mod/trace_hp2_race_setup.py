@@ -198,6 +198,10 @@ SUSPECT_LIMITS = (0x0AAB39, 0x0AAB79, 0x0AAC92)   # imm16 of `cmp ax, 2`
 PURSUIT_ESCAPED = 0x0AC6E0
 SUSPECT_STATE = 0x58
 SUSPECT_ESCAPED = 3
+SPEECH_EVENT = 0x124C40       # thiscall speech manager [game+0x54], 11 arguments
+SPEECH_PURSUER_CHANNEL = 0x1261F0   # thiscall speech, (entry): the chasing unit's channel, 0 for the player
+SPEECH_LOST_EVENT = 0xC
+SPEECH_CAR_TABLE = 0x262338   # (car, radio description, ...) 12 bytes each, VA 0x4A8130
 SUSPECT_RESULT = 0x0A8C20   # thiscall entry, (result) ret 4: 1 escaped, 2 busted
 QUOTA_ESCAPE_STUCK = 10.0
 QUOTA_LOSE_DISTANCE = 250.0
@@ -2988,6 +2992,26 @@ class RaceSetupTrace:
                         self._quota_log({"probe": "lan_quota_pursuit_lost", "suspect_slot": slot,
                                          "entry": hex(native), "distance": detail,
                                          "state": state_after, "result": result})
+                        # The radio call single player makes for an escaped racer in Be the Cop
+                        # (VA 0x4AC540): event 0xC on the chasing unit's channel. In a LAN race
+                        # the escape handler skips it (it checks config +0xB0, the race mode).
+                        game, = read_words(handle, base + GAME_STATE_POINTER, 1) or (0,)
+                        speech, = (read_words(handle, game + 0x54, 1) if game else None) or (0,)
+                        if speech:
+                            action = (SPEECH_PURSUER_CHANNEL, speech, (native,), None,
+                                      ("quota_escape_channel", slot, native, speech))
+                            return self._invoke_hazard(handle, base, address, tid, original, action)
+                    elif kind == "quota_escape_channel":
+                        speech, channel = detail, context.eax
+                        suspect, = read_words(handle, native + 0x2C, 1) or (0,)
+                        car, = (read_words(handle, suspect + 0x164, 1) if suspect else None) or (0xFFFFFFFF,)
+                        words = (SPEECH_LOST_EVENT, channel, 0, 0, 0, 0,
+                                 self._speech_car(handle, base, car), 0, 0, 0, 0)
+                        action = (SPEECH_EVENT, speech, words, None, ("quota_escape_radio", slot, native, channel))
+                        return self._invoke_hazard(handle, base, address, tid, original, action)
+                    elif kind == "quota_escape_radio":
+                        self._quota_log({"probe": "lan_quota_escape_radio", "suspect_slot": slot,
+                                         "channel": hex(detail)})
                     elif kind == "quota_patrol_start":
                         self._quota_log({"probe": "lan_quota_patrol_start", "slot": slot, "position": detail})
                     elif kind == "quota_end":
@@ -3682,6 +3706,17 @@ class RaceSetupTrace:
                 return (SUSPECT_RESULT, entry, (1,), None,
                         ("quota_escape", slot, entry, round(distance, 1)))
         return None
+
+    @staticmethod
+    def _speech_car(handle, base: int, car: int) -> int:
+        """VA 0x4A8130: the radio description of a car model, 0 when it has none."""
+        for index in range(64):
+            entry = read_words(handle, base + SPEECH_CAR_TABLE + 12 * index, 2)
+            if entry is None or entry[0] == 0xFFFFFFFF:
+                return 0
+            if entry[0] == car:
+                return entry[1]
+        return 0
 
     @staticmethod
     def _body_point(handle, body: int):
