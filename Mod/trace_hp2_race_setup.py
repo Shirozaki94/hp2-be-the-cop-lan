@@ -132,6 +132,22 @@ GUI_STYLE = 0x3C
 GS_HIDE = 2
 ROLE_RACER, ROLE_POLICE = 0, 1
 ROLE_TEXTS = (0x6A1, 0x18)
+# Switching the toggle switches the car list: Police lists the class's police cars ("Police <name>"),
+# Racer gives back the dialog's own list. The dialog's notify (VA 0x4DF740, thiscall dialog,
+# (control, event, ...)) gets event 0x44 from the toggle; the mod then runs, one native call at a
+# time returning to VA 0x4DF3F3 (init code, idle while the dialog is open): the toggle's value,
+# the list's items (list = car list +0x108: vtable +0x04 clear, +0x20 add item, +0x24 item(index, 0),
+# +0x28 select(index, 1); count +0x10; item +0x18 car id), item construction VA 0x59E2C0 (name, id)
+# and the list's 0x44 notify (VA 0x5925F0) so the dialog shows the first car.
+CHOOSECAR_NOTIFY = 0x0DF740
+CHOOSECAR_NOTIFY_NEXT = 0x0DF741
+ROLE_CHAIN_RETURN = 0x0DF3F3
+DIALOG_CAR_LIST = 0x134
+CAR_LIST_ITEMS = 0x108
+CAR_ITEM_NEW = 0x19E2C0
+GUI_NOTIFY = 0x1925F0
+CAR_NAMES = 0x29D2A8              # (name pointer, car id) pairs, id -1 ends
+CAR_ORDER = (7, 9, 21, 17, 18, 3, 22, 14, 23, 13, 5, 6, 20, 15, 0, 19, 1, 8, 2, 16, 4, 12, 10, 11)
 # Single-player Be the Cop roster captured on this build (Single Challenge, Be the Cop).
 QUOTA_HUMAN_POLICE_GRID = (8, 9)    # first and second police driver
 QUOTA_AI_POLICE = (10, 11)    # two AI police cars on patrol next to the police drivers
@@ -466,6 +482,9 @@ VEHICLE_PROBES = {
     ROLE_TEXT_SECOND: (b"\x8d", "role_text_second"),
     ROLE_VALUE_SECOND: (b"\x8d", "role_value_second"),
     CHOOSECAR_SELECT: (b"\xb8", "role_select"),
+    CHOOSECAR_NOTIFY: (b"\x55", "role_notify"),
+    CHOOSECAR_NOTIFY_NEXT: (b"\x8b", "role_notify_rearm"),
+    ROLE_CHAIN_RETURN: (b"\x89", "role_chain_return"),
     CHOOSECAR_SELECT_NEXT: (b"\x89", "role_select_rearm"),
     START_GRID_BUILD: (b"\x55", "quota_start_grid"),
     START_GRID_RETURNS[0]: (b"\x8b", "quota_start_grid_done"),
@@ -674,11 +693,25 @@ def quota_human_cops(rows) -> tuple[int, ...]:
     return tuple(slot for slot, row in enumerate(rows) if row[16] == PLAYER_POLICE_SKIN)[:BE_THE_COP_MAX_HUMAN_COPS]
 
 
+def role_police_cars(racer_ids) -> list[int]:
+    """Police cars for the Choose Car list: the class's, from the racers the dialog listed.
+
+    One class: its police models (the Crown Victoria only in class 5); class 1 has none, so the
+    Diablo and the Murcielago. Several classes (no class set): every LAN police model.
+    """
+    classes = {CAR_CLASSES[car] for car in racer_ids if car in CAR_CLASSES}
+    if len(classes) == 1:
+        pool = set(POLICE_BY_CLASS.get(classes.pop(), ())) or set(QUOTA_DEFAULT_POLICE)
+    else:
+        pool = set(PLAYER_POLICE_CARS)
+    return [car for car in CAR_ORDER if car in pool]
+
+
 def quota_police_version(car: int, fallback: int, setting: int) -> int:
     """The chosen car as a police car when the race's class has its police version, else the random pick."""
     car_class = _quota_class(setting)
-    pool = POLICE_BY_CLASS.get(car_class, ()) if car_class else QUOTA_DEFAULT_POLICE
-    return car if car in pool and car in PLAYER_POLICE_CARS else fallback
+    pool = (POLICE_BY_CLASS.get(car_class, ()) or QUOTA_DEFAULT_POLICE) if car_class else PLAYER_POLICE_CARS
+    return car if car in pool else fallback
 
 
 def _quota_police_skin(car: int) -> int:
@@ -866,6 +899,10 @@ class RaceSetupTrace:
         self.role_transmission = 0
         self.role_filling = False
         self.role_choice = None
+        self.role_chain = None
+        self.role_chain_context = None
+        self.role_racer_ids = None
+        self.role_shown = ROLE_RACER
         self.quota_patrol_targets = {}
         self.quota_patrols_placed = set()
         self.quota_patrol_since = None
@@ -4123,9 +4160,105 @@ class RaceSetupTrace:
                 break
         return report
 
+    def _role_chain_step(self, handle, base, tid, context, first=False):
+        """Run the next native call of the list switch, or go back to the dialog's notify."""
+        if self.role_chain is None:
+            return context
+        result = None
+        if not first:
+            if self.role_call is None or self.role_call[0] != tid:
+                return context
+            result = context.eax
+            self.role_call = None
+        try:
+            routine, this, args = self.role_chain.send(None if first else result)
+        except StopIteration:
+            self.role_chain = None
+            return self.role_chain_context
+        except Exception as error:      # never leave the dialog half-switched without a trace
+            self.role_chain = None
+            self._quota_log({"probe": "role_switch_error", "error": repr(error)})
+            return self.role_chain_context
+        saved = self.role_chain_context
+        frame = saved.esp - 64 - 4 * (1 + len(args))     # below the notify's own arguments
+        _write_data(handle, frame, pack(f"<{1 + len(args)}I", base + ROLE_CHAIN_RETURN, *args))
+        self._arm(handle, base, ROLE_CHAIN_RETURN)
+        self.role_call = tid, saved, "chain"
+        call = Wow64Context.from_buffer_copy(bytes(saved))
+        call.esp, call.ecx, call.eip = frame, this, routine
+        return call
+
+    def _role_car_names(self, handle, base: int) -> dict:
+        names, address = {}, base + CAR_NAMES
+        for _ in range(64):
+            pair = read_words(handle, address, 2)
+            if not pair or pair[1] == 0xFFFFFFFF:
+                break
+            names.setdefault(pair[1], pair[0])
+            address += 8
+        return names
+
+    def _role_switch(self, handle, base: int, dialog: int):
+        """Generator of native calls: refill the car list for the toggle's role."""
+        value = yield base + TOGGLE_VALUE, self.role_control, ()
+        role = ROLE_POLICE if value == ROLE_POLICE else ROLE_RACER
+        car_list, = read_words(handle, dialog + DIALOG_CAR_LIST, 1) or (0,)
+        if not car_list or role == self.role_shown:
+            self._quota_log({"probe": "role_switch", "role": role, "skipped": True, "car_list": hex(car_list)})
+            return
+        items = car_list + CAR_LIST_ITEMS
+        vtable, = read_words(handle, items, 1) or (0,)
+        clear, add, get, select = read_words(handle, vtable + 4, 1)[0], *read_words(handle, vtable + 0x20, 3)
+        if self.role_racer_ids is None:
+            count, = read_words(handle, items + 0x10, 1) or (0,)
+            ids = []
+            for index in range(min(count, 32)):
+                item = yield get, items, (index, 0)
+                car, = (read_words(handle, item + 0x18, 1) if item else None) or (None,)
+                if car is not None:
+                    ids.append(car)
+            self.role_racer_ids = ids
+        names = self._role_car_names(handle, base)
+        scratch = self._role_scratch(handle)
+        item_buffer = scratch + 0x100
+        if role == ROLE_POLICE:
+            cars = role_police_cars(self.role_racer_ids)
+            entries = []
+            for index, car in enumerate(cars):
+                text = C.create_string_buffer(64)
+                read_process(handle, names.get(car, 0), text, 63, None)
+                label = b"Police " + text.value[:48] + b"\0"
+                _write_data(handle, scratch + 0x200 + index * 0x40, label)
+                entries.append((scratch + 0x200 + index * 0x40, car))
+        else:
+            entries = [(names.get(car, 0), car) for car in self.role_racer_ids]
+        yield clear, items, ()
+        for name, car in entries:
+            yield base + CAR_ITEM_NEW, item_buffer, (name, car)
+            yield add, items, (item_buffer,)
+        if entries:
+            yield select, items, (0, 1)
+            yield base + GUI_NOTIFY, car_list, (0x44, 0, 0)
+        self.role_shown = role
+        self._quota_log({"probe": "role_switch", "role": "police" if role == ROLE_POLICE else "racer",
+                         "cars": [car for _, car in entries], "list_vtable": hex(vtable)})
+
     def _role_dialog(self, handle, base: int, name: str, tid: int, context):
         """Racer / Police toggle in the LAN Choose Car dialog (see ROLE_GUI_SECTION)."""
         returned = None
+        if name == "role_chain_return":
+            return self._role_chain_step(handle, base, tid, context)
+        if name == "role_notify":
+            self._arm(handle, base, CHOOSECAR_NOTIFY_NEXT)
+            words = read_words(handle, context.esp + 4, 2) or (0, 0)
+            if (self.role_control and words == (self.role_control, 0x44) and self.role_chain is None):
+                self.role_chain = self._role_switch(handle, base, context.ecx)
+                self.role_chain_context = Wow64Context.from_buffer_copy(bytes(context))
+                return self._role_chain_step(handle, base, tid, context, first=True)
+            return context
+        if name == "role_notify_rearm":
+            self._arm(handle, base, CHOOSECAR_NOTIFY)
+            return context
         if self.role_call is not None and self.role_call[0] == tid and name in ("role_dialog_end", "role_select"):
             _, saved, stage = self.role_call
             self.role_call = None
@@ -4155,6 +4288,9 @@ class RaceSetupTrace:
                 style, = read_words(handle, self.role_control + GUI_STYLE, 1) or (0,)
                 _write_data(handle, self.role_control + GUI_STYLE, pack("<I", style & ~GS_HIDE))
                 self._quota_log({"probe": "role_filled", **self._role_items(handle)})
+                self.role_racer_ids = None
+                self.role_shown = ROLE_RACER
+                self._arm(handle, base, CHOOSECAR_NOTIFY)
                 self._arm(handle, base, CHOOSECAR_END_NEXT)
                 return context
             name_address = self._role_scratch(handle)

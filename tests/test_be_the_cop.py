@@ -1159,6 +1159,15 @@ class QuotaTick(unittest.TestCase):
             self.assertEqual(back.eip, BASE + tr.CHOOSECAR_SELECT)
             self.assertEqual(g.mem.read_words(None, stack + 0x100 - 0x50, 1), (tr.PLAYER_POLICE_SKIN,))
 
+    def test_police_list_follows_the_racers_class(self):
+        self.assertEqual(tr.role_police_cars([5, 6, 20, 15, 0, 13]), [13, 5, 6, 20, 0])   # class 3
+        self.assertEqual(tr.role_police_cars([3, 14, 18, 22, 23]), [18, 14])           # class 4
+        self.assertEqual(tr.role_police_cars([4, 10, 11, 12]), [8, 16])        # class 1: Diablo, Murcielago
+        self.assertEqual(tr.role_police_cars([7, 9, 17, 21]), [7])             # class 5: Crown Victoria
+        everything = tr.role_police_cars(list(range(24)))
+        self.assertNotIn(7, everything)
+        self.assertEqual(set(everything), set(tr.PLAYER_POLICE_CARS))
+
     def test_support_left_counts_the_drivers_calls(self):
         self.end_setup()
         self.t.quota_local_police = 0
