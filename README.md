@@ -15,3 +15,12 @@ The experimental [Be the Cop LAN mode](docs/TESTING.md#be-the-cop) gives the hos
 | `Mod/capture_hp2_crash.py` | Windows process debugger and JSONL exception capture |
 | `Mod/lan_tools.py` | Configuration, UDP connectivity test and race reports |
 | `HP2LanLauncher.cs` | Source of the optional Windows launcher for a portable install |
+
+## Scripts (Windows)
+
+- `setup-hp2-cop.bat`: clones `main` into an empty folder, copies the game into `Joc\` (read-only from Program Files), checks the exe SHA-256 and runs the tests.
+- `start-be-the-cop-menu.bat`: Be the Cop on one PC, no network sync.
+- `setup-lan-host.bat`: on the host, writes `HP2 LAN Sync.ini` with this PC's LAN IPv4 and a key (keeps an existing key). Copy that file to the other PC.
+- `start-be-the-cop-lan.bat`: Be the Cop over LAN with `HP2 LAN Sync.ini`.
+
+The game must be started with one of the start scripts; started directly, the mod is not loaded and writes no log.
