@@ -140,6 +140,11 @@ ROLE_TEXTS = (0x6A1, 0x18)
 # +0x28 select(index, 1); count +0x10; item +0x18 car id), item construction VA 0x59E2C0 (name, id)
 # and the list's 0x44 notify (VA 0x5925F0) so the dialog shows the first car.
 CHOOSECAR_NOTIFY = 0x0DF740
+# The HUD's message line (<TITLE_1>) updates in its GUI event handler "HudView_Message" (VA 0x476E60,
+# cdecl (control, event, ...), event 0x15 each frame), which shows it with the race's text; in a
+# LAN Be the Cop race that is "Busted!" behind the Choose Car dialog of the Setup Phase. Until the
+# race runs (network phase 5) the mod hides the line (style GS_HIDE) and skips the handler.
+HUD_MESSAGE_EVENT = 0x076E60
 CHOOSECAR_NOTIFY_NEXT = 0x0DF741
 ROLE_CHAIN_RETURN = 0x0DF3F3
 DIALOG_CAR_LIST = 0x134
@@ -489,6 +494,7 @@ VEHICLE_PROBES = {
     ROLE_VALUE_SECOND: (b"\x8d", "role_value_second"),
     CHOOSECAR_SELECT: (b"\xb8", "role_select"),
     CHOOSECAR_NOTIFY: (b"\x55", "role_notify"),
+    HUD_MESSAGE_EVENT: (b"\x55", "hud_message_setup"),
     CHOOSECAR_NOTIFY_NEXT: (b"\x8b", "role_notify_rearm"),
     ROLE_CHAIN_RETURN: (b"\x89", "role_chain_return"),
     CHOOSECAR_SELECT_NEXT: (b"\x89", "role_select_rearm"),
@@ -937,6 +943,7 @@ class RaceSetupTrace:
         self.role_filling = False
         self.role_choice = None
         self.role_chain = None
+        self.hud_message_hidden = False
         self.role_chain_context = None
         self.role_racer_ids = None
         self.role_shown = ROLE_RACER
@@ -4225,6 +4232,36 @@ class RaceSetupTrace:
                 break
         return report
 
+    def _hud_message_setup(self, handle, base: int, context):
+        """Hide the HUD message line during a LAN Be the Cop Setup Phase (see HUD_MESSAGE_EVENT)."""
+        state, = read_words(handle, base + GAME_STATE_POINTER, 1) or (0,)
+        config, network = (read_words(handle, state + 0x48, 1)[0], read_words(handle, state + 0x68, 1)[0]) \
+            if state and read_words(handle, state + 0x48, 1) and read_words(handle, state + 0x68, 1) else (0, 0)
+        race = read_words(handle, config + 0x94, 2) if config else None
+        phase, = (read_words(handle, network + 8, 1) if network else None) or (0,)
+        control, event = read_words(handle, context.esp + 4, 2) or (0, 0)
+        if race != (5, BE_THE_COP_RACE_KIND):
+            return context                  # not Be the Cop: stop until the next lobby
+        style, = (read_words(handle, control + GUI_STYLE, 1) if control else None) or (0,)
+        if phase & 0xFFFF == 5:
+            # The race runs: give the line back to the game and stop watching until the next lobby.
+            if control and style & GS_HIDE and self.hud_message_hidden:
+                _write_data(handle, control + GUI_STYLE, pack("<I", style & ~GS_HIDE))
+            self.hud_message_hidden = False
+            return context
+        self._arm(handle, base, HUD_MESSAGE_EVENT)
+        if event != 0x15 or not control:
+            return context
+        if not style & GS_HIDE:
+            _write_data(handle, control + GUI_STYLE, pack("<I", style | GS_HIDE))
+        self.hud_message_hidden = True
+        returned, = read_words(handle, context.esp, 1) or (0,)
+        if returned:
+            context.eax = 0
+            context.esp += 4
+            context.eip = returned          # cdecl: the caller pops the arguments
+        return context
+
     def _role_chain_step(self, handle, base, tid, context, first=False):
         """Run the next native call of the list switch, or go back to the dialog's notify."""
         if self.role_chain is None:
@@ -4514,6 +4551,7 @@ class RaceSetupTrace:
                 self._arm(handle, base, RACE_TYPE_ITEMS_ADDED)
                 self._arm(handle, base, CHOOSECAR_END)
                 self._arm(handle, base, CHOOSECAR_SELECT)
+                self._arm(handle, base, HUD_MESSAGE_EVENT)
             return
 
         if event.code != EXCEPTION:
@@ -4622,6 +4660,8 @@ class RaceSetupTrace:
                 self._race_type_menu(handle, base, name, context)
             if name.startswith("role_"):
                 context = self._role_dialog(handle, base, name, event.tid, context)
+            if name == "hud_message_setup":
+                context = self._hud_message_setup(handle, base, context)
             quota_lap = None
             if name == "quota_start_grid" and self.quota_race and self.quota_grid_config and self.quota_grid_pass == 0:
                 # A normal race start for the racers: hide the human police flags from the builder.
@@ -4693,7 +4733,7 @@ class RaceSetupTrace:
                 or name in ("race_type_item_text", "race_type_item_value", "race_type_items_rearm",
                             "quota_cuffo", "quota_cuffo_rearm", "quota_cuffo_stars",
                             "quota_start_grid", "quota_start_grid_done")
-                or name.startswith(("police_replica_", "replica_vehicle_render", "cop_", "role_"))):
+                or name.startswith(("police_replica_", "replica_vehicle_render", "cop_", "role_", "hud_"))):
             return
         if name == "race_type_items_added":
             if self.race_type_injecting:
@@ -4756,6 +4796,8 @@ class RaceSetupTrace:
                 self._arm(handle, base, LAN_CONNECTED_COUNT)
                 self._arm(handle, base, LAN_NETWORK_ROSTER)
         elif name == "lan_server_defaults":
+            if self.lan_be_the_cop_menu:
+                self._arm(handle, base, HUD_MESSAGE_EVENT)     # the next Setup Phase
             self.lan_setup_ms, self.lan_setup_logged = LAN_SETUP_MILLISECONDS, None
             self.lan_setup_players = None
             self._arm(handle, base, LAN_SETUP_TIMER)

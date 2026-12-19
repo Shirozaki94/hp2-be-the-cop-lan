@@ -1194,6 +1194,26 @@ class QuotaTick(unittest.TestCase):
         self.assertNotIn(7, everything)
         self.assertEqual(set(everything), set(tr.PLAYER_POLICE_CARS))
 
+    def test_hud_message_line_hidden_until_the_race_runs(self):
+        self.end_setup()
+        config, control, caller = 0x1F10_0000, 0x1F20_0000, 0x0045_1234
+        self.game.mem.put(STATE + 0x48, config)
+        self.game.mem.put(config + 0x94, 5, tr.BE_THE_COP_RACE_KIND)
+        self.game.mem.put(0x1B00_0000 + 8, 3)                               # Setup Phase
+        self.game.mem.put(control + tr.GUI_STYLE, 0x200)
+        stack = 0x1F30_0100
+        self.game.mem.put(stack, caller, control, 0x15)
+        context = tr.Wow64Context()
+        context.esp, context.eip = stack, BASE + tr.HUD_MESSAGE_EVENT
+        skipped = self.t._hud_message_setup(None, BASE, context)
+        self.assertEqual((skipped.eip, skipped.esp), (caller, stack + 4))     # handler skipped
+        self.assertEqual(self.game.mem.read_words(None, control + tr.GUI_STYLE, 1), (0x202,))
+        self.game.mem.put(0x1B00_0000 + 8, 5)                               # the race runs
+        context.esp, context.eip = stack, BASE + tr.HUD_MESSAGE_EVENT
+        running = self.t._hud_message_setup(None, BASE, context)
+        self.assertEqual(running.eip, BASE + tr.HUD_MESSAGE_EVENT)           # the game's own handler
+        self.assertEqual(self.game.mem.read_words(None, control + tr.GUI_STYLE, 1), (0x200,))
+
     def test_support_left_counts_the_drivers_calls(self):
         self.end_setup()
         self.t.quota_local_police = 0
