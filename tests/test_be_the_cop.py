@@ -1265,8 +1265,8 @@ class QuotaTick(unittest.TestCase):
         self.assertIsNone(self.t._quota_escape_action(None, BASE))      # far, timer starts
         self.t.quota_far[entry] -= tr.QUOTA_LOSE_SECONDS
         routine, native, args, _, completion = self.t._quota_escape_action(None, BASE)
-        # Single-player path: the entry's result becomes "escaped" (VA 0x4A8C20 with 1).
-        self.assertEqual((routine, native, args), (tr.SUSPECT_RESULT, entry, (1,)))
+        # Single-player path: the racer got away (VA 0x4A8C20 with 2; 1 would be an arrest).
+        self.assertEqual((routine, native, args), (tr.SUSPECT_RESULT, entry, (tr.SUSPECT_GOT_AWAY,)))
         self.assertEqual(completion[:2], ("quota_escape", 1))
         # Once escaped the game finishes it: no second call while the state is 3.
         self.game.mem.put(entry + 0x58, 3)

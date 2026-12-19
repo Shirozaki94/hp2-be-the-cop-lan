@@ -200,10 +200,11 @@ SUSPECT_STATE = 0x58
 SUSPECT_ESCAPED = 3
 SPEECH_EVENT = 0x124C40       # thiscall speech manager [game+0x54], 11 arguments
 SPEECH_PURSUER_CHANNEL = 0x1261F0   # thiscall speech, (entry): the chasing unit's channel, 0 for the player
-SPEECH_LOST_EVENT = 7         # VA 0x4AC481: the police lose a racer (the line single player plays when the
-SPEECH_POLICE_CHANNEL = 0x40  # player escapes the police): event 7, channel [speech+0x40], argument 1
+SPEECH_LOST_EVENT = 8         # VA 0x4A8A60: a racer got away: event 8 (far) or 9, police channel
+SPEECH_POLICE_CHANNEL = 0x44  # [speech+0x44], ninth argument 2; Be the Cop skips this call
 SPEECH_CAR_TABLE = 0x262338   # (car, radio description, ...) 12 bytes each, VA 0x4A8130
-SUSPECT_RESULT = 0x0A8C20   # thiscall entry, (result) ret 4: 1 escaped, 2 busted
+SUSPECT_RESULT = 0x0A8C20   # thiscall entry, (result) ret 4: 1 arrested (state 3), 2 got away (state 0)
+SUSPECT_GOT_AWAY = 2
 QUOTA_ESCAPE_STUCK = 10.0
 QUOTA_LOSE_DISTANCE = 250.0
 QUOTA_LOSE_SECONDS = 5.0
@@ -3015,21 +3016,21 @@ class RaceSetupTrace:
                         self._quota_log({"probe": "lan_quota_pursuit_lost", "suspect_slot": slot,
                                          "entry": hex(native), "distance": detail,
                                          "state": state_after, "result": result})
-                        # Radio: the escape handler's own call in Be the Cop (VA 0x4AC5A2) is event
-                        # 0xC on the chasing unit's channel, which is 0 when a player chases: silent.
+                        action = (PURSUIT_ESCAPED, base + POLICE_MANAGER_OBJECT, (native,), None,
+                                  ("quota_escape_end", slot, native, detail))
+                        return self._invoke_hazard(handle, base, address, tid, original, action)
+                    elif kind == "quota_escape_end":
+                        # Radio: the got-away call (VA 0x4A8A60), which Be the Cop races skip.
                         game, = read_words(handle, base + GAME_STATE_POINTER, 1) or (0,)
                         speech, = (read_words(handle, game + 0x54, 1) if game else None) or (0,)
-                        if speech:
-                            # Event 0xC on the player's channel (0), single player's own call when
-                            # the player chases, is silent: use the police channel's lost-racer line.
-                            channel, = read_words(handle, speech + SPEECH_POLICE_CHANNEL, 1) or (0,)
-                            suspect, = read_words(handle, native + 0x2C, 1) or (0,)
-                            car, = (read_words(handle, suspect + 0x164, 1) if suspect else None) or (0xFFFFFFFF,)
-                            words = (SPEECH_LOST_EVENT, channel, 1, 0, 0, 0,
-                                     self._speech_car(handle, base, car), 0, 0, 0, 0)
+                        channel, = (read_words(handle, speech + SPEECH_POLICE_CHANNEL, 1) if speech else None) or (0xFFFFFFFF,)
+                        if speech and channel != 0xFFFFFFFF:
+                            words = (SPEECH_LOST_EVENT, channel, 0, 0, 0, 0, 0, 0, 2, 0, 0)
                             action = (SPEECH_EVENT, speech, words, None,
                                       ("quota_escape_radio", slot, native, channel))
                             return self._invoke_hazard(handle, base, address, tid, original, action)
+                        self._quota_log({"probe": "lan_quota_escape_radio", "suspect_slot": slot,
+                                         "channel": hex(channel), "played": False})
                     elif kind == "quota_escape_radio":
                         self._quota_log({"probe": "lan_quota_escape_radio", "suspect_slot": slot,
                                          "channel": hex(detail)})
@@ -3720,11 +3721,10 @@ class RaceSetupTrace:
             since = self.quota_far.setdefault(entry, now)
             if now - since >= QUOTA_LOSE_SECONDS:
                 self.quota_far.pop(entry, None)
-                # As in single player: the entry's result is set to escaped (VA 0x4A8C20 with 1:
-                # +0x5C = 1, state +0x58 = 3, the racer and every pursuing unit are told). The
-                # manager's update (VA 0x4ABDA0, case 3) then runs the escape handler VA 0x4AC370,
-                # which plays the pursuing unit's own lost-suspect radio call and ends the pursuit.
-                return (SUSPECT_RESULT, entry, (1,), None,
+                # As in single player when a racer gets away: result 2 (VA 0x4A8C20 -> 0x4A8970:
+                # +0x5C = 2, state 0; result 1 is the arrest, state 3), then the pursuit ends
+                # (VA 0x4AC6E0) and the radio says it (see "quota_escape_end").
+                return (SUSPECT_RESULT, entry, (SUSPECT_GOT_AWAY,), None,
                         ("quota_escape", slot, entry, round(distance, 1)))
         return None
 
