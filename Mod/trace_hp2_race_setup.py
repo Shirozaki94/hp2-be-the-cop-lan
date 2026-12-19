@@ -3780,7 +3780,7 @@ class RaceSetupTrace:
             return
         (x, y, z), velocity = mine
         own_speed = sqrt(sum(v * v for v in velocity))
-        touching = []
+        touching, impacts = [], []
         for slot in sorted(self.quota_all_police):
             _, police_body = self._human_actor(handle, world, slot)
             motion = self._body_motion(handle, police_body)
@@ -3798,10 +3798,14 @@ class RaceSetupTrace:
                 relative = sqrt(sum((a - b) ** 2 for a, b in zip(velocity, police_velocity))) * 3.6
                 hit = max(0.0, relative - QUOTA_HIT_FLOOR)
                 if hit:
-                    self.quota_damage[slot] = self.quota_damage.get(slot, 0.0) + hit
+                    impacts.append((hit, -distance, slot))
             else:
                 continue
             touching.append((distance, slot))
+        if impacts:
+            # One impact a tick: police cars sharing a place (a parked reserve) are not a second hit.
+            hit, _, slot = max(impacts)
+            self.quota_damage[slot] = self.quota_damage.get(slot, 0.0) + hit
         if touching and own_speed < QUOTA_PIN_SPEED and dt:
             _, nearest = min(touching)
             self.quota_damage[nearest] = self.quota_damage.get(nearest, 0.0) + QUOTA_PIN_RATE * dt
