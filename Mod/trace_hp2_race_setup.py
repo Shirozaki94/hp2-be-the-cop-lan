@@ -3188,8 +3188,9 @@ class RaceSetupTrace:
         self.quota_grid_world = 0
         self.quota_police_starts = {}
         self._arm(handle, base, START_GRID_BUILD)
-        if self.sync_settings:
+        if self.sync_settings and total > 1:
             # The host sends the speeders' poses; every PC holds the same rows in the same slots.
+            # Alone in the lobby, the race runs without network sync.
             self.sync_config = config
             self.sync_cars = tuple(read_words(handle, config + 0xF8 + s * 0x54 + 0x3C, 1)[0]
                                    for s in range(total))
@@ -5072,13 +5073,21 @@ def main() -> None:
         if game.name.casefold() != "hp2ramptest.exe" or sha256(game.read_bytes()).hexdigest() != BUILD_SHA256:
             raise ValueError("requires the identified PC 242 executable in an isolated test copy")
         settings_path = args.lan_sync_settings or game.parent.parent / "HP2 LAN Sync.ini"
-        sync_settings = load_settings(settings_path) if not args.quick_race else None
+        sync_note = None
+        try:
+            sync_settings = load_settings(settings_path) if not args.quick_race else None
+        except ValueError as error:
+            if args.lan_sync_settings:
+                raise
+            # One launcher for both: without a set-up HP2 LAN Sync.ini, play without LAN sync.
+            sync_settings, sync_note = None, str(error)
         with report.open("x", encoding="utf-8") as file:
             file.write(json.dumps({"build_sha256": BUILD_SHA256,
                                    "lan_mod_revision": 39,
                                    "lan_police_scope": "paired_when_two_pilots",
                                    "lan_radio_scope": "bidirectional",
                                    "lan_sync": sync_settings is not None,
+                                   "lan_sync_note": sync_note,
                                    "mode": "offline-control" if args.quick_race else "menu",
                                    "lan_setup_ms": None if args.quick_race else LAN_SETUP_MILLISECONDS,
                                    "native_lan_bot": args.native_lan_bot,
