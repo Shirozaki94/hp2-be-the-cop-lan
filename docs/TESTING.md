@@ -84,6 +84,7 @@ Pursuit loss: start a pursuit, then let the speeder pull more than 250 m ahead (
 Bust: a busted AI racer stops and leaves the race (log `lan_quota_bust_applied`, then `lan_quota_arrest_applied` with `suspect_after` not `racing`); it does not reset and race on. A racer that crashes or gets stuck stays there. The log starts with `lan_quota_start_positions`.
 
 - Bust an AI speeder on each PC. The other PC should show `Busted #N by #M` and the speeder should stop on both screens. Logs: `quota_bust` on the PC that busted, `lan_quota_bust_applied` on the others.
+- Check that the AI patrols start about 50 m ahead of the police driver and that nobody is chased at the start line (log `lan_quota_patrol_start`).
 - Check that the AI patrols move on both screens.
 - Check that both police drivers and both AI patrols can each chase a different racer at the same time (roster log: `suspects` status `moved`). The host sends its pose and the guest places its copy.
 - With a third player as a human speeder, a police driver holds **F8** for three seconds within 15 m while both cars are at or below 36 km/h. The speeder's PC should show Busted. Logs: `lan_quota_arrest` on the police PC, `lan_quota_arrest_applied` on the speeder's PC.

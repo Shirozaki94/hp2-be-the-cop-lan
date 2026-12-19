@@ -999,6 +999,31 @@ class QuotaTick(unittest.TestCase):
         self.assertEqual(front, 7)
         self.assertEqual(places[0][0][0], -300.0)
 
+    def test_ai_patrols_start_fifty_metres_beyond_the_police_driver(self):
+        nodes = [(10.0 * i, 0.0, 0.0) for i in range(-60, 60)]
+        racers = {7: (0.0, 0.0, 1.0), 2: (50.0, 0.0, 1.0)}
+        # One police driver at 300 m, then two patrols: 50 m further, then 25 m apart.
+        front, places = tr.plan_police_starts(nodes, racers, 3, 300.0, [50.0, 25.0])
+        self.assertEqual([p[0][0] for p in places], [350.0, 400.0, 430.0])
+
+    def test_ai_patrol_is_placed_before_it_hunts(self):
+        self.end_setup()
+        self.game.mem.put(STATE + 0x44, WORLD)
+        patrol, links = 0x1C10_0000, 0x1C40_0000
+        self.game.mem.put(ACTORS[0] + tr.ACTOR_CONTROLLER, patrol)
+        self.game.mem.put(patrol + 0x170, ACTORS[0])
+        self.game.mem.put(patrol, BASE + tr.POLICE_CAR_VTABLE)
+        self.game.place(0, (0.0, 0.0, 0.0), (0.0, 0.0, 0.0))
+        self.t.quota_ai_police = frozenset({0})
+        target = (400.0, 25.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0)
+        self.t.quota_patrol_targets = {0: target}
+        self.assertIsNone(self.t._quota_hunt_action(None, BASE, WORLD))       # not placed yet
+        routine, native, args, pose, completion = self.t._quota_patrol_place_action(None, BASE, WORLD)
+        self.assertEqual((routine, native, args, pose), (tr.PLACE_ROADBLOCK_CAR, patrol, (1,), target))
+        self.assertEqual(completion[:2], ("quota_patrol_start", 0))
+        self.assertIsNone(self.t.patrol_seed_points[0])                     # the seed leaves it there
+        self.assertIsNone(self.t._quota_patrol_place_action(None, BASE, WORLD))  # once
+
     def test_support_left_counts_the_drivers_calls(self):
         self.end_setup()
         self.t.quota_local_police = 0

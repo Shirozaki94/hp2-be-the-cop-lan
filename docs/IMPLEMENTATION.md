@@ -99,6 +99,8 @@ The cuffometer (`WCuffometer`, update VA 0x453A40) shows the viewer car's own bu
 
 ## AI patrol
 
+The AI patrols start 50 m (`QUOTA_PATROL_LEAD`) beyond the last police driver on the racing line, 25 m apart: the start-grid planner computes their points with the drivers', and the host places each patrol once with the native police placement (VA 0x4A6380, position and rotation arrays) as soon as it exists in the running race (log `lan_quota_patrol_start`); the moving-patrol seed leaves it there and the hunt waits until both are placed (at most 5 s). Before, the stock patrol started among the racers and took one at the line.
+
 The roster has two AI police patrols (grid 10, 11) next to the reserves (grid 13, 14; with two police drivers 12 to 15). Each patrol is started on the client tick at a track spawn point away from the racers; they chase racers like the police drivers do, and a bust by an AI unit goes through the same Quota bust handler, so the racer is taken out of the race.
 
 ## Stars on the arrest bar

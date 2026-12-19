@@ -212,6 +212,11 @@ GRID_MATRIX_OFFSET = 0x3DC
 TRACK_SPLINE = 0x322F88
 QUOTA_POLICE_LEAD = 300.0
 QUOTA_POLICE_GAP = 25.0
+# The AI patrols start QUOTA_PATROL_LEAD beyond the last police driver (QUOTA_POLICE_GAP apart), so no
+# patrol starts among the racers and takes one at the line; placed once by the native police placement
+# (VA 0x4A6380, position and rotation arrays) when the race runs. The hunt waits for it.
+QUOTA_PATROL_LEAD = 50.0
+QUOTA_PATROL_WAIT = 5.0
 QUOTA_POLICE_DROP = 25.0
 QUOTA_END_SECONDS = 4
 QUOTA_SPEEDERS = ((40, 17), (37, 17), (9, 21), (11, 21), (10, 9), (39, 9))  # single player: (AI profile, car)
@@ -649,7 +654,8 @@ def plan_police_starts(nodes, racers: dict, count: int, lead: float, gap: float)
     places = []
     travelled, k = 0.0, j
     target = lead
-    for _ in range(count):
+    gaps = list(gap) if isinstance(gap, (list, tuple)) else [gap] * max(0, count - 1)
+    for step in range(count):
         steps = 0
         while travelled < target and steps < n:
             nxt = (k + 1) % n
@@ -659,7 +665,8 @@ def plan_police_starts(nodes, racers: dict, count: int, lead: float, gap: float)
         cos = start_dir[0] * direction[0] + start_dir[1] * direction[1]
         sin = start_dir[0] * direction[1] - start_dir[1] * direction[0]
         places.append((tuple(nodes[k]), (cos, sin, start_dir)))
-        target += gap
+        if step < len(gaps):
+            target += gaps[step]
     return front, places
 
 
@@ -734,6 +741,9 @@ class RaceSetupTrace:
         self.quota_ai_police = frozenset()
         self.quota_hunt_at = 0.0
         self.suspect_entries = None
+        self.quota_patrol_targets = {}
+        self.quota_patrols_placed = set()
+        self.quota_patrol_since = None
         self.quota_escaping = {}
         self.quota_escape_stuck = set()
         self.quota_siren_at = 0.0
@@ -2807,6 +2817,8 @@ class RaceSetupTrace:
                         self._quota_log({"probe": "lan_quota_pursuit_lost", "suspect_slot": slot,
                                          "entry": hex(native), "distance": detail,
                                          "state": state_after, "result": result})
+                    elif kind == "quota_patrol_start":
+                        self._quota_log({"probe": "lan_quota_patrol_start", "slot": slot, "position": detail})
                     elif kind == "quota_end":
                         self._quota_log({"probe": "lan_quota_race_end", "seconds": QUOTA_END_SECONDS})
                     elif kind == "quota_arrest":
@@ -3171,6 +3183,9 @@ class RaceSetupTrace:
 
     def _quota_police_starts(self, handle, base: int, world: int) -> dict:
         """Grid position and matrix of each human police driver, ahead of the leading racer."""
+        self.quota_patrol_targets = {}
+        self.quota_patrols_placed = set()
+        self.quota_patrol_since = None
         nodes = self._spline_nodes(handle, base)
         rows = {}
         for slot in range(24):
@@ -3188,7 +3203,11 @@ class RaceSetupTrace:
         points = {grid: grid_point(grid) for grid in racers}
         if any(p is None for p in points.values()):
             return {}
-        plan = plan_police_starts(nodes, points, len(police), QUOTA_POLICE_LEAD, QUOTA_POLICE_GAP)
+        patrols = sorted(self.quota_ai_police)
+        gaps = [QUOTA_POLICE_GAP] * (len(police) - 1)
+        if patrols:
+            gaps += [QUOTA_PATROL_LEAD] + [QUOTA_POLICE_GAP] * (len(patrols) - 1)
+        plan = plan_police_starts(nodes, points, len(police) + len(patrols), QUOTA_POLICE_LEAD, gaps)
         if plan is None:
             return {}
         front, places = plan
@@ -3202,6 +3221,9 @@ class RaceSetupTrace:
         for grid, (position, turn) in zip(police, places):
             x, _, z = position
             starts[grid] = (pack("<3f", x, lift, z), pack("<9f", *turn_matrix(base_matrix, *turn)))
+        self.quota_patrol_targets = {
+            slot: (position[0], lift, position[2], *turn_matrix(base_matrix, *turn))
+            for slot, (position, turn) in zip(patrols, places[len(police):])}
         return starts
 
     def _pursuit_of(self, handle, controller: int) -> int:
@@ -3261,6 +3283,31 @@ class RaceSetupTrace:
         return (DRIVER_REQUEST_PURSUIT, controller, (racer, 0), None,
                 ("quota_ai_pursuit", self.quota_local_police, controller, (racer_slot, round(distance, 1))))
 
+    def _quota_patrol_place_action(self, handle, base: int, world: int):
+        """Put each AI patrol QUOTA_PATROL_LEAD ahead of the police drivers, once, as the race runs."""
+        if self.sync is not None and not self.sync.hosting:
+            return None                                   # the host owns the AI patrols
+        pending = [slot for slot in sorted(self.quota_patrol_targets) if slot not in self.quota_patrols_placed]
+        if not pending:
+            return None
+        now = monotonic()
+        if self.quota_patrol_since is None:
+            self.quota_patrol_since = now
+        for slot in pending:
+            controller, point = self._controller_of(handle, world, slot)
+            if not controller or point is None:
+                continue
+            if read_words(handle, controller, 1) != (base + POLICE_CAR_VTABLE,):
+                continue
+            self.quota_patrols_placed.add(slot)
+            self.patrol_seed_points[slot] = None          # the moving-patrol seed leaves it there
+            pose = self.quota_patrol_targets[slot]
+            return (PLACE_ROADBLOCK_CAR, controller, (1,), pose,
+                    ("quota_patrol_start", slot, controller, tuple(round(v, 1) for v in pose[:3])))
+        if now - self.quota_patrol_since >= QUOTA_PATROL_WAIT:
+            self.quota_patrols_placed.update(pending)     # never there: let the hunt go on
+        return None
+
     def _quota_hunt_action(self, handle, base: int, world: int):
         """An idle AI patrol asks for a pursuit on the nearest racer nobody chases."""
         if not self.quota_ai_police or not world or (self.sync is not None and not self.sync.hosting):
@@ -3269,6 +3316,8 @@ class RaceSetupTrace:
         if now < self.quota_hunt_at:
             return None
         self.quota_hunt_at = now + QUOTA_AI_HUNT_SECONDS
+        if any(slot not in self.quota_patrols_placed for slot in self.quota_patrol_targets):
+            return None
         racers, chased = self._free_racers(handle, world)
         moved = self.suspect_entries is not None and len(self.suspect_entries) >= QUOTA_MAX_PURSUITS
         if chased >= (QUOTA_MAX_PURSUITS if moved else QUOTA_STOCK_AI_PURSUITS) or not racers:
@@ -3502,6 +3551,7 @@ class RaceSetupTrace:
             self._arm(handle, base, CUFFO_VIEWER)
         end = (self._quota_end_action(handle, base) or self._quota_escape_action(handle, base)
                or self._quota_show_action(handle, base) or self._quota_siren_action(handle, base, world)
+               or self._quota_patrol_place_action(handle, base, world)
                or self._quota_hunt_action(handle, base, world))
         if end:
             return end
@@ -4071,7 +4121,9 @@ class RaceSetupTrace:
                         _write_data(handle, self.quota_grid_world + GRID_MATRIX_OFFSET + grid * 36, matrix)
                     self._quota_log({"probe": "lan_quota_police_starts", "positions": {
                         str(grid): [round(v, 1) for v in unpack("<3f", position)]
-                        for grid, (position, _) in starts.items()}})
+                        for grid, (position, _) in starts.items()},
+                        "patrols": {str(slot): [round(v, 1) for v in pose[:3]]
+                                    for slot, pose in self.quota_patrol_targets.items()}})
                 self.quota_grid_pass = 2
             if name == "quota_cuffo":
                 if self.quota_race and self.quota_cuffo_actor:
