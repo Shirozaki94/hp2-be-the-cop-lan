@@ -113,7 +113,7 @@ ROLE_GUI_SECTION = (
     "GUI.mFont=Pmedium\r\n"
     "GUI.mPalette=P_TOGGLE\r\n"
     "GUI.mTabOrder=7\r\n"
-    "GUI.mZOrder=19\r\n"
+    "GUI.mZOrder=8\r\n"
     "GUI.mText=kTxtCopVSPerp\r\n\r\n\r\n")
 ROLE_CONTROL_NAME = b"<ROLE>\0"
 CHOOSECAR_BLOCK = 0x0DF23F       # transmission items: [dialog+0x12C], texts 0x2B2 / 1, values 1 / 0
@@ -636,10 +636,14 @@ def add_role_toggle(viv: bytes) -> bytes | None:
         end = viv.index(b"\0", position + 8)
         name = viv[position + 8:end].decode("latin-1")
         if name == ROLE_GUI_FILE:
+            # The same z-order as Transmission: a higher one sits behind the dialog's background (18).
             text = viv[offset:offset + size]
-            if b"<ROLE>" in text:
+            section = ROLE_GUI_SECTION.encode("ascii")
+            if section in text:
                 return None
-            new = text + ROLE_GUI_SECTION.encode("ascii")
+            # An older copy of the section (drawn behind the dialog's background) is replaced.
+            text = text.split(b"[<ROLE>.ToggleButton]")[0]
+            new = text + section
             start = len(viv) + (-len(viv)) % 4
             out = bytearray(viv) + bytes(start - len(viv)) + new
             pack_into(">II", out, position, start, len(new))

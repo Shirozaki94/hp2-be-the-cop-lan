@@ -1113,6 +1113,14 @@ class QuotaTick(unittest.TestCase):
         self.assertTrue(dialog.startswith(b"[<CARLIST>.GListBox]"))
         self.assertIn(b"[<ROLE>.ToggleButton]", dialog)
         self.assertIn(b"GS_HIDE", dialog)
+        self.assertIn(b"GUI.mZOrder=8", dialog)                            # in front, like Transmission
+        # An older section is replaced, not doubled.
+        old = patched.replace(b"GUI.mZOrder=8", b"GUI.mZOrder=9")
+        again = tr.add_role_toggle(old)
+        position = 16 + 8 + len(b"pc\\pc.frm1") + 1
+        offset, size = unpack(">II", again[position:position + 8])
+        self.assertEqual(again[offset:offset + size].count(b"[<ROLE>.ToggleButton]"), 1)
+        self.assertIn(b"GUI.mZOrder=8", again[offset:offset + size])
 
     def test_role_toggle_is_filled_and_read(self):
         g = Game(0)
