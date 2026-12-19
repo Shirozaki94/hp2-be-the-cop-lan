@@ -644,38 +644,60 @@ def _quota_cars(car_ids: tuple[int, ...], setting: int, police_count: int,
     return police, speeders
 
 
+HUD_GUI_FILE = "pc\\pc.view.hud.1p"
+# The HUD's message line (<TITLE_1>, FlashText, centre of the screen) is authored with the text
+# "Busted!" and no GS_HIDE; behind the LAN Choose Car dialog it shows that text. The race sets the
+# line's text for each message, so the authored text becomes a blank.
+HUD_PLACEHOLDER = (b"GUI.mText=Busted!\r\n", b"GUI.mText= \r\n")
+
+
+def _role_dialog_text(text: bytes) -> bytes:
+    section = ROLE_GUI_SECTION.encode("ascii")
+    if section in text:
+        return text
+    # An older copy of the section (drawn behind the dialog's background) is replaced.
+    return text.split(b"[<ROLE>.ToggleButton]")[0] + section
+
+
+def _hud_text(text: bytes) -> bytes:
+    return text.replace(*HUD_PLACEHOLDER)
+
+
 def add_role_toggle(viv: bytes) -> bytes | None:
-    """GUI.viv with the <ROLE> toggle in the Choose Car dialog; None when it is already there.
+    """GUI.viv with the mod's GUI changes; None when they are all there already.
 
     BIGF: magic, archive size, file count and header size (big-endian), then per file offset,
-    size (big-endian) and a NUL-terminated name. The dialog's new text is appended at the end
-    and only its directory entry and the archive size change.
+    size (big-endian) and a NUL-terminated name. A changed file's text is appended at the end
+    and only its directory entry and the archive size change. Changes: the <ROLE> toggle in the
+    Choose Car dialog, and a blank authored text for the HUD's message line.
     """
     if viv[:4] != b"BIGF":
         raise ValueError("GUI.viv is not a BIGF archive")
+    changes = {ROLE_GUI_FILE: _role_dialog_text, HUD_GUI_FILE: _hud_text}
     count, = unpack(">I", viv[8:12])
-    position = 16
+    out = bytearray(viv)
+    position, found = 16, set()
     for _ in range(count):
         offset, size = unpack(">II", viv[position:position + 8])
         end = viv.index(b"\0", position + 8)
         name = viv[position + 8:end].decode("latin-1")
-        if name == ROLE_GUI_FILE:
-            # The same z-order as Transmission: a higher one sits behind the dialog's background (18).
+        change = changes.get(name)
+        if change is not None:
+            found.add(name)
             text = viv[offset:offset + size]
-            section = ROLE_GUI_SECTION.encode("ascii")
-            if section in text:
-                return None
-            # An older copy of the section (drawn behind the dialog's background) is replaced.
-            text = text.split(b"[<ROLE>.ToggleButton]")[0]
-            new = text + section
-            start = len(viv) + (-len(viv)) % 4
-            out = bytearray(viv) + bytes(start - len(viv)) + new
-            pack_into(">II", out, position, start, len(new))
-            total, = unpack(">I", viv[4:8])
-            pack_into(">I", out, 4, total + (len(out) - len(viv)))
-            return bytes(out)
+            new = change(text)
+            if new != text:
+                start = len(out) + (-len(out)) % 4
+                out += bytes(start - len(out)) + new
+                pack_into(">II", out, position, start, len(new))
         position = end + 1
-    raise ValueError("GUI.viv has no Choose Car dialog")
+    if ROLE_GUI_FILE not in found:
+        raise ValueError("GUI.viv has no Choose Car dialog")
+    if len(out) == len(viv):
+        return None
+    total, = unpack(">I", viv[4:8])
+    pack_into(">I", out, 4, total + (len(out) - len(viv)))
+    return bytes(out)
 
 
 def ensure_role_toggle(game_dir: Path) -> str:

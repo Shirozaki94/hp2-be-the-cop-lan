@@ -1096,6 +1096,25 @@ class QuotaTick(unittest.TestCase):
         self.assertIsNone(self.t.patrol_seed_points[0])                     # the seed leaves it there
         self.assertIsNone(self.t._quota_patrol_place_action(None, BASE, WORLD))  # once
 
+    def test_hud_message_line_has_no_authored_busted(self):
+        files = [(tr.ROLE_GUI_FILE, b"[<CARLIST>.GListBox]\r\n"),
+                 (tr.HUD_GUI_FILE, b"[<TITLE_1>.FlashText]\r\nGUI.mText=Busted!\r\n\r\n[busted2.FlashText]\r\nGUI.mText=kTxtBusted\r\n")]
+        header = 16 + sum(8 + len(name) + 1 for name, _ in files)
+        start = header + (-header) % 4
+        directory, data = b"", b""
+        for name, body in files:
+            directory += pack(">II", start + len(data), len(body)) + name.encode() + b"\0"
+            data += body + bytes((-len(body)) % 4)
+        viv = b"BIGF" + pack(">III", start + len(data), len(files), header) + directory
+        viv += bytes(start - len(viv)) + data
+        patched = tr.add_role_toggle(viv)
+        position = 16 + 8 + len(tr.ROLE_GUI_FILE) + 1
+        offset, size = unpack(">II", patched[position:position + 8])
+        hud = patched[offset:offset + size]
+        self.assertNotIn(b"Busted!", hud)
+        self.assertIn(b"kTxtBusted", hud)                                  # the bust overlay keeps its text
+        self.assertIsNone(tr.add_role_toggle(patched))
+
     def test_role_toggle_is_added_to_the_choose_car_dialog(self):
         files = [("pc\\pc.frm1", b"[a.GText]\r\n"), (tr.ROLE_GUI_FILE, b"[<CARLIST>.GListBox]\r\n\r\n")]
         header = 16 + sum(8 + len(name) + 1 for name, _ in files)
