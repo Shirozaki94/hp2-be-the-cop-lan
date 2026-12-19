@@ -4672,7 +4672,7 @@ class RaceSetupTrace:
                 or name in ("race_type_item_text", "race_type_item_value", "race_type_items_rearm",
                             "quota_cuffo", "quota_cuffo_rearm", "quota_cuffo_stars",
                             "quota_start_grid", "quota_start_grid_done")
-                or name.startswith(("police_replica_", "replica_vehicle_render", "cop_"))):
+                or name.startswith(("police_replica_", "replica_vehicle_render", "cop_", "role_"))):
             return
         if name == "race_type_items_added":
             if self.race_type_injecting:
