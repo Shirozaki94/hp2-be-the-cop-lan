@@ -801,16 +801,25 @@ def plan_police_starts(nodes, racers: dict, count: int, lead: float, gap: float)
     travelled, k = 0.0, j
     target = lead
     gaps = list(gap) if isinstance(gap, (list, tuple)) else [gap] * max(0, count - 1)
+    # travelled: distance from the leading racer's node to node k; points between nodes are
+    # interpolated, so places a few metres apart stay apart on a coarse spline.
     for step in range(count):
         steps = 0
-        while travelled < target and steps < n:
+        while steps < n:
             nxt = (k + 1) % n
-            travelled += sum((a - b) ** 2 for a, b in zip(nodes[k], nodes[nxt])) ** 0.5
+            length = sum((a - b) ** 2 for a, b in zip(nodes[k], nodes[nxt])) ** 0.5
+            if travelled + length >= target or length == 0 and steps == n - 1:
+                break
+            travelled += length
             k, steps = nxt, steps + 1
-        direction = _flat(nodes[k], nodes[(k + 1) % n]) or start_dir
+        nxt = (k + 1) % n
+        length = sum((a - b) ** 2 for a, b in zip(nodes[k], nodes[nxt])) ** 0.5
+        t = min(1.0, max(0.0, (target - travelled) / length)) if length else 0.0
+        point = tuple(a + (b - a) * t for a, b in zip(nodes[k], nodes[nxt]))
+        direction = _flat(nodes[k], nodes[nxt]) or start_dir
         cos = start_dir[0] * direction[0] + start_dir[1] * direction[1]
         sin = start_dir[0] * direction[1] - start_dir[1] * direction[0]
-        places.append((tuple(nodes[k]), (cos, sin, start_dir)))
+        places.append((point, (cos, sin, start_dir)))
         if step < len(gaps):
             target += gaps[step]
     return front, places

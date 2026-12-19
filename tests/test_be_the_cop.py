@@ -1055,7 +1055,7 @@ class QuotaTick(unittest.TestCase):
         # The racing line runs towards +x: the racer at x=50 leads, the police wait ahead of it.
         front, places = tr.plan_police_starts(nodes, racers, 2, 300.0, 25.0)
         self.assertEqual(front, 2)
-        self.assertEqual([p[0][0] for p in places], [350.0, 380.0])   # 300 m, then 25 m+ further
+        self.assertEqual([p[0][0] for p in places], [350.0, 375.0])   # 300 m, then 25 m further
         cos, sin, heading = places[0][1]
         self.assertAlmostEqual(cos, 1.0)
         self.assertAlmostEqual(sin, 0.0)
@@ -1064,12 +1064,19 @@ class QuotaTick(unittest.TestCase):
         self.assertEqual(front, 7)
         self.assertEqual(places[0][0][0], -300.0)
 
+    def test_start_points_stay_apart_on_a_coarse_spline(self):
+        # Nodes 120 m apart (as on the logged track): two patrols 25 m apart are not one point.
+        nodes = [(120.0 * i, 0.0, 0.0) for i in range(-10, 10)]
+        racers = {7: (0.0, 0.0, 0.0), 2: (10.0, 0.0, 0.0)}
+        _, places = tr.plan_police_starts(nodes, racers, 3, 300.0, [50.0, 25.0])
+        self.assertEqual([round(p[0][0], 1) for p in places], [300.0, 350.0, 375.0])
+
     def test_ai_patrols_start_fifty_metres_beyond_the_police_driver(self):
         nodes = [(10.0 * i, 0.0, 0.0) for i in range(-60, 60)]
         racers = {7: (0.0, 0.0, 1.0), 2: (50.0, 0.0, 1.0)}
         # One police driver at 300 m, then two patrols: 50 m further, then 25 m apart.
         front, places = tr.plan_police_starts(nodes, racers, 3, 300.0, [50.0, 25.0])
-        self.assertEqual([p[0][0] for p in places], [350.0, 400.0, 430.0])
+        self.assertEqual([p[0][0] for p in places], [350.0, 400.0, 425.0])
 
     def test_ai_patrol_is_placed_before_it_hunts(self):
         self.end_setup()
