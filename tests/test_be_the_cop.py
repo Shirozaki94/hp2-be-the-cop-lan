@@ -1069,11 +1069,15 @@ class QuotaTick(unittest.TestCase):
         self.game.place(1, (400.0, 0.0, 0.0), (30.0, 0.0, 0.0))
         self.assertIsNone(self.t._quota_escape_action(None, BASE))      # far, timer starts
         self.t.quota_far[entry] -= tr.QUOTA_LOSE_SECONDS
-        writes = {}
-        with mock.patch.object(tr, "_write_data", lambda h, a, data: writes.__setitem__(a, data)):
-            self.assertIsNone(self.t._quota_escape_action(None, BASE))
-        # Single-player path: the entry goes to state 3 and the game's update plays the radio call.
-        self.assertEqual(writes, {entry + 0x58: struct.pack("<I", 3)})
+        routine, native, args, _, completion = self.t._quota_escape_action(None, BASE)
+        # Single-player path: the entry's result becomes "escaped" (VA 0x4A8C20 with 1).
+        self.assertEqual((routine, native, args), (tr.SUSPECT_RESULT, entry, (1,)))
+        self.assertEqual(completion[:2], ("quota_escape", 1))
+        # Once escaped the game finishes it: no second call while the state is 3.
+        self.game.mem.put(entry + 0x58, 3)
+        self.t.quota_far[entry] = 0.0
+        self.assertIsNone(self.t._quota_escape_action(None, BASE))
+        self.game.mem.put(entry + 0x58, 2)
         # Close again: the timer resets.
         self.game.place(1, (10.0, 0.0, 0.0), (0.0, 0.0, 0.0))
         self.assertIsNone(self.t._quota_escape_action(None, BASE))

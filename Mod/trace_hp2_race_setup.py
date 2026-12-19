@@ -148,9 +148,12 @@ SUSPECT_LIMITS = (0x0AAB39, 0x0AAB79, 0x0AAC92)   # imm16 of `cmp ax, 2`
 PURSUIT_ESCAPED = 0x0AC6E0
 SUSPECT_STATE = 0x58
 SUSPECT_ESCAPED = 3
+SUSPECT_RESULT = 0x0A8C20   # thiscall entry, (result) ret 4: 1 escaped, 2 busted
+QUOTA_ESCAPE_STUCK = 10.0
 QUOTA_LOSE_DISTANCE = 250.0
 QUOTA_LOSE_SECONDS = 5.0
-# Lost suspect, as in single player: suspect entry +0x58 = 3 (escaped). The manager's update
+# Lost suspect, as in single player: VA 0x4A8C20(entry, 1) sets the result escaped (+0x58 = 3) and tells
+# the racer and the pursuing units. The manager's update
 # (VA 0x4ABDA0) then runs the escape handler VA 0x4AC370(entry, index): in Be the Cop it takes the
 # pursuing unit's voice channel (VA 0x5261F0), queues the game's own radio call on the speech manager
 # ([game+0x54], VA 0x524C40) and ends the pursuit (VA 0x4AC6E0).
@@ -731,6 +734,8 @@ class RaceSetupTrace:
         self.quota_ai_police = frozenset()
         self.quota_hunt_at = 0.0
         self.suspect_entries = None
+        self.quota_escaping = {}
+        self.quota_escape_stuck = set()
         self.quota_siren_at = 0.0
         self.quota_grid_config = 0
         self.quota_grid_flags = []
@@ -2793,13 +2798,15 @@ class RaceSetupTrace:
                                  else None)
                         self._quota_log({"probe": "lan_quota_ai_pursuit", "police_slot": slot,
                                          "suspect_slot": detail[0], "distance": detail[1],
-                                         "started": context.eax & 0xFF, "active": active,
+                                         "started": hex(context.eax), "active": active,
                                          "entries": [[hex(v) for v in e] if e else None for e in entries],
                                          "flags": list(flags) if flags else None,
                                          "police_pursuit": hex(self._pursuit_of(handle, native))})
                     elif kind == "quota_escape":
+                        state_after, result = read_words(handle, native + SUSPECT_STATE, 2) or (None, None)
                         self._quota_log({"probe": "lan_quota_pursuit_lost", "suspect_slot": slot,
-                                         "distance": detail})
+                                         "entry": hex(native), "distance": detail,
+                                         "state": state_after, "result": result})
                     elif kind == "quota_end":
                         self._quota_log({"probe": "lan_quota_race_end", "seconds": QUOTA_END_SECONDS})
                     elif kind == "quota_arrest":
@@ -3420,17 +3427,27 @@ class RaceSetupTrace:
             if distance <= QUOTA_LOSE_DISTANCE:
                 self.quota_far.pop(entry, None)
                 continue
+            state_now, = read_words(handle, entry + SUSPECT_STATE, 1) or (0,)
+            if state_now == SUSPECT_ESCAPED:
+                # Already escaped: the game finishes it once the racer has reacted (VA 0x4A85C0).
+                started = self.quota_escaping.setdefault(entry, now)
+                if now - started >= QUOTA_ESCAPE_STUCK and entry not in self.quota_escape_stuck:
+                    self.quota_escape_stuck.add(entry)
+                    words = read_words(handle, entry, SUSPECT_ENTRY // 4) or ()
+                    self._quota_log({"probe": "lan_quota_escape_stuck", "slot": slot, "entry": hex(entry),
+                                     "words": [hex(w) for w in words]})
+                continue
+            self.quota_escaping.pop(entry, None)
+            self.quota_escape_stuck.discard(entry)
             since = self.quota_far.setdefault(entry, now)
             if now - since >= QUOTA_LOSE_SECONDS:
                 self.quota_far.pop(entry, None)
-                # As in single player: the suspect entry goes to state 3 (escaped) and the manager's
-                # own update (VA 0x4ABDA0, case 3) runs the escape handler VA 0x4AC370 next frame,
-                # which picks the pursuing unit's voice channel (VA 0x5261F0), plays the game's own
-                # lost-suspect radio call and ends the pursuit (VA 0x4AC6E0).
-                _write_data(handle, entry + SUSPECT_STATE, pack("<I", SUSPECT_ESCAPED))
-                self._quota_log({"probe": "lan_quota_pursuit_lost", "slot": slot,
-                                 "entry": hex(entry), "distance": round(distance, 1)})
-                return None
+                # As in single player: the entry's result is set to escaped (VA 0x4A8C20 with 1:
+                # +0x5C = 1, state +0x58 = 3, the racer and every pursuing unit are told). The
+                # manager's update (VA 0x4ABDA0, case 3) then runs the escape handler VA 0x4AC370,
+                # which plays the pursuing unit's own lost-suspect radio call and ends the pursuit.
+                return (SUSPECT_RESULT, entry, (1,), None,
+                        ("quota_escape", slot, entry, round(distance, 1)))
         return None
 
     @staticmethod
