@@ -819,6 +819,35 @@ class QuotaTick(unittest.TestCase):
             self.t._quota_catch_up(None, BASE, STATE, WORLD, 0, 103.0)
             self.assertAlmostEqual(self.game.mem.read_floats(BODIES[0] + 0x2A8, 1)[0], -400.0, places=3)
 
+    def test_ai_patrols_use_single_player_spawns_ahead(self):
+        nodes = [(10.0 * i, 0.0, 0.0) for i in range(-80, 80)]
+        identity = (1.0, 0, 0, 0, 1.0, 0, 0, 0, 1.0)
+        self.t.quota_patrol_basis = nodes, identity, (1.0, 0.0)
+        spawns = [(-50.0, 2.0, 3.0),     # behind the driver
+                  (20.0, 5.0, 4.0),      # too close
+                  (90.0, 6.0, -3.0),     # first ahead
+                  (100.0, 6.5, 2.0),     # too close to the first
+                  (160.0, 7.0, 1.0)]     # second ahead
+        with mock.patch.object(type(self.t), "_police_spawn_points", lambda s, h, b: spawns):
+            poses = self.t._quota_patrol_spawns(None, BASE, (0.0, 1.0, 0.0), 2)
+        self.assertEqual([pose[:3] for pose in poses],
+                         [(90.0, 6.0 + tr.QUOTA_PATROL_CLEARANCE, -3.0), (160.0, 7.0 + tr.QUOTA_PATROL_CLEARANCE, 1.0)])
+
+    def test_lost_suspect_radio_uses_the_chasing_players_voice(self):
+        entry, pursuer, players = 0x1D10_0000, 0x1D20_0000, 0x1D30_0000
+        self.game.mem.put(entry + 0x1C, pursuer)
+        self.game.mem.put(entry + 0x28, 1)
+        self.game.mem.put(BASE + tr.GAME_STATE_POINTER, STATE)
+        self.game.mem.put(STATE + 0x4C, players)
+        self.game.mem.put(players + 0x148C4, pursuer)
+        self.game.mem.put(players + 0x148C8, 0x1D40_0000)
+        self.assertEqual(self.t._pursuer_voice(None, BASE, entry), 0)
+        self.game.mem.put(players + 0x148C4, 0x1D50_0000)
+        self.game.mem.put(players + 0x148C8, pursuer)
+        self.assertEqual(self.t._pursuer_voice(None, BASE, entry), 1)
+        self.game.mem.put(players + 0x148C8, 0x1D40_0000)
+        self.assertIsNone(self.t._pursuer_voice(None, BASE, entry))           # an AI unit
+
     def damage(self, now):
         self.t._quota_damage_tick(None, BASE, STATE, WORLD, 1, now)
 

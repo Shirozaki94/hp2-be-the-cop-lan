@@ -276,7 +276,11 @@ QUOTA_POLICE_GAP = 25.0
 # (VA 0x4A6380, position and rotation arrays) when the race runs. The hunt waits for it.
 QUOTA_PATROL_LEAD = 50.0
 QUOTA_PATROL_WAIT = 5.0
-QUOTA_PATROL_CLEARANCE = 0.5   # metres above the police driver's height
+QUOTA_PATROL_CLEARANCE = 0.5   # metres above the road (spawn point or police driver)
+# The AI patrols start at single player's own police spawn points (on the road, at road height):
+# the first ones ahead of the police driver on the racing line, at least QUOTA_PATROL_MIN_GAP from
+# the driver and from each other. Without them, the planned points at the driver's height.
+QUOTA_PATROL_MIN_GAP = 35.0
 QUOTA_POLICE_DROP = 25.0
 QUOTA_END_SECONDS = 4
 QUOTA_SPEEDERS = ((40, 17), (37, 17), (9, 21), (11, 21), (10, 9), (39, 9))  # single player: (AI profile, car)
@@ -959,6 +963,8 @@ class RaceSetupTrace:
         self.quota_patrol_targets = {}
         self.quota_patrols_placed = set()
         self.quota_patrol_since = None
+        self.quota_patrol_spawns = None
+        self.quota_patrol_basis = None
         self.quota_siren_at = 0.0
         self.quota_grid_config = 0
         self.quota_grid_flags = []
@@ -3027,8 +3033,9 @@ class RaceSetupTrace:
                                          "police_pursuit": hex(self._pursuit_of(handle, native))})
                     elif kind == "quota_escape":
                         state_after, result = read_words(handle, native + SUSPECT_STATE, 2) or (None, None)
+                        distance, voice = detail
                         self._quota_log({"probe": "lan_quota_pursuit_lost", "suspect_slot": slot,
-                                         "entry": hex(native), "distance": detail,
+                                         "entry": hex(native), "distance": distance, "voice": voice,
                                          "state": state_after, "result": result})
                         action = (PURSUIT_ESCAPED, base + POLICE_MANAGER_OBJECT, (native,), None,
                                   ("quota_escape_end", slot, native, detail))
@@ -3037,7 +3044,12 @@ class RaceSetupTrace:
                         # Radio: the got-away call (VA 0x4A8A60), which Be the Cop races skip.
                         game, = read_words(handle, base + GAME_STATE_POINTER, 1) or (0,)
                         speech, = (read_words(handle, game + 0x54, 1) if game else None) or (0,)
-                        channel, = (read_words(handle, speech + SPEECH_POLICE_CHANNEL, 1) if speech else None) or (0xFFFFFFFF,)
+                        # The chasing player's own voice (the unit number they were given); for an
+                        # AI unit the police channel the game uses.
+                        voice = detail[1]
+                        channel, = ((voice,) if voice is not None else
+                                    (read_words(handle, speech + SPEECH_POLICE_CHANNEL, 1) if speech else None)
+                                    or (0xFFFFFFFF,))
                         if speech and channel != 0xFFFFFFFF:
                             words = (SPEECH_LOST_EVENT, channel, 0, 0, 0, 0, 0, 0, 2, 0, 0)
                             action = (SPEECH_EVENT, speech, words, None,
@@ -3430,6 +3442,8 @@ class RaceSetupTrace:
         self.quota_patrol_targets = {}
         self.quota_patrols_placed = set()
         self.quota_patrol_since = None
+        self.quota_patrol_spawns = None
+        self.quota_patrol_basis = None
         nodes = self._spline_nodes(handle, base)
         rows = {}
         for slot in range(24):
@@ -3468,7 +3482,73 @@ class RaceSetupTrace:
         self.quota_patrol_targets = {
             slot: (position[0], lift, position[2], *turn_matrix(base_matrix, *turn))
             for slot, (position, turn) in zip(patrols, places[len(police):])}
+        self.quota_patrol_basis = nodes, base_matrix, places[0][1][2]
         return starts
+
+    def _police_spawn_points(self, handle, base: int) -> list:
+        """Single player's police spawn points on this track (the manager's pool, VA 0x703348+0x5C)."""
+        header = read_words(handle, base + POLICE_MANAGER + 0x5C + 4, 3)
+        if not header:
+            return []
+        _, count, entries = header
+        points = []
+        for index in range(count if 1 <= count <= 255 and entries else 0):
+            record, = read_words(handle, entries + index * 0x28 + 0xC, 1) or (0,)
+            words = read_words(handle, record, 7) if record else None
+            if not words:
+                continue
+            x, y, z, qx, qy, qz, qw = unpack("<7f", pack("<7I", *words))
+            if all(map(isfinite, (x, y, z, qx, qy, qz, qw))) and 0.9 <= qx*qx + qy*qy + qz*qz + qw*qw <= 1.1:
+                points.append((x, y, z))
+        return points
+
+    @staticmethod
+    def _pursuer_voice(handle, base: int, entry: int) -> int | None:
+        """VA 0x5261F0: the radio channel of the entry's first pursuer, 0 or 1 for the players.
+
+        Taken before the pursuit ends (its pursuers are cleared then); None for an AI unit.
+        """
+        count, = read_words(handle, entry + 0x28, 1) or (0,)
+        pursuer, = (read_words(handle, entry + 0x1C, 1) if count else None) or (0,)
+        game, = read_words(handle, base + GAME_STATE_POINTER, 1) or (0,)
+        players, = (read_words(handle, game + 0x4C, 1) if game else None) or (0,)
+        if not pursuer or not players:
+            return None
+        if read_words(handle, players + 0x148C4, 1) == (pursuer,):
+            return 0
+        if read_words(handle, players + 0x148C8, 1) == (pursuer,):
+            return 1
+        return None
+
+    def _quota_patrol_spawns(self, handle, base: int, cop: tuple, count: int) -> list:
+        """Poses at the first single-player spawn points ahead of the police driver on the racing line."""
+        if not self.quota_patrol_basis or count <= 0:
+            return []
+        nodes, base_matrix, start_dir = self.quota_patrol_basis
+        n = len(nodes)
+        def node_of(point):
+            return min(range(n), key=lambda i: (nodes[i][0] - point[0]) ** 2 + (nodes[i][2] - point[2]) ** 2)
+        start = node_of(cop)
+        ahead = []
+        for point in self._police_spawn_points(handle, base):
+            steps = (node_of(point) - start) % n
+            if 0 < steps <= n // 2 and dist(point, cop) >= QUOTA_PATROL_MIN_GAP:
+                ahead.append((steps, dist(point, cop), point))
+        chosen = []
+        for _, _, point in sorted(ahead):
+            if all(dist(point, other) >= QUOTA_PATROL_MIN_GAP for other in chosen):
+                chosen.append(point)
+            if len(chosen) == count:
+                break
+        poses = []
+        for point in chosen:
+            k = node_of(point)
+            direction = _flat(nodes[k], nodes[(k + 1) % n]) or start_dir
+            cos = start_dir[0] * direction[0] + start_dir[1] * direction[1]
+            sin = start_dir[0] * direction[1] - start_dir[1] * direction[0]
+            poses.append((point[0], point[1] + QUOTA_PATROL_CLEARANCE, point[2],
+                          *turn_matrix(base_matrix, cos, sin, start_dir)))
+        return poses
 
     def _pursuit_of(self, handle, controller: int) -> int:
         """The pursuit a controller takes part in ([c + [[c+4]+0x10] + 0xC]), 0 when none."""
@@ -3548,6 +3628,19 @@ class RaceSetupTrace:
                 break
         if ground is None and self.quota_police_slots and now - self.quota_patrol_since < QUOTA_PATROL_WAIT / 2:
             return None                                   # the police driver is still dropping
+        if self.quota_patrol_spawns is None:
+            cop = None
+            for police in sorted(self.quota_police_slots):
+                _, body = self._human_actor(handle, world, police)
+                motion = self._body_motion(handle, body)
+                if motion is not None:
+                    cop = motion[0]
+                    break
+            spawns = self._quota_patrol_spawns(handle, base, cop, len(self.quota_patrol_targets)) if cop else []
+            self.quota_patrol_spawns = dict(zip(sorted(self.quota_patrol_targets), spawns))
+            self._quota_log({"probe": "lan_quota_patrol_spawns",
+                             "points": {str(k): [round(v, 1) for v in pose[:3]]
+                                        for k, pose in self.quota_patrol_spawns.items()}})
         for slot in pending:
             controller, point = self._controller_of(handle, world, slot)
             if not controller or point is None:
@@ -3556,9 +3649,11 @@ class RaceSetupTrace:
                 continue
             self.quota_patrols_placed.add(slot)
             self.patrol_seed_points[slot] = None          # the moving-patrol seed leaves it there
-            pose = self.quota_patrol_targets[slot]
-            if ground is not None:
-                pose = (pose[0], ground, *pose[2:])
+            pose = self.quota_patrol_spawns.get(slot)
+            if pose is None:
+                pose = self.quota_patrol_targets[slot]
+                if ground is not None:
+                    pose = (pose[0], ground, *pose[2:])
             return (PLACE_ROADBLOCK_CAR, controller, (1,), pose,
                     ("quota_patrol_start", slot, controller, tuple(round(v, 1) for v in pose[:3])))
         if now - self.quota_patrol_since >= QUOTA_PATROL_WAIT:
@@ -3743,7 +3838,7 @@ class RaceSetupTrace:
                 # +0x5C = 2, state 0; result 1 is the arrest, state 3), then the pursuit ends
                 # (VA 0x4AC6E0) and the radio says it (see "quota_escape_end").
                 return (SUSPECT_RESULT, entry, (SUSPECT_GOT_AWAY,), None,
-                        ("quota_escape", slot, entry, round(distance, 1)))
+                        ("quota_escape", slot, entry, (round(distance, 1), self._pursuer_voice(handle, base, entry))))
         return None
 
     @staticmethod
