@@ -28,7 +28,7 @@ The optional C# launcher expects a local `Python/python.exe` and the same game a
 
 ## Collect logs
 
-Each PC writes `lan-five-four-*.jsonl` and, when an exception is captured, a corresponding `*.crash.jsonl` in the checkout root. Keep both machines' logs for the same run and note which PC hosted. Share selected logs after reviewing their contents.
+Each PC writes `lan-five-four-*.jsonl` and, when an exception is captured, a corresponding `*.crash.jsonl` in the checkout's `logs\` folder. Keep both machines' logs for the same run and note which PC hosted. Share selected logs after reviewing their contents.
 
 - `grid_complete` and `lan_sync_active` confirm the grid and the active synchronization role.
 - `lan_pursuit_hazards_sent`, `lan_pursuit_hazards_received` and `lan_pursuit_replicas` show which patrol and hazard slots were sent, received and replicated.

@@ -7,7 +7,6 @@ Runs on any OS. The Windows APIs are stubbed, so nothing here touches a game pro
 import ctypes
 import sys
 import tempfile
-import struct
 import unittest
 from unittest import mock
 from pathlib import Path
@@ -1106,7 +1105,7 @@ class QuotaTick(unittest.TestCase):
     def test_ai_patrol_is_placed_before_it_hunts(self):
         self.end_setup()
         self.game.mem.put(STATE + 0x44, WORLD)
-        patrol, links = 0x1C10_0000, 0x1C40_0000
+        patrol = 0x1C10_0000
         self.game.mem.put(ACTORS[0] + tr.ACTOR_CONTROLLER, patrol)
         self.game.mem.put(patrol + 0x170, ACTORS[0])
         self.game.mem.put(patrol, BASE + tr.POLICE_CAR_VTABLE)

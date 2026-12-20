@@ -203,15 +203,12 @@ SUSPECT_REFS = (   # (code RVA of the 32-bit immediate, old VA, True for a loop 
 SUSPECT_LIMITS = (0x0AAB39, 0x0AAB79, 0x0AAC92)   # imm16 of `cmp ax, 2`
 PURSUIT_ESCAPED = 0x0AC6E0
 SUSPECT_STATE = 0x58
-SUSPECT_ESCAPED = 3
+SUSPECT_ARRESTED = 3
 SPEECH_EVENT = 0x124C40       # thiscall speech manager [game+0x54], 11 arguments
-SPEECH_PURSUER_CHANNEL = 0x1261F0   # thiscall speech, (entry): the chasing unit's channel, 0 for the player
 SPEECH_LOST_EVENT = 8         # VA 0x4A8A60: a racer got away: event 8 (far) or 9, police channel
 SPEECH_POLICE_CHANNEL = 0x44  # [speech+0x44], ninth argument 2; Be the Cop skips this call
-SPEECH_CAR_TABLE = 0x262338   # (car, radio description, ...) 12 bytes each, VA 0x4A8130
 SUSPECT_RESULT = 0x0A8C20   # thiscall entry, (result) ret 4: 1 arrested (state 3), 2 got away (state 0)
 SUSPECT_GOT_AWAY = 2
-QUOTA_ESCAPE_STUCK = 10.0
 QUOTA_LOSE_DISTANCE = 250.0
 QUOTA_LOSE_SECONDS = 5.0
 # Lost suspect, as in single player: VA 0x4A8C20(entry, 1) sets the result escaped (+0x58 = 3) and tells
@@ -954,7 +951,6 @@ class RaceSetupTrace:
         self.role_control = 0
         self.role_transmission = 0
         self.role_filling = False
-        self.role_choice = None
         self.role_chain = None
         self.hud_message_hidden = False
         self.role_chain_context = None
@@ -963,14 +959,11 @@ class RaceSetupTrace:
         self.quota_patrol_targets = {}
         self.quota_patrols_placed = set()
         self.quota_patrol_since = None
-        self.quota_escaping = {}
-        self.quota_escape_stuck = set()
         self.quota_siren_at = 0.0
         self.quota_grid_config = 0
         self.quota_grid_flags = []
         self.quota_grid_pass = 0
         self.quota_grid_world = 0
-        self.quota_police_starts = {}
         self.armed = {}
         self.native_lan_bot = native_lan_bot
         self.native_lan_traffic = native_lan_traffic
@@ -1860,9 +1853,10 @@ class RaceSetupTrace:
             client, = read_words(handle, state + 0x70, 1) or (0,)
             identity, = (read_words(handle, client + 0x178, 1) if client else None) or (0xFFFFFFFF,)
 
-            def validate_slot(slot):
+            def validate_guest_slot(slot):
                 return (slot != identity >> 16
                         and read_words(handle, config + 0xF8 + slot * 0x54, 3) == (1, 0, 0))
+            validate_slot = validate_guest_slot
 
         previous_stream = self.sync.stream
         seed_action = None
@@ -3303,7 +3297,6 @@ class RaceSetupTrace:
         self.quota_grid_config = config
         self.quota_grid_pass = 0
         self.quota_grid_world = 0
-        self.quota_police_starts = {}
         self._arm(handle, base, START_GRID_BUILD)
         if self.sync_settings and total > 1:
             # The host sends the speeders' poses; every PC holds the same rows in the same slots.
@@ -3741,17 +3734,8 @@ class RaceSetupTrace:
                 self.quota_far.pop(entry, None)
                 continue
             state_now, = read_words(handle, entry + SUSPECT_STATE, 1) or (0,)
-            if state_now == SUSPECT_ESCAPED:
-                # Already escaped: the game finishes it once the racer has reacted (VA 0x4A85C0).
-                started = self.quota_escaping.setdefault(entry, now)
-                if now - started >= QUOTA_ESCAPE_STUCK and entry not in self.quota_escape_stuck:
-                    self.quota_escape_stuck.add(entry)
-                    words = read_words(handle, entry, SUSPECT_ENTRY // 4) or ()
-                    self._quota_log({"probe": "lan_quota_escape_stuck", "slot": slot, "entry": hex(entry),
-                                     "words": [hex(w) for w in words]})
-                continue
-            self.quota_escaping.pop(entry, None)
-            self.quota_escape_stuck.discard(entry)
+            if state_now == SUSPECT_ARRESTED:
+                continue                    # being arrested (result 1): never "got away" as well
             since = self.quota_far.setdefault(entry, now)
             if now - since >= QUOTA_LOSE_SECONDS:
                 self.quota_far.pop(entry, None)
@@ -3761,17 +3745,6 @@ class RaceSetupTrace:
                 return (SUSPECT_RESULT, entry, (SUSPECT_GOT_AWAY,), None,
                         ("quota_escape", slot, entry, round(distance, 1)))
         return None
-
-    @staticmethod
-    def _speech_car(handle, base: int, car: int) -> int:
-        """VA 0x4A8130: the radio description of a car model, 0 when it has none."""
-        for index in range(64):
-            entry = read_words(handle, base + SPEECH_CAR_TABLE + 12 * index, 2)
-            if entry is None or entry[0] == 0xFFFFFFFF:
-                return 0
-            if entry[0] == car:
-                return entry[1]
-        return 0
 
     @staticmethod
     def _body_point(handle, body: int):
@@ -4505,7 +4478,6 @@ class RaceSetupTrace:
             _write_data(handle, context.esp, pack("<I", ROLE_POLICE))
         elif name == "role_select":
             if returned == "value":
-                self.role_choice = result
                 if result == ROLE_POLICE:
                     _write_data(handle, context.ebp - 0x50, pack("<I", PLAYER_POLICE_SKIN))
                 self._quota_log({"probe": "role_choice", "role": "police" if result == ROLE_POLICE else "racer",
@@ -5431,7 +5403,9 @@ def main() -> None:
     report = args.report
     if report is None:
         timestamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
-        report = game.parent.parent / f"lan-five-four-{timestamp}.jsonl"
+        logs = game.parent.parent / "logs"           # one folder for every session's log
+        logs.mkdir(exist_ok=True)
+        report = logs / f"lan-five-four-{timestamp}.jsonl"
     try:
         if game.name.casefold() != "hp2ramptest.exe" or sha256(game.read_bytes()).hexdigest() != BUILD_SHA256:
             raise ValueError("requires the identified PC 242 executable in an isolated test copy")

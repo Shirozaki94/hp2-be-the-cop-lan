@@ -10,3 +10,4 @@
 *.dmp
 *.lnk
 __pycache__/
+/logs/
