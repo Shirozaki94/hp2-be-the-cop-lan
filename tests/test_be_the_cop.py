@@ -937,7 +937,7 @@ class QuotaTick(unittest.TestCase):
         self.game.mem.put(cop, table)
         self.game.mem.put(table + 0xE4, BASE + tr.AI_REQUEST_PURSUIT)
         self.game.place(0, (0.0, 0.0, 0.0), (0.0, 0.0, 0.0))
-        self.game.place(1, (100.0, 0.0, 0.0), (30.0, 0.0, 0.0))
+        self.game.place(1, (60.0, 0.0, 0.0), (30.0, 0.0, 0.0))
         routine, native, args, _, completion = self.t._quota_hunt_action(None, BASE, WORLD)
         self.assertEqual((routine, native, args), (tr.AI_REQUEST_PURSUIT, cop, (racer, 0)))
         self.assertEqual(completion[0], "quota_ai_pursuit")
@@ -1011,10 +1011,10 @@ class QuotaTick(unittest.TestCase):
         self.game.mem.put(cop, table)
         self.game.mem.put(table + 0xE4, BASE + tr.AI_REQUEST_PURSUIT)
         self.game.place(0, (0.0, 0.0, 0.0), (0.0, 0.0, 0.0))
-        self.game.place(1, (100.0, 0.0, 0.0), (30.0, 0.0, 0.0))
+        self.game.place(1, (60.0, 0.0, 0.0), (30.0, 0.0, 0.0))
         writes = {}
         with mock.patch.object(type(self.t), "_free_racers",
-                                  lambda s, h, w: ([(1, racer, (100.0, 0.0, 0.0))], 2)), \
+                                  lambda s, h, w: ([(1, racer, (60.0, 0.0, 0.0))], 2)), \
                 mock.patch.object(tr, "_write_data", lambda h, a, data: writes.__setitem__(a, data)):
             action = self.t._quota_hunt_action(None, BASE, WORLD)
         # Two racers already chased: on four entries the patrol still takes a third.
@@ -1023,7 +1023,7 @@ class QuotaTick(unittest.TestCase):
         self.t.quota_hunt_at = 0.0
         self.t.suspect_entries = None                     # stock table: only while nobody is chased
         with mock.patch.object(type(self.t), "_free_racers",
-                               lambda s, h, w: ([(1, racer, (100.0, 0.0, 0.0))], 1)):
+                               lambda s, h, w: ([(1, racer, (60.0, 0.0, 0.0))], 1)):
             self.assertIsNone(self.t._quota_hunt_action(None, BASE, WORLD))
 
     def test_siren_starts_a_pursuit_on_the_nearest_racer(self):

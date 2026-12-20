@@ -242,7 +242,7 @@ SUPPORT_USED = 0x37C           # race record: calls made, per support type
 # QUOTA_MAX_PURSUITS racers chased at once: four once the suspect table is moved (two police
 # drivers and two AI patrols), two on the stock table, where the AI patrols leave room for the drivers.
 AI_REQUEST_PURSUIT = 0x0A9CD0
-QUOTA_AI_SIGHT = 150.0
+QUOTA_AI_SIGHT = 80.0           # metres: an idle AI patrol takes a racer this close (racers pass the police first)
 QUOTA_MAX_PURSUITS = 4
 QUOTA_STOCK_AI_PURSUITS = 1    # stock table: the AI patrols hunt only while no racer is chased
 QUOTA_AI_HUNT_SECONDS = 1.0
