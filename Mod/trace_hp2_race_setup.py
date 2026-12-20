@@ -317,6 +317,13 @@ COP_BUSTED_HUD = 0x077711
 COP_BUSTED_HUD_TEST = 0x077714
 COP_SIREN_KEY = 0x76  # F7
 COP_ARREST_KEY = 0x77  # F8
+# Catch-up for a police driver left behind: F6 (not while in a pursuit, once every
+# QUOTA_CATCH_UP_SECONDS) puts the car QUOTA_POLICE_LEAD ahead of the leading racer still racing,
+# turned along the road and QUOTA_CATCH_UP_LIFT above that racer (the spline has no road height),
+# at rest. The leader is the racer furthest along the racing line, laps counted.
+QUOTA_CATCH_UP_KEY = 0x75  # F6
+QUOTA_CATCH_UP_SECONDS = 10.0
+QUOTA_CATCH_UP_LIFT = 12.0
 COP_ARREST_DISTANCE = 15.0
 COP_ARREST_SPEED = 10.0
 COP_ARREST_STEPS = 180  # 3 seconds of game simulation
@@ -939,6 +946,9 @@ class RaceSetupTrace:
         self.quota_damage_at = None
         self.quota_damage_logged = 0
         self.quota_damage_done = set()
+        self.quota_laps = {}
+        self.quota_catch_up_held = False
+        self.quota_catch_up_at = float("-inf")
         self.role_call = None
         self.role_name = 0
         self.role_control = 0
@@ -3278,6 +3288,7 @@ class RaceSetupTrace:
         self.quota_damage_at = None
         self.quota_damage_logged = 0
         self.quota_damage_done = set()
+        self.quota_laps = {}
         # The host sends the AI patrol's pose and the others place their copy (physical patrols).
         self.police_rows = tuple(config + 0xF8 + s * 0x54 for s in sorted(police_slots))
         self.quota_speeder_slots = frozenset((*self.quota_speeder_humans,
@@ -3841,6 +3852,8 @@ class RaceSetupTrace:
         local = self._local_lan_slot(handle, state)
         if local in self.quota_speeder_humans:
             self._quota_damage_tick(handle, base, state, world, local, now)
+        if local in self.quota_police_slots:
+            self._quota_catch_up(handle, base, state, world, local, now)
         if local not in self.quota_police_slots:
             self.quota_hold = None
             return None
@@ -3893,6 +3906,63 @@ class RaceSetupTrace:
         if not all(isfinite(x) and abs(x) <= 100_000 for x in (*point, *speed)):
             return None
         return point, speed
+
+    def _quota_catch_up(self, handle, base: int, state: int, world: int, local: int, now: float) -> None:
+        """F6: the police driver jumps QUOTA_POLICE_LEAD ahead of the leading racer."""
+        foreground_pid = W.DWORD()
+        window = get_foreground_window()
+        if window:
+            get_window_pid(window, C.byref(foreground_pid))
+        held = foreground_pid.value == self.game_pid and bool(get_key_state(QUOTA_CATCH_UP_KEY) & 0x8000)
+        pressed, self.quota_catch_up_held = held and not self.quota_catch_up_held, held
+        if not pressed:
+            return
+        if now - self.quota_catch_up_at < QUOTA_CATCH_UP_SECONDS:
+            self._quota_log({"probe": "lan_quota_catch_up", "status": "wait",
+                             "seconds": round(QUOTA_CATCH_UP_SECONDS - (now - self.quota_catch_up_at), 1)})
+            return
+        controller, _ = self._controller_of(handle, world, local)
+        if controller and self._pursuit_of(handle, controller):
+            self._quota_log({"probe": "lan_quota_catch_up", "status": "in pursuit"})
+            return
+        nodes = self._spline_nodes(handle, base)
+        if len(nodes) < 2:
+            return
+        n = len(nodes)
+        racers = {}
+        for slot in sorted(self.quota_speeder_slots):
+            if slot in self.quota_finished or slot in self.quota_busted:
+                continue
+            _, record = self._race_record(handle, base, state, slot)
+            if self._cop_slot_state(handle, record) != "racing":
+                continue
+            _, body = self._human_actor(handle, world, slot)
+            motion = self._body_motion(handle, body)
+            if motion is None:
+                continue
+            point, _ = motion
+            node = min(range(n), key=lambda i: (nodes[i][0] - point[0]) ** 2 + (nodes[i][2] - point[2]) ** 2)
+            racers[slot] = (self.quota_laps.get(slot, 0) * n + node, point, body)
+        if not racers:
+            self._quota_log({"probe": "lan_quota_catch_up", "status": "no racer"})
+            return
+        leader = max(racers, key=lambda slot: racers[slot][0])
+        _, point, leader_body = racers[leader]
+        plan = plan_police_starts(nodes, {leader: point}, 1, QUOTA_POLICE_LEAD, QUOTA_POLICE_GAP)
+        rotation = read_words(handle, leader_body + 0x2B4, 9)
+        _, cop_body = self._human_actor(handle, world, local)
+        if plan is None or rotation is None or not cop_body:
+            return
+        (_, [(target, turn)]) = plan
+        matrix = turn_matrix(unpack("<9f", pack("<9I", *rotation)), *turn)
+        pose = (target[0], point[1] + QUOTA_CATCH_UP_LIFT, target[2], *matrix)
+        inverse = (*matrix[0::3], *matrix[1::3], *matrix[2::3])
+        _write_data(handle, cop_body + 0x2A8, pack("<12f", *pose))
+        _write_data(handle, cop_body + 0x48, pack("<9f", *inverse))
+        _write_data(handle, cop_body + BODY_VELOCITY, pack("<3f", 0.0, 0.0, 0.0))
+        self.quota_catch_up_at = now
+        self._quota_log({"probe": "lan_quota_catch_up", "status": "moved", "leader": leader,
+                         "position": [round(v, 1) for v in pose[:3]]})
 
     def _quota_damage_tick(self, handle, base: int, state: int, world: int, local: int, now: float) -> None:
         """Damage from police contact on this PC's human racer; a bust at 100 %."""
@@ -4735,6 +4805,8 @@ class RaceSetupTrace:
                     self.quota_cuffo_armed = False
             if name == "quota_lap" and self.quota_race:
                 quota_lap = read_words(handle, context.esp + 4, 2)
+                if quota_lap:
+                    self.quota_laps[quota_lap[0]] = quota_lap[1]
                 if quota_lap and quota_lap[0] in self.quota_speeder_slots:
                     context.eip = base + LAN_LAP_CALLBACK   # count the speeder's lap and finish
                     if self._quota_lap_finishes(handle, base, quota_lap[1]):

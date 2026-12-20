@@ -62,6 +62,9 @@ class Memory:
     def put_floats(self, address, *values):
         self.put(address, *unpack(f"<{len(values)}I", pack(f"<{len(values)}f", *values)))
 
+    def read_floats(self, address, count):
+        return unpack(f"<{count}f", pack(f"<{count}I", *self.read_words(None, address, count)))
+
     def read_words(self, handle, address, count):
         if not address:
             return None
@@ -794,6 +797,28 @@ class QuotaTick(unittest.TestCase):
         self.host.close()
         self.guest.close()
         self.dir.cleanup()
+
+    def test_f6_puts_a_police_driver_ahead_of_the_leader(self):
+        nodes = [(10.0 * i, 0.0, 0.0) for i in range(-80, 80)]
+        self.game.place(0, (-400.0, 0.0, 0.0), (0.0, 0.0, 0.0))            # the police driver, far behind
+        self.game.place(1, (50.0, 3.0, 0.0), (30.0, 0.0, 0.0))             # the leading racer
+        self.game.mem.put_floats(BODIES[1] + 0x2B4, 1, 0, 0, 0, 1, 0, 0, 0, 1)
+        self.t.quota_speeder_slots = frozenset({1})
+        self.game.keys.add(tr.QUOTA_CATCH_UP_KEY)
+        with mock.patch.object(type(self.t), "_spline_nodes", lambda s, h, b: nodes), \
+                mock.patch.object(type(self.t), "_controller_of", lambda s, h, w, slot: (0, None)):
+            self.t._quota_catch_up(None, BASE, STATE, WORLD, 0, 100.0)
+            position = self.game.mem.read_floats(BODIES[0] + 0x2A8, 3)
+            self.assertAlmostEqual(position[0], 350.0, places=3)           # 300 m ahead of the leader
+            self.assertAlmostEqual(position[1], 3.0 + tr.QUOTA_CATCH_UP_LIFT, places=3)
+            # Held down: no second jump; pressed again too soon: refused.
+            self.game.place(0, (-400.0, 0.0, 0.0), (0.0, 0.0, 0.0))
+            self.t._quota_catch_up(None, BASE, STATE, WORLD, 0, 101.0)
+            self.game.keys.discard(tr.QUOTA_CATCH_UP_KEY)
+            self.t._quota_catch_up(None, BASE, STATE, WORLD, 0, 102.0)
+            self.game.keys.add(tr.QUOTA_CATCH_UP_KEY)
+            self.t._quota_catch_up(None, BASE, STATE, WORLD, 0, 103.0)
+            self.assertAlmostEqual(self.game.mem.read_floats(BODIES[0] + 0x2A8, 1)[0], -400.0, places=3)
 
     def damage(self, now):
         self.t._quota_damage_tick(None, BASE, STATE, WORLD, 1, now)

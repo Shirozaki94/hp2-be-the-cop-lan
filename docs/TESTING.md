@@ -98,3 +98,5 @@ The log should contain `lan_race_type_menu` when the list is built and `race_fac
 2. In the Choose Car dialog, check the new "Cop vs. Perp" toggle under Transmission: Racer or Police. Log: `role_toggle` with a non-zero control.
 3. Pick Police and a car, then Choose Car. Log: `role_choice` police. In the race the roster entry lists you as `police`.
 4. Pick Racer: you race against the AI police (and a friend who picked Police). Let a police car hit or box you in: `lan_quota_damage` rises; at 100 % `lan_quota_damage_bust` and you are out of the race.
+
+- Police catch-up: fall behind the racers and press F6 (not in a pursuit): you land about 300 m ahead of the leading racer. Again within 10 s: refused (`lan_quota_catch_up` status `wait`).
