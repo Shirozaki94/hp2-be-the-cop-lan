@@ -1091,7 +1091,9 @@ class QuotaTick(unittest.TestCase):
         self.t.quota_patrol_targets = {0: target}
         self.assertIsNone(self.t._quota_hunt_action(None, BASE, WORLD))       # not placed yet
         routine, native, args, pose, completion = self.t._quota_patrol_place_action(None, BASE, WORLD)
-        self.assertEqual((routine, native, args, pose), (tr.PLACE_ROADBLOCK_CAR, patrol, (1,), target))
+        self.assertEqual((routine, native, args), (tr.PLACE_ROADBLOCK_CAR, patrol, (1,)))
+        # On the road: the landed police driver's height (slot 0 at y = 0), not 25 m above it.
+        self.assertEqual(pose, (400.0, tr.QUOTA_PATROL_CLEARANCE, *target[2:]))
         self.assertEqual(completion[:2], ("quota_patrol_start", 0))
         self.assertIsNone(self.t.patrol_seed_points[0])                     # the seed leaves it there
         self.assertIsNone(self.t._quota_patrol_place_action(None, BASE, WORLD))  # once

@@ -279,6 +279,7 @@ QUOTA_POLICE_GAP = 25.0
 # (VA 0x4A6380, position and rotation arrays) when the race runs. The hunt waits for it.
 QUOTA_PATROL_LEAD = 50.0
 QUOTA_PATROL_WAIT = 5.0
+QUOTA_PATROL_CLEARANCE = 0.5   # metres above the police driver's height
 QUOTA_POLICE_DROP = 25.0
 QUOTA_END_SECONDS = 4
 QUOTA_SPEEDERS = ((40, 17), (37, 17), (9, 21), (11, 21), (10, 9), (39, 9))  # single player: (AI profile, car)
@@ -3532,6 +3533,17 @@ class RaceSetupTrace:
         now = monotonic()
         if self.quota_patrol_since is None:
             self.quota_patrol_since = now
+        # Road height: the spline has none, so a patrol would drop from above the racers. A police
+        # driver who has landed (vertical speed under 1 m/s) is 50 m away on the same road.
+        ground = None
+        for police in sorted(self.quota_police_slots):
+            _, body = self._human_actor(handle, world, police)
+            motion = self._body_motion(handle, body)
+            if motion is not None and abs(motion[1][1]) < 1.0:
+                ground = motion[0][1] + QUOTA_PATROL_CLEARANCE
+                break
+        if ground is None and self.quota_police_slots and now - self.quota_patrol_since < QUOTA_PATROL_WAIT / 2:
+            return None                                   # the police driver is still dropping
         for slot in pending:
             controller, point = self._controller_of(handle, world, slot)
             if not controller or point is None:
@@ -3541,6 +3553,8 @@ class RaceSetupTrace:
             self.quota_patrols_placed.add(slot)
             self.patrol_seed_points[slot] = None          # the moving-patrol seed leaves it there
             pose = self.quota_patrol_targets[slot]
+            if ground is not None:
+                pose = (pose[0], ground, *pose[2:])
             return (PLACE_ROADBLOCK_CAR, controller, (1,), pose,
                     ("quota_patrol_start", slot, controller, tuple(round(v, 1) for v in pose[:3])))
         if now - self.quota_patrol_since >= QUOTA_PATROL_WAIT:
