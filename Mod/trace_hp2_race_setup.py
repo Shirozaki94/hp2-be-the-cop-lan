@@ -145,6 +145,7 @@ CHOOSECAR_NOTIFY = 0x0DF740
 # LAN Be the Cop race that is "Busted!" behind the Choose Car dialog of the Setup Phase. Until the
 # race runs (network phase 5) the mod hides the line (style GS_HIDE) and skips the handler.
 HUD_MESSAGE_EVENT = 0x076E60
+HUD_MESSAGE_NEXT = 0x076E61     # mov ebp, esp: re-arms the entry once the handler runs
 CHOOSECAR_NOTIFY_NEXT = 0x0DF741
 ROLE_CHAIN_RETURN = 0x0DF3F3
 DIALOG_CAR_LIST = 0x134
@@ -495,6 +496,7 @@ VEHICLE_PROBES = {
     CHOOSECAR_SELECT: (b"\xb8", "role_select"),
     CHOOSECAR_NOTIFY: (b"\x55", "role_notify"),
     HUD_MESSAGE_EVENT: (b"\x55", "hud_message_setup"),
+    HUD_MESSAGE_NEXT: (b"\x8b", "hud_message_rearm"),
     CHOOSECAR_NOTIFY_NEXT: (b"\x8b", "role_notify_rearm"),
     ROLE_CHAIN_RETURN: (b"\x89", "role_chain_return"),
     CHOOSECAR_SELECT_NEXT: (b"\x89", "role_select_rearm"),
@@ -4249,13 +4251,19 @@ class RaceSetupTrace:
                 _write_data(handle, control + GUI_STYLE, pack("<I", style & ~GS_HIDE))
             self.hud_message_hidden = False
             return context
-        self._arm(handle, base, HUD_MESSAGE_EVENT)
         if event != 0x15 or not control:
+            # Let the handler run; re-arm its entry from the next instruction (arming the entry
+            # here would trap the same instruction again at once).
+            self._arm(handle, base, HUD_MESSAGE_NEXT)
             return context
         if not style & GS_HIDE:
             _write_data(handle, control + GUI_STYLE, pack("<I", style | GS_HIDE))
         self.hud_message_hidden = True
         returned, = read_words(handle, context.esp, 1) or (0,)
+        if not returned:
+            self._arm(handle, base, HUD_MESSAGE_NEXT)
+            return context
+        self._arm(handle, base, HUD_MESSAGE_EVENT)      # the handler is skipped: eip leaves the entry
         if returned:
             context.eax = 0
             context.esp += 4
@@ -4662,6 +4670,8 @@ class RaceSetupTrace:
                 context = self._role_dialog(handle, base, name, event.tid, context)
             if name == "hud_message_setup":
                 context = self._hud_message_setup(handle, base, context)
+            elif name == "hud_message_rearm":
+                self._arm(handle, base, HUD_MESSAGE_EVENT)
             quota_lap = None
             if name == "quota_start_grid" and self.quota_race and self.quota_grid_config and self.quota_grid_pass == 0:
                 # A normal race start for the racers: hide the human police flags from the builder.

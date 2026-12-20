@@ -1208,6 +1208,13 @@ class QuotaTick(unittest.TestCase):
         skipped = self.t._hud_message_setup(None, BASE, context)
         self.assertEqual((skipped.eip, skipped.esp), (caller, stack + 4))     # handler skipped
         self.assertEqual(self.game.mem.read_words(None, control + tr.GUI_STYLE, 1), (0x202,))
+        armed = []
+        self.t._arm = lambda h, b, offset: armed.append(offset)
+        self.game.mem.put(stack, caller, control, 0x12)                      # another event
+        context.esp, context.eip = stack, BASE + tr.HUD_MESSAGE_EVENT
+        other = self.t._hud_message_setup(None, BASE, context)
+        self.assertEqual(other.eip, BASE + tr.HUD_MESSAGE_EVENT)             # the handler runs
+        self.assertEqual(armed, [tr.HUD_MESSAGE_NEXT])                       # never the entry it stands on
         self.game.mem.put(0x1B00_0000 + 8, 5)                               # the race runs
         context.esp, context.eip = stack, BASE + tr.HUD_MESSAGE_EVENT
         running = self.t._hud_message_setup(None, BASE, context)
