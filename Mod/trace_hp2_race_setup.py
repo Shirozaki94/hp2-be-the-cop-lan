@@ -1,6 +1,7 @@
 """Capture the race setup of a private HP2 PC 242 test session."""
 
 import argparse
+import atexit
 from collections import deque
 import ctypes as C
 from ctypes import wintypes as W
@@ -11,6 +12,8 @@ from math import cos, dist, isfinite, sin, sqrt, tau
 from pathlib import Path, PureWindowsPath
 from random import Random
 from struct import error as StructError, pack, pack_into, unpack, unpack_from
+from queue import Queue
+from threading import Thread
 from time import perf_counter as monotonic  # monotonic() moves in steps of 15.6 ms on Windows: half a metre at speed
 from zlib import crc32
 
@@ -1274,13 +1277,67 @@ def turn_matrix(m, cos: float, sin: float, heading):
     return tuple(out[c][r] for r in range(3) for c in range(3))
 
 
+class LogWriter:
+    """The session's log, written by a thread of its own.
+
+    Opening the file for every line cost the stopped game 4 to 8 ms each time, more as the file grew, and one
+    radio message writes up to ten lines at once.
+    """
+
+    def __init__(self, path: Path):
+        self.path = path
+        self.lines = Queue()
+        self.thread = None
+
+    def open(self, *_, **__):
+        return self
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        return False
+
+    def write(self, text: str) -> None:
+        if self.thread is None:
+            self.thread = Thread(target=self._run, name="log", daemon=True)
+            self.thread.start()
+            atexit.register(self.close)
+        self.lines.put(text)
+
+    def _run(self) -> None:
+        with self.path.open("a", encoding="utf-8") as file:
+            while (text := self.lines.get()) is not None:
+                file.write(text)
+                if self.lines.empty():
+                    file.flush()
+
+    def close(self) -> None:
+        """Write what is left."""
+        thread, self.thread = self.thread, None
+        if thread is not None:
+            self.lines.put(None)
+            thread.join(5)
+
+
+def read_through(paths) -> None:
+    """Read files once, so that the system has them in memory when the game wants a piece in the middle of a race."""
+    for path in paths:
+        try:
+            with path.open("rb") as file:
+                while file.read(1 << 20):
+                    pass
+        except OSError:
+            continue
+
+
 class RaceSetupTrace:
     def __init__(self, report: Path, native_lan_bot: bool = False,
                  native_lan_traffic: bool = False, native_lan_police: bool = False,
                  lan_setup_10s: bool = False, sync_settings: tuple[str, bytes] | None = None,
                  game_dir: Path | None = None, shared_police: bool = False,
                  lan_be_the_cop: bool = False, lan_be_the_cop_menu: bool = False):
-        self.report = report
+        self.report = LogWriter(report)
         self.lan_be_the_cop_menu = lan_be_the_cop_menu
         self.race_type_injecting = False
         self.ground_page = 0
@@ -1422,6 +1479,7 @@ class RaceSetupTrace:
         self.projectile_shakes = deque(maxlen=8)
         self.radio_queue = deque(maxlen=32)
         self.radio_archives = {}
+        self.radio_clips = {}
         self.radio_pending = None
         self.radio_holds = {}
         self.tire_state = {}
@@ -3008,6 +3066,9 @@ class RaceSetupTrace:
         if not language.isascii() or not language.isalpha():
             return
         archive = self.game_dir / "audio" / "speech" / language / path.name
+        known = self.radio_clips.get((archive, start, offset))
+        if known is not None:
+            return known
         try:
             with archive.open("rb") as file:
                 if archive not in self.radio_archives:
@@ -3039,7 +3100,9 @@ class RaceSetupTrace:
                 file.seek(start + offset)
                 sample = file.read(min(1024, size - offset))
                 if len(sample) >= 8 and sample[:4] == b"SCHl":
-                    return crc32(language.encode("ascii") + b"/" + name + sample)
+                    clip = crc32(language.encode("ascii") + b"/" + name + sample)
+                    self.radio_clips[archive, start, offset] = clip
+                    return clip
         except OSError:
             return
 
@@ -5912,6 +5975,10 @@ class RaceSetupTrace:
             return
         if event.code == CREATE_PROCESS:
             self.game_pid = event.pid
+            if self.game_dir is not None and self.sync_settings:
+                speech = [path for path in (self.game_dir / "audio" / "speech").glob("*/*")
+                          if path.name.casefold() in POLICE_ARCHIVES]
+                Thread(target=read_through, args=(speech,), name="speech", daemon=True).start()
             for offset in PROBES:
                 self._arm(handle, base, offset)
             if self.lan_setup_10s:

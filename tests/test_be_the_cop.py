@@ -44,6 +44,7 @@ if not hasattr(ctypes, "WinDLL"):
 import lan_vehicle_sync as lvs  # noqa: E402
 import trace_hp2_race_setup as tr  # noqa: E402
 import capture_hp2_crash as crash  # noqa: E402
+SessionLog, tr.LogWriter = tr.LogWriter, lambda path: path     # the other tests read the log at once
 import log_transfer  # noqa: E402
 
 KEY = bytes(range(32))
@@ -835,6 +836,20 @@ class PageCache(unittest.TestCase):
                 crash.memory.stop()
             game[0x1100] = 1
             self.assertEqual(crash.read_words(1, 0x11100, 1), (1,))          # the game ran on
+
+
+class Log(unittest.TestCase):
+    def test_lines_are_written_in_order_without_waiting(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "log.jsonl"
+            path.write_text("first\n")
+            log = SessionLog(path)
+            log.close()                                    # nothing written yet
+            for number in range(500):
+                with log.open("a", encoding="utf-8") as file:
+                    file.write(f"{number}\n")
+            log.close()
+            self.assertEqual(path.read_text().split(), ["first", *map(str, range(500))])
 
 
 class LogTransfer(unittest.TestCase):

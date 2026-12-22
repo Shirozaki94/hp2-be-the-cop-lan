@@ -172,6 +172,10 @@ On the first measured race the mod held the game for 10 ms of every 16.7 ms fram
 - The breakpoints met in every frame (VA 0x4DBEBB, 0x4D021C) stay in place: `_step_over` does the instruction below them itself (`movsx eax, word [ebx+0x17C]`, `test bl, bl`). Before, each cost a second stop to set it again.
 - `_quota_slow_tick` runs twenty times a second; only damage, arrests and keys are looked at in every frame.
 - A radio line sends its event alone, not a whole extra tick.
+- The log is written by a thread of its own (`LogWriter`). Opening the file for every line cost 4 to 8 ms, more as it grew, and a radio message writes up to ten lines at once: the longest frames, 50 to 115 ms, were that.
+- The police speech archives are read through once when the game starts, and a clip is identified only once.
+
+Measured on the host after the first four: 16 to 25 % of the time instead of 60 to 75 %.
 
 `lan_frame_cost` also gives `mod_in_longest` (what the mod did in the longest frame), `tick_parts` (ms a second for each part of the tick) and `pages_per_frame`.
 
