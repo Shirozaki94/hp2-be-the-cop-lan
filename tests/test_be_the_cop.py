@@ -652,18 +652,18 @@ class NativeBeTheCopRoster(unittest.TestCase):
         self.assertEqual([(c[0], c[2], c[3], c[5]) for c in cops], [(0, 1, 0, 10), (0, 1, 0, 11)])
         backups = [self.row(g, s) for s in (3, 4, 5)]          # one for the driver, one per AI cop
         self.assertEqual([(r[2], r[3], r[5]) for r in backups], [(1, 0, 9), (1, 0, 1), (1, 0, 0)])
-        reserves = [self.row(g, s) for s in range(6, 10)]
-        self.assertEqual([(r[2], r[3], r[5]) for r in reserves], [(1, 1, grid) for grid in (12, 13, 14, 15)])
-        self.assertEqual(len({self.row(g, s)[5] for s in range(16)}), 16)
+        reserves = [self.row(g, s) for s in range(6, 8)]       # one roadblock at a time: two cars
+        self.assertEqual([(r[2], r[3], r[5]) for r in reserves], [(1, 1, 12), (1, 1, 13)])
+        self.assertEqual(len({self.row(g, s)[5] for s in range(14)}), 14)
         self.assertEqual(t.quota_ai_police, frozenset({1, 2}))  # the backups never hunt on their own
         for r in (*cops, *backups, *reserves):
             self.assertIn(r[15], tr.POLICE_BY_CLASS[3])
-        speeders = [self.row(g, s) for s in range(10, 16)]
+        speeders = [self.row(g, s) for s in range(8, 14)]
         self.assertEqual([r[13] for r in speeders], [tr.QUOTA_RACER_PROFILE] * 6)   # stock racers
         self.assertTrue(all(r[2] == 0 and tr.CAR_CLASSES[r[15]] == 3 for r in speeders))
         self.assertEqual(len({r[15] for r in speeders}), 6)   # six different class-3 racers
         counts = g.mem.read_words(None, self.CONFIG + 0xA8, 4)
-        self.assertEqual(counts, (16, 9, 1, 6))
+        self.assertEqual(counts, (14, 7, 1, 6))
         self.assertEqual(g.mem.read_words(None, self.CONFIG + 0xE8, 1), (1,))
         self.assertEqual(g.mem.read_words(None, self.CONFIG + tr.QUOTA_CLASS_OPTION, 1), (40,))  # kept
         support = BASE + tr.POLICE_SUPPORT_COUNTS
@@ -673,7 +673,7 @@ class NativeBeTheCopRoster(unittest.TestCase):
         self.assertEqual([g.mem.read_words(None, copy + 4 * k, 1)[0] for k in (3, 7, 8)], [10, 10, 10])
         self.assertEqual(self.row(g, 16), (0,) * 21)
         # Speeders are registered for the native AI branch redirect.
-        self.assertEqual(t.bot_rows, tuple(self.CONFIG + 0xF8 + s * 0x54 for s in range(10, 16)))
+        self.assertEqual(t.bot_rows, tuple(self.CONFIG + 0xF8 + s * 0x54 for s in range(8, 14)))
 
     def test_without_class_police_drive_diablo_or_murcielago(self):
         for setting in (43, 44, 0):            # kRandomClass, kClassSame, unset
@@ -683,14 +683,14 @@ class NativeBeTheCopRoster(unittest.TestCase):
             self.assertIsNone(result["class"])
             self.assertIn(self.row(g, 0)[15], (8, 16))
             self.assertEqual(tr.quota_human_cops([self.row(g, 0)]), (0,))   # still police in the next race
-            self.assertTrue(all(tr.CAR_CLASSES[self.row(g, s)[15]] == 2 for s in range(10, 16)))
+            self.assertTrue(all(tr.CAR_CLASSES[self.row(g, s)[15]] == 2 for s in range(8, 14)))
 
     def test_class_without_police_model(self):
         g = Game(0)
         self.lan_race(g, class_setting=38)     # class 1
         _, result = self.build(g)
         self.assertIn(self.row(g, 0)[15], (8, 16))
-        self.assertTrue(all(tr.CAR_CLASSES[self.row(g, s)[15]] == 1 for s in range(10, 16)))
+        self.assertTrue(all(tr.CAR_CLASSES[self.row(g, s)[15]] == 1 for s in range(8, 14)))
 
     def test_patrol_start_waits_for_race_and_stops_after(self):
         g = Game(0)
@@ -705,7 +705,7 @@ class NativeBeTheCopRoster(unittest.TestCase):
             t._arm = lambda *a: None
             t._setup_lan_quota(None, BASE, self.CONFIG)
             self.assertEqual(t.quota_patrol_slots, {1, 2})
-            self.assertEqual(t.quota_racer_slots, (0, 10, 11, 12, 13, 14, 15))
+            self.assertEqual(t.quota_racer_slots, (0, 8, 9, 10, 11, 12, 13))
             self.assertIsNone(t._quota_patrol_action(None, BASE))
             self.assertEqual(t.quota_patrol_slots, {1, 2})
             for slot in (1, 2):
@@ -808,9 +808,10 @@ class NativeBeTheCopRoster(unittest.TestCase):
                 t, _ = self.build(g, sync_settings=("127.0.0.1", KEY))
             self.assertEqual(units, [(6, own, 4, 5, 2, channel)])
             # Rows 2 and 3 are the AI cops, 4 and 5 the drivers' backups, 6 and 7 theirs, 8 and 9 for roadblocks.
-            mine = t.quota_host_units if hosting else set(range(2, 10)) - t.quota_host_units
+            mine = (t.quota_host_units if hosting else set(range(2, 10)) - t.quota_host_units) - t.quota_roadblock_slots
             ai_cop = 2 if hosting else 3
-            self.assertEqual(mine, {ai_cop, 2 + own, ai_cop + 4, ai_cop + 6})
+            self.assertEqual(mine, {ai_cop, 2 + own, ai_cop + 4})
+            self.assertEqual(t.quota_roadblock_slots, {8, 9})
 
     def test_line_up_for_any_mix_of_players(self):
         for humans in range(1, 7):
@@ -834,7 +835,7 @@ class NativeBeTheCopRoster(unittest.TestCase):
                     self.assertLessEqual(total, 16)
                     self.assertEqual(len(t.quota_speeder_slots), 6, (humans, cops))        # racers, human or AI
                     self.assertEqual(len(t.quota_all_police), cops + 2 + cops + 2 + reserves)
-                    self.assertEqual(reserves, 2 if cops == 2 else 4)
+                    self.assertEqual(reserves, 2)
                     self.assertEqual(t.quota_roadblock_slots, {s for s in range(humans, total) if rows[s][3]})
                     self.assertEqual(len({r[5] for r in rows}), total)                     # a grid place each
                     self.assertEqual(units[0][2:4], (2 + cops, 3 + cops))
@@ -1891,7 +1892,7 @@ class QuotaTick(unittest.TestCase):
     def test_ai_cop_calls_its_own_support(self):
         self.end_setup()
         controller, entry, game, speech = 0x1D00_0000, 0x1D10_0000, 0x1D20_0000, 0x1D30_0000
-        manager, cars, helis = BASE + tr.POLICE_MANAGER_OBJECT, [0x1D40_0000 + i * 0x1000 for i in range(4)], \
+        manager, cars, helis = BASE + tr.POLICE_MANAGER_OBJECT, [0x1D40_0000 + i * 0x1000 for i in range(2)], \
             [0x1D50_0000, 0x1D51_0000]
         put = self.game.mem.put
         put(entry, *([0] * (tr.SUSPECT_ENTRY // 4)))
@@ -1901,7 +1902,7 @@ class QuotaTick(unittest.TestCase):
         put(entry + tr.SUSPECT_STATE, 2)
         put(entry + 0x60, 0xFFFFFFFF)
         put(controller + tr.COP_PATROL_INDEX, 0)
-        put(manager + 0x50, 4 << 16 | 5)
+        put(manager + 0x50, 2 << 16 | 5)
         put(manager + 0x20, *cars)
         for car in cars:
             put(car + 0x23C, 0)
@@ -1934,6 +1935,7 @@ class QuotaTick(unittest.TestCase):
             now[0] = 122.0
             routine, this, args, _, _ = call()
             self.assertEqual((routine, this, args), (tr.PURSUIT_ROADBLOCK, manager, (entry,)))
+            self.assertEqual(self.game.mem.read_words(None, entry + 0x10, 1), (2,))     # two cars and a strip
             self.t._quota_ai_called(None, BASE, 1, entry, "roadblock", controller)
             now[0] = 131.0
             put(BASE + tr.HELICOPTER_POOL, helis[0], 0, 1)    # one on the track, and somebody has it
@@ -1958,6 +1960,81 @@ class QuotaTick(unittest.TestCase):
                 self.assertIsNone(expire())
                 self.assertEqual(self.t.quota_helicopter_held, {})
         self.assertIn("lan_quota_backup_place", self.t.report.read_text())
+
+    def test_one_roadblock_goes_after_a_minute(self):
+        self.end_setup()
+        put, table, entry, pending = self.game.mem.put, 0x1E90_0000, 0x1E91_0000, 0x1E92_0000
+        put(BASE + tr.POLICE_MANAGER + 0x80, 3, table)
+        put(table + 0x40 + 0x20, 2, 0, 0, 0x1D60_0000)
+        put(entry, *([0] * (tr.SUSPECT_ENTRY // 4)))
+        put(entry + tr.SUSPECT_STATE, 2)
+        put(entry + 0x40, 7)
+        put(entry + 0x60, 1)
+        self.t.quota_roadblock_slots = frozenset({8, 9})
+        self.t.quota_speeder_slots = frozenset({1})
+        places, now = {8: (0.0, 0, 0), 9: (5.0, 0, 0), 1: (900.0, 0, 0)}, [100.0]
+        with mock.patch.object(tr, "monotonic", lambda: now[0]), \
+                mock.patch.object(type(self.t), "_suspect_entries", lambda *a: (entry,)), \
+                mock.patch.object(type(self.t), "_pursuer_voice", lambda *a: 0), \
+                mock.patch.object(type(self.t), "_controller_of", lambda s, h, w, slot: (pending, places.get(slot))):
+            leave = lambda: self.t._quota_roadblock_action(None, BASE, WORLD)
+            self.assertIsNone(leave())
+            now[0] += tr.QUOTA_ROADBLOCK_SECONDS - 1
+            self.assertIsNone(leave())
+            now[0] += 1
+            places[1] = (100.0, 0, 0)                  # not under the nose of a racer that is about to reach it
+            self.assertIsNone(leave())
+            now[0] = 100.0 + tr.QUOTA_ROADBLOCK_MOST
+            self.assertEqual(leave()[:3], (tr.ROADBLOCK_REMOVE, table + 0x40, ()))
+            places[1] = (900.0, 0, 0)
+            now[0] = 100.0 + tr.QUOTA_ROADBLOCK_SECONDS
+            self.assertEqual(leave()[4], ("quota_roadblock_leave", 0, entry, None))
+            put(entry + 0x60, 0xFFFFFFFF)
+            self.assertIsNone(leave())
+            self.assertEqual(self.t.quota_roadblock_held, {})
+            self.t.quota_local_police = 0              # the driver's call is built a moment later
+            put(pending + tr.ROADBLOCK_PENDING, 1234)
+            self.assertTrue(self.t._driver_calls_roadblock(None, WORLD))
+            put(pending + tr.ROADBLOCK_PENDING, 0)
+            self.assertFalse(self.t._driver_calls_roadblock(None, WORLD))
+        report = self.t.report.read_text()
+        self.assertIn('"status": "taken", "cars": 2, "strip": true', report)
+        self.assertIn('"status": "left"', report)
+
+    def test_the_roadblock_cars_go_to_the_pc_that_calls(self):
+        put, units = self.game.mem.put, {8: 0x1E93_0000, 9: 0x1E94_0000}
+        for unit in units.values():
+            put(unit + 0x23C, 0)
+        cars, pose = frozenset({8, 9}), (0.0,) * 12
+        there = [(3, tr.POLICE, 1, pose), (8, tr.ROADBLOCK_POLICE, 1, pose), (9, tr.ROADBLOCK_POLICE, 1, pose)]
+        for hosting in (True, False):
+            self.t.quota_race, self.t.quota_roadblock_slots = True, cars
+            self.t.local_patrol_slots, self.t.remote_patrols = {2, 4} | (cars if hosting else set()), {}
+            buffer = lvs.PoseBuffer()
+            self.t.sync = mock.Mock(hosting=hosting, guest_pursuit_buffer=buffer, pose_buffer=buffer)
+            share = lambda now: self.t._share_roadblock(None, units, now) or cars <= self.t.local_patrol_slots
+            self.assertTrue(share(1.0))                         # nobody has one: both may call
+            buffer.push(2.0, 2.0, there, 1)
+            self.assertFalse(share(2.1))                        # the other PC's stands on the road
+            self.assertEqual(self.t.local_patrol_slots, {2, 4})
+            self.t.remote_patrols = {8: units[8]}
+            self.assertFalse(share(9.0))                        # connection lost, its copy still stands here
+            self.t.remote_patrols = {}
+            self.assertTrue(share(9.0))
+            put(units[8] + 0x23C, 3)                            # called here
+            self.assertTrue(share(9.1))
+            self.assertFalse(self.t.quota_roadblock_yield)
+            buffer.push(9.2, 9.2, there, 1)                     # and there in the same moment: the host's stays
+            self.assertEqual(share(9.2), hosting)
+            self.assertEqual(self.t.quota_roadblock_yield, not hosting)
+            if not hosting:
+                with mock.patch.object(type(self.t), "_controller_of", lambda s, h, w, slot: (units[slot], None)), \
+                        mock.patch.object(type(self.t), "_suspect_entries", lambda *a: ()):
+                    self.assertIsNone(self.t._quota_roadblock_action(None, BASE, WORLD))
+                self.assertEqual(self.game.mem.read_words(None, units[8] + 0x23C, 1), (0,))
+                share(9.3)
+                self.assertFalse(self.t.quota_roadblock_yield)
+            put(units[8] + 0x23C, 0)
 
     def test_turn_matrix_follows_the_road(self):
         # Car axes as rows, forward along +x; the road turns to +z.

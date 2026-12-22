@@ -89,7 +89,7 @@ PLAYER_POLICE_CARS = frozenset(car for cars in POLICE_BY_CLASS.values() for car 
 COP_SLOT = 0
 SUSPECT_SLOT = 1
 COP_SIGNATURE = b"be-the-cop-controls-v1"
-QUOTA_SIGNATURE = b"be-the-cop-race-v8"
+QUOTA_SIGNATURE = b"be-the-cop-race-v9"
 # LAN host "Race Type" toggle (server config dialog, VA 0x484141-0x4842A5). The stock code adds
 # only text 0x13 "Single Race" (value 0) and text 0x16 "Lap Knockout" (value 1). Accept copies the
 # value to the launch config as the race kind (VA 0x484B43). The LAN race factory (VA 0x5026B0)
@@ -179,14 +179,16 @@ CAR_ORDER = (7, 9, 21, 17, 18, 3, 22, 14, 23, 13, 5, 6, 20, 15, 0, 19, 1, 8, 2, 
 # Single-player Be the Cop roster captured on this build (Single Challenge, Be the Cop).
 QUOTA_HUMAN_POLICE_GRID = (8, 9)    # first and second police driver
 QUOTA_AI_POLICE = (10, 11)    # two AI police cars on patrol next to the police drivers
-# Backup and roadblocks draw on reserve rows (+0x0C = 1). Single player has two at grid 13 and 14.
-QUOTA_RESERVES = (12, 13, 14, 15)
+# Roadblocks draw on reserve rows (+0x0C = 1). Single player has two at grid 13 and 14.
+QUOTA_RESERVES = (12, 13, 14, 15)   # grid places for the roadblock cars and for spare backup cars
+QUOTA_ROADBLOCK_CARS = 2       # one roadblock at a time, so its two cars are all there are
 # The line-up, at most 16 cars: QUOTA_RACERS racers, human or AI in any mix, up to two police drivers, two
-# AI cops, a backup car for each of those cops, and what is left, at most four, for roadblocks.
+# AI cops, a backup car for each of those cops, and the two cars of the roadblock.
 # A backup call (VA 0x4AB6C0) takes the first idle car of the manager's patrol list, which was one of the
 # two AI cops, and none was left while both chased. The roster adds patrol-list cars that are never sent on
 # patrol and COP_UNITS gives each cop its own.
-# With two PCs each one runs one AI cop with its backup, its driver's backup and every other roadblock car.
+# With two PCs each one runs one AI cop with its backup and its driver's backup. The roadblock cars belong
+# to the PC whose cop called them (_share_roadblock).
 QUOTA_RACERS = 6
 # Code patched in the game (cop_units_code): backup pick, unit number of an AI cop's pursuit (VA 0x524BE0
 # took the first free channel, 0, the driver's own) and the channel of a pursuit's first unit
@@ -232,6 +234,14 @@ PURSUIT_ROADBLOCK = 0x0ABED0       # thiscall manager, (entry) ret 4; entry+0x10
 # latest after QUOTA_HELICOPTER_SECONDS, for the driver and the AI cops alike, with the same routine.
 PURSUIT_HELICOPTER_LEAVE = 0x0A8D00   # thiscall entry
 QUOTA_HELICOPTER_SECONDS = 45.0
+# One roadblock for everybody, two cars and a strip: whoever calls first has it and nobody calls another
+# until it is gone. The game keeps it until the pursuit ends (VA 0x4AC6E0); the mod takes it away after
+# QUOTA_ROADBLOCK_SECONDS with the same routine, a little later while a racer is about to reach it. Its cars
+# then wait until the local player is 350 m away (VA 0x4A9680) and are free again.
+ROADBLOCK_REMOVE = 0x0AEC10           # thiscall roadblock (table + 0x40 * index), entry+0x60 = -1 after it
+QUOTA_ROADBLOCK_SECONDS = 60.0
+QUOTA_ROADBLOCK_NEAR, QUOTA_ROADBLOCK_MOST = 150.0, 75.0      # metres, seconds
+ROADBLOCK_PENDING = 0x238             # police driver: when the roadblock he called is built, 0 none
 QUOTA_BACKUP_CHECK = 3.0           # seconds after a backup call its car's place is logged
 QUOTA_CALL_SPEECH = {"backup": 0x00, "roadblock": 0x15, "helicopter": 0x0D}
 # The race ends when every speeder has finished or been busted. Until then the host defers any
@@ -468,11 +478,9 @@ SPIKE_IMMUNE_CODE, SPIKE_ALL_CODE = b"\x75\x17", b"\xeb\x17"
 # speeders' own step (VA 0x4C0070) does the same: the test, then the racer's step.
 RACER_SPIKES_CODE = {0x0A5075: bytes.fromhex("ff92a0000000")}
 SPIKE_TEST, AI_RACER_VTABLE = 0x0C2FC0, 0x262DB8
-# A driver's roadblock call (VA 0x4C2440) needs two free roadblock cars (`cmp eax, 2` at VA 0x4C2491). With two
-# police drivers each PC runs one, so every call was refused. In Be the Cop one is enough, and then the kind
-# drawn at random (0 a car and a strip, 1 two cars, 2 both) is never 1: one car always comes with its strip.
-ROADBLOCK_CALL_CODE = {0x0C2491: bytes.fromhex("83f8020f8c0b010000"), 0x0C24BF: bytes.fromhex("89974c020000")}
-ROADBLOCK_CALL_NEXT, ROADBLOCK_CALL_REFUSED = 0x0C249A, 0x0C25A5
+# A driver's roadblock call (VA 0x4C2440) draws its kind at random: 0 a car and a strip, 1 two cars, 2 both.
+# In Be the Cop it is always 2.
+ROADBLOCK_CALL_CODE = {0x0C24BF: bytes.fromhex("89974c020000")}
 # The AI spawn (VA 0x4C9DB0) picks a paint with the game's own random numbers (VA 0x430650), so each PC saw the
 # same car in another colour. In Be the Cop it takes the slot's number from a table all PCs share.
 RACER_PAINT_CODE = {0x0C9ED7: bytes.fromhex("e87467f6ff")}
@@ -1238,19 +1246,10 @@ def racer_spikes_code(cave: int, base: int, data: int) -> tuple[bytes, dict]:
 
 
 def roadblock_call_code(cave: int, base: int, data: int) -> tuple[bytes, dict]:
-    """See ROADBLOCK_CALL_CODE. data: +0 1 in Be the Cop, +4 free cars at the last call."""
-    count = _cave(cave, base, (
-        "a3", data + 4, "833d", data, "00", "740e",                              # mov [data+4], eax; other races
-        "83f801", ("0f8c", ROADBLOCK_CALL_REFUSED), ("e9", ROADBLOCK_CALL_NEXT),
-        "83f802", ("0f8c", ROADBLOCK_CALL_REFUSED), ("e9", ROADBLOCK_CALL_NEXT)))
-    place = cave + len(count)
-    kind = _cave(place, base, (
-        "833d", data, "00", "7413", "833d", data + 4, "01", "750a", "83fa01", "7505", "ba", 0,
-        "89974c020000", "c3"))
-    first, second = ROADBLOCK_CALL_CODE
-    return count + kind, {
-        first: b"\xe9" + pack("<i", cave - (base + first + 5)) + b"\x90" * 4,
-        second: b"\xe8" + pack("<i", place - (base + second + 5)) + b"\x90"}
+    """See ROADBLOCK_CALL_CODE. data: +0 1 in Be the Cop."""
+    code = _cave(cave, base, ("833d", data, "00", "7405", "ba", 2, "89974c020000", "c3"))
+    rva, = ROADBLOCK_CALL_CODE
+    return code, {rva: b"\xe8" + pack("<i", cave - (base + rva + 5)) + b"\x90"}
 
 
 def racer_paint_code(cave: int, base: int, data: int) -> tuple[bytes, dict]:
@@ -1462,6 +1461,8 @@ class RaceSetupTrace:
         self.quota_backup_checks = []
         self.quota_helicopters = None
         self.quota_helicopter_held = {}
+        self.quota_roadblock_held = {}
+        self.quota_roadblock_yield = False
         self.ai_damage = {}
         self.ai_speed_shares = {}
         self.bust_rule_set = False
@@ -2463,6 +2464,7 @@ class RaceSetupTrace:
             connected = bool(self.sync.peers) if self.sync.hosting else self.sync.last_received is not None
             if connected:
                 seed_action = self._plan_patrol_seed(handle, base, world, wrappers, now)
+            self._share_roadblock(handle, wrappers, now)
             self.foreign_patrols = {wrapper for slot, wrapper in wrappers.items()
                                     if slot in self.sync_actors and self.sync_actors[slot][0] == POLICE
                                     and slot not in self.local_patrol_slots}
@@ -3721,6 +3723,9 @@ class RaceSetupTrace:
                                 return self._invoke_hazard(handle, base, address, tid, original, action)
                         elif call == "roadblock":
                             _write_data(handle, native + 0x10, pack("<I", 0xFFFFFFFF))   # no place ahead: again later
+                    elif kind == "quota_roadblock_leave":
+                        _write_data(handle, native + 0x60, pack("<i", -1))
+                        _write_data(handle, native + 0x10, pack("<i", -1))    # or VA 0x4AC124 builds it again
                     elif kind == "quota_catch_up":
                         self._quota_catch_up_place(handle, native, detail[0], slot, detail[1])
                     elif kind == "quota_patrol_start":
@@ -3878,7 +3883,7 @@ class RaceSetupTrace:
         backups = human_cops + len(QUOTA_AI_POLICE)
         speeder_count = max(0, QUOTA_RACERS - (total - human_cops))
         room = NATIVE_LAN_VEHICLE_BUDGET - total - speeder_count - len(QUOTA_AI_POLICE) - backups
-        reserves = QUOTA_RESERVES[:max(0, room)]
+        reserves = QUOTA_RESERVES[:min(QUOTA_ROADBLOCK_CARS, max(0, room))]
         ai_police = len(QUOTA_AI_POLICE) + backups + len(reserves)
         added = ai_police + speeder_count
         for slot in range(total, total + added):
@@ -3984,7 +3989,7 @@ class RaceSetupTrace:
         # Two PCs: whose game runs which police car (_start_sync), whatever lobby slot the host has.
         hosting = self._lan_hosting(handle, base)
         host_runs = [True, False] + [(slot == local_slot) == hosting for slot in cop_rows] + [True, False]
-        host_runs += [index % 2 == 0 for index in range(len(reserves))]
+        host_runs += [True] * len(reserves)                     # until somebody calls: _share_roadblock
         self.quota_roadblock_slots = frozenset(sorted(police_slots)[len(police_slots) - len(reserves):])
         self.quota_host_units = frozenset(slot for slot, host in zip(sorted(police_slots), host_runs) if host)
         units = self._set_cop_units(handle, base, (patrol_cars, *own, max(1, len(cop_rows)), channel))
@@ -3993,6 +3998,8 @@ class RaceSetupTrace:
         self.quota_backup_checks = []
         self.quota_helicopters = None
         self.quota_helicopter_held = {}
+        self.quota_roadblock_held = {}
+        self.quota_roadblock_yield = False
         self.ai_damage = {}
         self.ai_speed_shares = {}
         self.bust_rule_set = False
@@ -4582,7 +4589,7 @@ class RaceSetupTrace:
         self.radar_listed = wanted
 
     def _racer_rules(self, handle, base: int, cars) -> None:
-        """The same paint of AI racers on every PC, spikes for them too, roadblocks with one car. cars: None: all off."""
+        """The same paint of AI racers on every PC, spikes for them too, full roadblocks. cars: None: all off."""
         if cars is not None and self.racer_spikes_page == 0:
             self.racer_spikes_page = self._install_code(handle, base, RACER_SPIKES_CODE, racer_spikes_code) or None
             self.racer_paint_page = self._install_code(handle, base, RACER_PAINT_CODE, racer_paint_code) or None
@@ -4751,11 +4758,84 @@ class RaceSetupTrace:
                 return PURSUIT_HELICOPTER_LEAVE, key[0], (), None, ("quota_helicopter_leave", 0, key[0], None)
         return None
 
-    def _quota_ai_call_action(self, handle, base: int, world: int):
-        """An AI cop that leads a pursuit calls its own backup, roadblock or spikes, and helicopter.
+    def _share_roadblock(self, handle, wrappers, now: float) -> None:
+        """Two PCs: the roadblock cars belong to the PC whose roadblock is out, and to either while there is none.
 
-        It never takes what the driver needs: its backup car is its own, a roadblock (two cars)
-        only when another full set stays free. The helicopter goes to whoever calls first.
+        Both can call in the same moment, before one sees the other's cars: the host's roadblock stays and
+        the other PC takes its own away.
+        """
+        cars = self.quota_roadblock_slots
+        if not self.quota_race or not cars:
+            return
+        units = [wrappers[slot] for slot in cars if slot in wrappers]
+        out = any(read_words(handle, unit + 0x23C, 1) not in (None, (0,)) for unit in units)
+        buffer = self.sync.guest_pursuit_buffer if self.sync.hosting else self.sync.pose_buffer
+        fresh = buffer.samples and buffer.last_arrival is not None and now - buffer.last_arrival <= 1.0
+        other = any(slot in self.remote_patrols for slot in cars) or bool(fresh) and any(
+            row[0] in cars and row[1] in (POLICE, ROADBLOCK_POLICE) for row in buffer.samples[-1][1])
+        mine = not other or out and self.sync.hosting
+        self.quota_roadblock_yield = out and not mine
+        if mine != (cars <= self.local_patrol_slots):
+            self.local_patrol_slots = self.local_patrol_slots - cars | (cars if mine else set())
+            self._quota_log({"probe": "lan_quota_roadblock_cars", "owner": "here" if mine else "other PC",
+                             "both_called": out and other})
+
+    def _driver_calls_roadblock(self, handle, world: int) -> bool:
+        """The driver of this PC has called a roadblock that the game builds in a moment."""
+        if self.quota_local_police is None:
+            return False
+        controller, _ = self._controller_of(handle, world, self.quota_local_police)
+        return bool(controller and (read_words(handle, controller + ROADBLOCK_PENDING, 1) or (0,))[0])
+
+    def _racer_near_roadblock(self, handle, world: int) -> bool:
+        points = [self._controller_of(handle, world, slot)[1] for slot in self.quota_roadblock_slots]
+        points = [point for point in points if point]
+        for slot in self.quota_speeder_slots - self.quota_busted - self.quota_finished:
+            _, place = self._controller_of(handle, world, slot)
+            if place and any(dist(place, point) <= QUOTA_ROADBLOCK_NEAR for point in points):
+                return True
+        return False
+
+    def _quota_roadblock_action(self, handle, base: int, world: int):
+        """Take a roadblock away after QUOTA_ROADBLOCK_SECONDS, so another cop can call one."""
+        table, count = self._roadblock_table(handle, base)
+        now, held = monotonic(), {}
+        for entry in self._suspect_entries(base):
+            words = read_words(handle, entry, SUSPECT_ENTRY // 4)
+            if not words or words[SUSPECT_STATE // 4] not in (1, 2, 3) or words[0x60 // 4] >= count:
+                continue
+            key = entry, words[0x40 // 4], words[0x60 // 4]        # entry, pursuit number, roadblock
+            held[key] = self.quota_roadblock_held.get(key, now)
+            if key not in self.quota_roadblock_held:
+                block = read_words(handle, table + key[2] * 0x40 + 0x20, 4) or (0,) * 4
+                self._quota_log({"probe": "lan_quota_roadblock", "status": "taken", "cars": block[0],
+                                 "strip": bool(block[3]), "voice": self._pursuer_voice(handle, base, entry)})
+        for key, since in self.quota_roadblock_held.items():
+            if key not in held:
+                self._quota_log({"probe": "lan_quota_roadblock", "status": "left",
+                                 "seconds": round(now - since, 1)})
+        self.quota_roadblock_held = held
+        for key, since in held.items():
+            if (self.quota_roadblock_yield or now - since >= QUOTA_ROADBLOCK_MOST
+                    or now - since >= QUOTA_ROADBLOCK_SECONDS and not self._racer_near_roadblock(handle, world)):
+                return (ROADBLOCK_REMOVE, table + key[2] * 0x40, (), None,
+                        ("quota_roadblock_leave", 0, key[0], None))
+        if self.quota_roadblock_yield:
+            self._free_roadblock_cars(handle, world)
+        return None
+
+    def _free_roadblock_cars(self, handle, world: int) -> None:
+        """These cars stand in the other PC's roadblock now: idle here, and placed as its copies."""
+        for slot in self.quota_roadblock_slots:
+            unit, _ = self._controller_of(handle, world, slot)
+            if unit and read_words(handle, unit + 0x23C, 1) not in (None, (0,)):
+                _write_data(handle, unit + 0x23C, bytes(4))
+                _write_data(handle, unit + 0x174, pack("<2i", -1, -1))      # no leaving (VA 0x4A9680)
+
+    def _quota_ai_call_action(self, handle, base: int, world: int):
+        """An AI cop that leads a pursuit calls its own backup, a roadblock and the helicopter.
+
+        Its backup car is its own. The roadblock and the helicopter go to whoever calls first.
         """
         if not world or not self.cop_units:
             return None
@@ -4789,21 +4869,14 @@ class RaceSetupTrace:
                     if self.cop_units["backup"][1 + index] < self.cop_units["patrol_cars"] and words[0x28 // 4] < 3:
                         return (PURSUIT_ADD_BACKUP, entry, (), None, ("quota_ai_call", slot, entry, (kind, controller)))
                 elif kind == "roadblock":
-                    if self.paired_pursuit and self.quota_local_police is not None:
-                        continue                     # two PCs: this PC's cars are the driver's
                     counts, = read_words(handle, manager + 0x50, 1) or (0,)
-                    cars = read_words(handle, manager + 0x20, 4) if counts >> 16 == 4 else ()
-                    if self.paired_pursuit:
-                        cars = [car for car in cars or () if car not in self.foreign_patrols]
-                    if not cars or words[0x60 // 4] != 0xFFFFFFFF or any(
-                            read_words(handle, car + 0x23C, 1) != (0,) for car in cars):
+                    cars = read_words(handle, manager + 0x20, QUOTA_ROADBLOCK_CARS) \
+                        if counts >> 16 == QUOTA_ROADBLOCK_CARS else ()
+                    if (not cars or words[0x60 // 4] != 0xFFFFFFFF or self._driver_calls_roadblock(handle, world)
+                            or any(car in self.foreign_patrols or read_words(handle, car + 0x23C, 1) != (0,)
+                                   for car in cars)):
                         continue
-                    strips = read_words(handle, manager + 0x88, 2) or (0, 0)
-                    spikes = all(strip and not (read_words(handle, strip + 0xE8, 1) or (1,))[0] & 0xFF
-                                 for strip in strips)
-                    # Spikes, then cars, then both; only cars while a strip is out.
-                    way = self.quota_ai_used.get((slot, kind), 0) % 3 if spikes else 1
-                    _write_data(handle, entry + 0x10, pack("<I", way))
+                    _write_data(handle, entry + 0x10, pack("<I", 2))           # two cars and a strip
                     _write_data(handle, entry + 0x6C, b"\x01")
                     return (PURSUIT_ROADBLOCK, manager, (entry,), None,
                             ("quota_ai_call", slot, entry, (kind, controller)))
@@ -5044,6 +5117,7 @@ class RaceSetupTrace:
                 or self._quota_patrol_place_action(handle, base, world)
                 or self._quota_hunt_action(handle, base, world)
                 or self._quota_helicopter_action(handle, base)
+                or self._quota_roadblock_action(handle, base, world)
                 or self._quota_ai_call_action(handle, base, world))
 
     def _quota_finish_action(self, handle, base: int, now: float):

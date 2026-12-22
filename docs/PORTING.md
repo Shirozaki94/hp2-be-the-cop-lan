@@ -99,6 +99,7 @@ Game state: `[0x83C024]`.
 | 0x4AC6E0 | thiscall manager (entry) | end the pursuit |
 | 0x4A8BB0 | thiscall entry () | add a backup car; the game puts it behind the cop, 100 m or more from the player |
 | 0x4ABED0 | thiscall manager (entry) | build the roadblock of entry+0x10; returns 0 when there is no place |
+| 0x4AEC10 | thiscall roadblock (table + 0x40 * index) | take it away; the caller sets entry+0x60 to -1 |
 | 0x4A8D00 | thiscall entry () | helicopter leaves |
 | 0x4A6380 | thiscall AI car (position, rotation, flag) | place an AI car |
 | 0x4396A0 | thiscall track manager (player, compartment) | load the map around another place |
@@ -116,7 +117,8 @@ Clear the bytes at VA 0x70319A and 0x70319B before a second pursuit of racers, o
 | Racer or Police in the Choose Car dialog | `role_*` | probe |
 | Police start 300 m ahead, the second driver 800 m | `_quota_police_starts` | probe |
 | Sirens of the other PC's police cars | `_quota_sirens`, `siren_code` | tick, VA 0x51B29F |
-| Roadblock call with one free car | `roadblock_call_code` | VA 0x4C2491, 0x4C24BF |
+| One roadblock, shared, 60 s | `_quota_roadblock_action`, `_share_roadblock` | tick |
+| A driver's roadblock is always two cars and a strip | `roadblock_call_code` | VA 0x4C24BF |
 | Spikes for AI racers, their paint on every PC | `racer_spikes_code`, `racer_paint_code` | VA 0x4A5075, 0x4C9ED7 |
 | Map around a driver's start | `_quota_start_map` | tick |
 | Police cars on the map | `radar_code` | VA 0x4742EC, 0x4742FC, 0x47430F |
@@ -147,6 +149,7 @@ All are constants at the top of `Mod/trace_hp2_race_setup.py`.
 | `QUOTA_AI_SIGHT` | 80 m | an AI cop takes a racer this close |
 | `QUOTA_AI_CALLS` | 8, 18, 30 s | AI cop's backup, roadblock, helicopter |
 | `QUOTA_HELICOPTER_SECONDS` | 45 s | longest use of the helicopter |
+| `QUOTA_ROADBLOCK_SECONDS`, `QUOTA_ROADBLOCK_MOST` | 60, 75 s | longest use of the roadblock; the second while a racer is near |
 | `QUOTA_LOSE_DISTANCE`, `QUOTA_LOSE_SECONDS` | 250 m, 5 s | suspect lost |
 | `QUOTA_BUST_SPEED`, `QUOTA_BUST_TIME` | 18.6 mph, 2 s | the game's arrest; stock 10 mph, 3 s |
 | `AI_HIT_FLOOR`, `AI_HIT_RATE`, `AI_HIT_MOST` | 4 km/h, 0.75 %, 20 % | damage of a hit |
@@ -164,12 +167,12 @@ so far (Parkland, class 2).
 - 16 cars. Building a 17th crashed the game; the cause is unknown.
 - At most 8 people, 2 of them police: the game has two local police drivers (+0x148C4 / +0x148C8) and the
   roster is built for two.
-- With two police drivers two cars are left for roadblocks, one per PC.
+- One roadblock at a time, on both PCs together: two cars are left for it.
 - The damage of AI racers is not shown on screen, only in the log.
 
 ## Not tested
 
 - The fixes made after the first race on two PCs (22 December 2026): own backup car, two-car roadblocks, each PC running its own AI cop.
 - Three or more PCs. The roster fits, but backup and roadblocks are exchanged between two PCs.
-- In the game: a roadblock called by one of two police drivers (one car and a strip), burst tyres of AI racers, their paint on both PCs, the map around the second police driver's start, and an AI cop's rest after an arrest. The code patches ran on the game's own code in the emulator only.
+- In the game: the shared roadblock (two cars and a strip) and its end after 60 s, burst tyres of AI racers, their paint on both PCs, the map around the second police driver's start, and an AI cop's rest after an arrest. The code patches ran on the game's own code in the emulator only.
 - In the game: spikes for racers nobody chases, tyre repair, and F6 during a pursuit.
