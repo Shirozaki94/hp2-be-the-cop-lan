@@ -10,7 +10,7 @@ import json
 from math import cos, dist, isfinite, sin, sqrt, tau
 from pathlib import Path, PureWindowsPath
 from random import Random
-from struct import pack, pack_into, unpack, unpack_from
+from struct import error as StructError, pack, pack_into, unpack, unpack_from
 from time import perf_counter as monotonic  # monotonic() moves in steps of 15.6 ms on Windows: half a metre at speed
 from zlib import crc32
 
@@ -145,6 +145,19 @@ CHOOSECAR_NOTIFY = 0x0DF740
 # LAN Be the Cop race that is "Busted!" behind the Choose Car dialog of the Setup Phase. Until the
 # race runs (network phase 5) the mod hides the line (style GS_HIDE) and skips the handler.
 HUD_MESSAGE_EVENT = 0x076E60
+# Whole-map ground. The track's drivable surface is cut in compartments (mesh.sim in compNN.viv); the
+# game keeps three of them, around the local player, and its ground query (VA 0x43B140) looks only in
+# those. When a track has loaded (VA 0x43943D, esi = track manager: +4 count, compartment ids at
+# +0xA8 + 0x150 * n) the mod puts every compartment's mesh in the game's memory and the query's
+# "not found" exit (VA 0x43B2FE) goes on through all of them. The game's own streaming is unchanged.
+TRACK_LOADED = 0x03943D
+TRACK_LOADED_NEXT = 0x039441
+GROUND_MISS = 0x03B2FE
+GROUND_MISS_CODE = bytes.fromhex("5f66c746500000")   # pop edi; mov word ptr [esi+0x50], 0
+GROUND_CELL = 0x03BA80           # thiscall mesh, (point) -> grid cell or 0
+GROUND_TEST = 0x03AE10           # cdecl (cell, mesh, point, result, flag) -> found
+GROUND_MESH = 0x1C
+GROUND_MESHES = 64
 HUD_MESSAGE_NEXT = 0x076E61     # mov ebp, esp: re-arms the entry once the handler runs
 CHOOSECAR_NOTIFY_NEXT = 0x0DF741
 ROLE_CHAIN_RETURN = 0x0DF3F3
@@ -505,6 +518,8 @@ VEHICLE_PROBES = {
     CHOOSECAR_SELECT: (b"\xb8", "role_select"),
     CHOOSECAR_NOTIFY: (b"\x55", "role_notify"),
     HUD_MESSAGE_EVENT: (b"\x55", "hud_message_setup"),
+    TRACK_LOADED: (b"\xc6", "ground_track_loaded"),
+    TRACK_LOADED_NEXT: (b"\x8d", "ground_track_rearm"),
     HUD_MESSAGE_NEXT: (b"\x8b", "hud_message_rearm"),
     CHOOSECAR_NOTIFY_NEXT: (b"\x8b", "role_notify_rearm"),
     ROLE_CHAIN_RETURN: (b"\x89", "role_chain_return"),
@@ -733,6 +748,77 @@ def ensure_role_toggle(game_dir: Path) -> str:
     return "added"
 
 
+def viv_file(viv: bytes, wanted: str) -> bytes | None:
+    """One file of a BIGF archive."""
+    if viv[:4] != b"BIGF":
+        return None
+    position = 16
+    for _ in range(unpack(">I", viv[8:12])[0]):
+        offset, size = unpack(">II", viv[position:position + 8])
+        end = viv.index(b"\0", position + 8)
+        if viv[position + 8:end].decode("latin-1").casefold() == wanted:
+            return viv[offset:offset + size]
+        position = end + 1
+    return None
+
+
+def ground_mesh(data: bytes, address: int) -> tuple[bytes, bytes]:
+    """mesh.sim as the game holds it at address (VA 0x43C540): (data with pointers, 0x1C-byte object).
+
+    File: count, pointer, count * 0x40 faces; origin x, z; cell size x, z; grid width, height;
+    cells (faces, walls, pointer); then every cell's face indices, 16 bits each.
+    """
+    out = bytearray(data)
+    faces, = unpack_from("<I", data, 0)
+    origin = 8 + faces * 0x40
+    width, height = unpack_from("<2I", data, origin + 16)
+    cells = origin + 24
+    indices = cells + width * height * 8
+    if not faces or not 0 < width * height <= 0x10000 or indices > len(data):
+        raise ValueError("unknown mesh.sim layout")
+    pack_into("<I", out, 4, address + 8)
+    for cell in range(cells, indices, 8):
+        count, = unpack_from("<H", data, cell)
+        if count:
+            pack_into("<I", out, cell + 4, address + indices)
+            indices += count * 2
+    if indices > len(data):
+        raise ValueError("unknown mesh.sim layout")
+    return bytes(out), pack("<7I", address + origin, address + origin + 8, address + origin + 16,
+                            address, address + cells, 0, 1)
+
+
+def ground_cave(cave: int, base: int, count: int, table: int) -> bytes:
+    """Code run where the ground query gave up: the same lookup over count meshes at table.
+
+    edi = point, esi = result, [ebp-4] = flag; ends the query itself (its epilogue is repeated).
+    """
+    code = bytearray()
+
+    def call(rva):
+        code.extend(b"\xe8" + pack("<i", base + rva - (cave + len(code) + 5)))
+    code += b"\xbb" + pack("<I", table)              # mov ebx, table
+    code += b"\xa1" + pack("<I", count)              # mov eax, [count]
+    code += b"\x89\x45\x08"                         # mov [ebp+8], eax
+    loop = len(code)
+    code += b"\x83\x7d\x08\x00\x7e\x00"            # cmp dword ptr [ebp+8], 0; jle miss
+    miss = len(code)
+    code += b"\x57\x8b\xcb"                         # push edi; mov ecx, ebx
+    call(GROUND_CELL)
+    code += b"\xff\x75\xfc\x56\x57\x53\x50"        # push flag, result, point, mesh, cell
+    call(GROUND_TEST)
+    code += b"\x83\xc4\x14\x85\xc0\x75\x00"        # add esp, 0x14; test eax, eax; jne found
+    found = len(code)
+    code += b"\x83\xc3" + bytes((GROUND_MESH,)) + b"\xff\x4d\x08"   # add ebx, 0x1c; dec [ebp+8]
+    code += b"\xeb" + pack("<b", loop - (len(code) + 2))
+    code[miss - 1] = len(code) - miss
+    code += b"\x33\xc0\xeb\x05"                     # xor eax, eax; jmp done
+    code[found - 1] = len(code) - found
+    code += b"\xb8\x01\x00\x00\x00"                 # mov eax, 1
+    code += b"\x5f\x66\xc7\x46\x50\x00\x00\x5e\x5b\x8b\xe5\x5d\xc3"
+    return bytes(code)
+
+
 def quota_human_cops(rows) -> tuple[int, ...]:
     """Roster slots of the humans who chose Police (skin 0x10), at most two, in join order."""
     return tuple(slot for slot, row in enumerate(rows) if row[16] == PLAYER_POLICE_SKIN)[:BE_THE_COP_MAX_HUMAN_COPS]
@@ -911,6 +997,9 @@ class RaceSetupTrace:
         self.report = report
         self.lan_be_the_cop_menu = lan_be_the_cop_menu
         self.race_type_injecting = False
+        self.ground_page = 0
+        self.ground_data = 0
+        self.ground_size = 0
         self.quota_config = 0
         self.quota_patrol_slots = set()
         self.quota_racer_slots = ()
@@ -4386,6 +4475,64 @@ class RaceSetupTrace:
                 break
         return report
 
+    def _load_whole_ground(self, handle, base: int, track: int) -> dict:
+        """Put every compartment's ground mesh of the loading track in the game (see TRACK_LOADED)."""
+        if self.ground_page:
+            _write_data(handle, self.ground_page, pack("<I", 0))      # never the last track's ground
+        game, = read_words(handle, base + GAME_STATE_POINTER, 1) or (0,)
+        paths, level = (read_words(handle, game + 4, 1), read_words(handle, game + 0x28, 1)) if game else (None, None)
+        total, = read_words(handle, track + 4, 1) or (0,)
+        if not paths or not level or not 0 < total <= GROUND_MESHES or self.game_dir is None:
+            return {"status": "no track", "compartments": total}
+        parts = []
+        for address in (paths[0] + 0x20C, level[0] + 0x8C):
+            text = C.create_string_buffer(261)
+            if not read_process(handle, address, text, 260, None):
+                return {"status": "no track path"}
+            parts.append(text.value.decode("latin-1"))
+        folder = self.game_dir / "".join(parts).replace("\\", "/")
+        meshes, missing = [], []
+        for index in range(total):
+            number, = read_words(handle, track + 0xA8 + 0x150 * index, 1) or (0xFFFFFFFF,)
+            path = folder / f"comp{number:02d}.viv"
+            data = viv_file(path.read_bytes(), "mesh.sim") if number < 100 and path.is_file() else None
+            if data:
+                meshes.append(data)
+            else:
+                missing.append(number)
+        if not meshes:
+            return {"status": "no meshes", "folder": str(folder)}
+        size = sum(len(data) + 15 & ~15 for data in meshes)
+        if size > self.ground_size:
+            memory = virtual_alloc(handle, None, size, 0x3000, 0x04)
+            if not memory:
+                return {"status": "no memory", "bytes": size}
+            self.ground_data, self.ground_size = memory, size
+        blob, table = bytearray(), bytearray()
+        for data in meshes:
+            fixed, entry = ground_mesh(data, self.ground_data + len(blob))
+            blob += fixed + bytes(-len(fixed) % 16)
+            table += entry
+        _write_data(handle, self.ground_data, bytes(blob))
+        if not self.ground_page:
+            code = C.create_string_buffer(len(GROUND_MISS_CODE))
+            if (not read_process(handle, base + GROUND_MISS, code, len(GROUND_MISS_CODE), None)
+                    or code.raw != GROUND_MISS_CODE):
+                return {"status": "code differs"}
+            page = virtual_alloc(handle, None, 0x1000, 0x3000, 0x40)
+            if not page:
+                return {"status": "no memory"}
+            cave = page + 0x800                       # count at +0, table at +0x10, code at +0x800
+            _write_data(handle, cave, ground_cave(cave, base, page, page + 0x10))
+            flush_instruction_cache(handle, cave, 0x100)
+            jump = b"\xe9" + pack("<i", cave - (base + GROUND_MISS + 5)) + b"\x90\x90"
+            _write_data(handle, base + GROUND_MISS, jump)
+            flush_instruction_cache(handle, base + GROUND_MISS, len(jump))
+            self.ground_page = page
+        _write_data(handle, self.ground_page + 0x10, bytes(table))
+        _write_data(handle, self.ground_page, pack("<I", len(meshes)))
+        return {"status": "loaded", "compartments": len(meshes), "missing": missing, "bytes": size}
+
     def _hud_message_setup(self, handle, base: int, context):
         """Hide the HUD message line during a LAN Be the Cop Setup Phase (see HUD_MESSAGE_EVENT)."""
         state, = read_words(handle, base + GAME_STATE_POINTER, 1) or (0,)
@@ -4711,6 +4858,7 @@ class RaceSetupTrace:
                 self._arm(handle, base, CHOOSECAR_END)
                 self._arm(handle, base, CHOOSECAR_SELECT)
                 self._arm(handle, base, HUD_MESSAGE_EVENT)
+                self._arm(handle, base, TRACK_LOADED)
             return
 
         if event.code != EXCEPTION:
@@ -4819,6 +4967,15 @@ class RaceSetupTrace:
                 self._race_type_menu(handle, base, name, context)
             if name.startswith("role_"):
                 context = self._role_dialog(handle, base, name, event.tid, context)
+            if name == "ground_track_loaded":
+                self._arm(handle, base, TRACK_LOADED_NEXT)
+                try:
+                    ground = self._load_whole_ground(handle, base, context.esi)
+                except (OSError, ValueError, IndexError, StructError) as error:
+                    ground = {"status": "failed", "error": repr(error)}
+                self._quota_log({"probe": "whole_map_ground", **ground})
+            elif name == "ground_track_rearm":
+                self._arm(handle, base, TRACK_LOADED)
             if name == "hud_message_setup":
                 context = self._hud_message_setup(handle, base, context)
             elif name == "hud_message_rearm":
@@ -4896,7 +5053,7 @@ class RaceSetupTrace:
                 or name in ("race_type_item_text", "race_type_item_value", "race_type_items_rearm",
                             "quota_cuffo", "quota_cuffo_rearm", "quota_cuffo_stars",
                             "quota_start_grid", "quota_start_grid_done")
-                or name.startswith(("police_replica_", "replica_vehicle_render", "cop_", "role_", "hud_"))):
+                or name.startswith(("police_replica_", "replica_vehicle_render", "cop_", "role_", "hud_", "ground_"))):
             return
         if name == "race_type_items_added":
             if self.race_type_injecting:

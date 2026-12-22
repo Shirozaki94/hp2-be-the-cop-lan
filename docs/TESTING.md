@@ -100,3 +100,5 @@ The log should contain `lan_race_type_menu` when the list is built and `race_fac
 4. Pick Racer: you race against the AI police (and a friend who picked Police). Let a police car hit or box you in: `lan_quota_damage` rises; at 100 % `lan_quota_damage_bust` and you are out of the race.
 
 - Police catch-up: fall behind the racers and press F6 (not in a pursuit): you land about 300 m ahead of the leading racer. Again within 10 s: refused (`lan_quota_catch_up` status `wait`).
+
+- Whole-map ground: the log has `whole_map_ground` with status `loaded` for every track load. Fall far behind and press F6: the car lands on the road.

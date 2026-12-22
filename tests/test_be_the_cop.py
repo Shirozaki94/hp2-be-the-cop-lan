@@ -1276,6 +1276,56 @@ class QuotaTick(unittest.TestCase):
         self.assertEqual(running.eip, BASE + tr.HUD_MESSAGE_EVENT)           # the game's own handler
         self.assertEqual(self.game.mem.read_words(None, control + tr.GUI_STYLE, 1), (0x200,))
 
+    def test_whole_map_ground_is_loaded_with_the_track(self):
+        # Two faces, a 2 x 1 grid: the first cell lists both, the second is empty.
+        mesh = (pack("<2I", 2, 0) + bytes(0x80) + pack("<4f", 1, 2, 32, 32) + pack("<2I", 2, 1)
+                + pack("<2HI", 2, 0, 0) + bytes(8) + pack("<2H", 0, 1))
+        fixed, entry = tr.ground_mesh(mesh, 0x1000)
+        self.assertEqual(unpack("<I", fixed[4:8]), (0x1008,))
+        self.assertEqual(unpack("<2HI", fixed[0xA0:0xA8]), (2, 0, 0x10B0))
+        self.assertEqual(unpack("<7I", entry), (0x1088, 0x1090, 0x1098, 0x1000, 0x10A0, 0, 1))
+        with self.assertRaises(ValueError):
+            tr.ground_mesh(mesh[:-2], 0x1000)
+        name = b"mesh.sim\0"
+        start = 16 + 8 + len(name)
+        viv = b"BIGF" + pack(">III", start + len(mesh), 1, start) + pack(">II", start, len(mesh)) + name + mesh
+        g = Game(0)
+        game, paths, level, track, data, page = (0x2100_0000 + i * 0x10000 for i in range(6))
+        put_text = lambda address, text: g.mem.write_data(None, address, text.ljust(260, b"\0"))
+        g.mem.put(BASE + tr.GAME_STATE_POINTER, game)
+        g.mem.put(game + 4, paths)
+        g.mem.put(game + 0x28, level)
+        put_text(paths + 0x20C, b"Tracks\\")
+        put_text(level + 0x8C, b"Parkland")
+        g.mem.put(track + 4, 2)
+        g.mem.put(track + 0xA8, 3)
+        g.mem.put(track + 0xA8 + 0x150, 4)
+        g.mem.write_data(None, BASE + tr.GROUND_MISS, tr.GROUND_MISS_CODE)
+
+        def read_process(handle, address, buffer, size, _):
+            ctypes.memmove(buffer, bytes(g.mem.bytes[address + i] for i in range(size)), size)
+            return 1
+
+        with tempfile.TemporaryDirectory() as d, \
+                mock.patch.object(tr, "read_words", g.mem.read_words), \
+                mock.patch.object(tr, "read_process", read_process), \
+                mock.patch.object(tr, "_write_data", g.mem.write_data), \
+                mock.patch.object(tr, "flush_instruction_cache", lambda *a: 1), \
+                mock.patch.object(tr, "virtual_alloc", mock.Mock(side_effect=[data, page])):
+            folder = Path(d) / "Tracks" / "Parkland"
+            folder.mkdir(parents=True)
+            (folder / "comp03.viv").write_bytes(viv)
+            t = tr.RaceSetupTrace(Path(d) / "r.jsonl", lan_be_the_cop_menu=True, game_dir=Path(d))
+            result = t._load_whole_ground(None, BASE, track)
+            self.assertEqual((result["status"], result["compartments"], result["missing"]), ("loaded", 1, [4]))
+            self.assertEqual(g.mem.read_words(None, page, 1), (1,))
+            self.assertEqual(g.mem.read_words(None, page + 0x10, 7), unpack("<7I", tr.ground_mesh(mesh, data)[1]))
+            jump = bytes(g.mem.bytes[BASE + tr.GROUND_MISS + i] for i in range(7))
+            self.assertEqual(jump, b"\xe9" + pack("<i", page + 0x800 - (BASE + tr.GROUND_MISS + 5)) + b"\x90\x90")
+            put_text(level + 0x8C, b"Nowhere")                    # unknown track: never the old ground
+            self.assertEqual(t._load_whole_ground(None, BASE, track)["status"], "no meshes")
+            self.assertEqual(g.mem.read_words(None, page, 1), (0,))
+
     def test_support_left_counts_the_drivers_calls(self):
         self.end_setup()
         self.t.quota_local_police = 0
