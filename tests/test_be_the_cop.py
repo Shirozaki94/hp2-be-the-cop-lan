@@ -617,7 +617,7 @@ class NativeBeTheCopRoster(unittest.TestCase):
         host = self.row(g, 0)
         self.assertEqual((host[0], host[2], host[5]), (1, 1, 8))
         self.assertIn(host[15], tr.POLICE_BY_CLASS[3])
-        self.assertEqual(host[16], tr.PLAYER_POLICE_SKIN)
+        self.assertEqual(host[16], tr.POLICE_LIVERY)
         cops = [self.row(g, s) for s in (1, 2)]
         self.assertEqual([(c[0], c[2], c[3], c[5]) for c in cops], [(0, 1, 0, 10), (0, 1, 0, 11)])
         backups = [self.row(g, s) for s in (3, 4, 5)]          # one for the driver, one per AI cop
@@ -652,6 +652,7 @@ class NativeBeTheCopRoster(unittest.TestCase):
             _, result = self.build(g)
             self.assertIsNone(result["class"])
             self.assertIn(self.row(g, 0)[15], (8, 16))
+            self.assertEqual(tr.quota_human_cops([self.row(g, 0)]), (0,))   # still police in the next race
             self.assertTrue(all(tr.CAR_CLASSES[self.row(g, s)[15]] == 2 for s in range(10, 16)))
 
     def test_class_without_police_model(self):
@@ -705,7 +706,7 @@ class NativeBeTheCopRoster(unittest.TestCase):
         g.mem.put(self.CONFIG + 0xF8 + 0x3C, 5)
         t, result = self.build(g)
         self.assertEqual([d["role"] for d in result["drivers"]], ["police", "speeder", "speeder"])
-        self.assertEqual(self.row(g, 0)[15:17], (5, tr.PLAYER_POLICE_SKIN))
+        self.assertEqual(self.row(g, 0)[15:17], (5, tr.POLICE_LIVERY))
 
     def test_third_police_choice_races(self):
         g = Game(0)
@@ -739,7 +740,7 @@ class NativeBeTheCopRoster(unittest.TestCase):
                 # Only the local police driver takes the police constructor; a remote one stays networked.
                 self.assertEqual(row[2], int(slot == local_slot))
                 self.assertIn(row[15], tr.POLICE_BY_CLASS[3])
-                self.assertEqual(row[16], tr.PLAYER_POLICE_SKIN)
+                self.assertEqual(row[16], tr.POLICE_LIVERY)       # police colours on every PC's screen
             self.assertEqual((self.row(g, 2)[2], self.row(g, 2)[15]), (0, 3))
             # AI police, then speeders on grid places the human racer does not use.
             speeders = [self.row(g, s) for s in range(9, 15)]

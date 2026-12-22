@@ -79,7 +79,8 @@ RACERS_BY_CLASS = {
 }
 POLICE_BY_CLASS = {2: (8, 16), 3: (0, 5, 6, 13, 20), 4: (14, 18), 5: (7,)}
 CAR_CLASSES = {car: car_class for car_class, cars in RACERS_BY_CLASS.items() for car in cars}
-PLAYER_POLICE_SKIN = 0x10
+PLAYER_POLICE_SKIN = 0x10      # in the lobby's roster row: this player chose Police
+POLICE_LIVERY = 0x0F           # the police appearance (VA 0x430610: car record +0x438); 0x10 is the Hot Pursuit car
 # Crown Victoria is a dedicated police model and has failed in LAN racer slots.
 PLAYER_POLICE_CARS = frozenset(car for cars in POLICE_BY_CLASS.values() for car in cars if car != 7)
 COP_SLOT = 0
@@ -942,8 +943,11 @@ def ground_cave(cave: int, base: int, count: int, table: int) -> bytes:
 
 
 def quota_human_cops(rows) -> tuple[int, ...]:
-    """Roster slots of the humans who chose Police (skin 0x10), at most two, in join order."""
-    return tuple(slot for slot, row in enumerate(rows) if row[16] == PLAYER_POLICE_SKIN)[:BE_THE_COP_MAX_HUMAN_COPS]
+    """Roster slots of the humans who chose Police, at most two, in join order.
+
+    0x10 from the lobby, or the police appearance this setup put there for the last race.
+    """
+    return tuple(slot for slot, row in enumerate(rows) if row[16] in (PLAYER_POLICE_SKIN, POLICE_LIVERY))[:BE_THE_COP_MAX_HUMAN_COPS]
 
 
 def role_police_cars(racer_ids) -> list[int]:
@@ -965,11 +969,6 @@ def quota_police_version(car: int, fallback: int, setting: int) -> int:
     car_class = _quota_class(setting)
     pool = (POLICE_BY_CLASS.get(car_class, ()) or QUOTA_DEFAULT_POLICE) if car_class else PLAYER_POLICE_CARS
     return car if car in pool else fallback
-
-
-def _quota_police_skin(car: int) -> int:
-    # Skin 0x10 selects a car's police appearance (VA 0x430610); the Crown Victoria uses 15.
-    return 15 if car == 7 else PLAYER_POLICE_SKIN
 
 
 def _lan_lineup_random(car_ids: tuple[int, ...], group: bytes) -> Random:
@@ -3590,12 +3589,12 @@ class RaceSetupTrace:
                 if local:
                     _write_data(handle, address + 0x08, pack("<I", 1))
                 _write_data(handle, address + 0x14, pack("<I", grid))
-                _write_data(handle, address + 0x3C, pack("<2I", car, _quota_police_skin(car)))
+                _write_data(handle, address + 0x3C, pack("<2I", car, POLICE_LIVERY))
                 drivers.append({"slot": slot, "role": "police", "local": bool(local), "car": row[15],
                                 "police_car": car})
                 human_grids.add(grid)
             else:
-                if row[16] == PLAYER_POLICE_SKIN:
+                if row[16] in (PLAYER_POLICE_SKIN, POLICE_LIVERY):
                     _write_data(handle, address + 0x40, pack("<I", 0))   # police places taken: race
                 if row[15] == 7:
                     _write_data(handle, address + 0x3C, pack("<I", speeder_cars[0] if speeder_cars else 1))
@@ -6046,7 +6045,7 @@ class RaceSetupTrace:
                 # The Police role only means something in Be the Cop: race in the chosen car's colours.
                 for slot in range(race[5] if 0 < race[5] <= LAN_MAX_HUMANS else 0):
                     row = config + 0xF8 + slot * 0x54
-                    if read_words(handle, row + 0x40, 1) == (PLAYER_POLICE_SKIN,):
+                    if read_words(handle, row + 0x40, 1) in ((PLAYER_POLICE_SKIN,), (POLICE_LIVERY,)):
                         _write_data(handle, row + 0x40, pack("<I", 0))
             if self.lan_be_the_cop_menu:
                 # Compare single-player and LAN Be the Cop: race options +0x94..+0xF4 and the roster.
