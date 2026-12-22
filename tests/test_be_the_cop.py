@@ -1835,6 +1835,43 @@ class QuotaTick(unittest.TestCase):
             self.assertEqual(self.t.armed, {})
             self.t.quota_race, self.t.sync = True, sync
 
+    def test_spike_strip_is_placed_once_though_the_game_lays_it_on_the_road(self):
+        strip, body, entry = 0x1E80_0000, 0x1E81_0000, 0x1E82_0000
+        put = self.game.mem.put
+        put(entry + 0x2C, strip)
+        put(strip + 0x11C, entry)
+        self.t.remote_spikes = {24: (strip, entry)}
+        pose = (10.0, 5.0, 20.0, 1.0, 0, 0, 0, 1.0, 0, 0, 0, 1.0)
+        place = lambda at: self.t._prepare_spike(None, 24, (strip, body, 1), entry, at)
+        self.assertEqual(place(pose)[0], tr.PLACE_SPIKE)
+        self.game.mem.put_floats(body + 0x2A8, 10.0, 4.7, 20.0, *pose[3:])       # lower, on the road
+        self.assertIsNone(place(pose))                              # the cars of the roadblock get their turn
+        self.assertEqual(place((11.0, *pose[1:]))[0], tr.PLACE_SPIKE)            # really moved
+        self.t.remote_spikes, self.t.placed_spikes = {}, {}
+
+    def test_cars_run_by_another_pc(self):
+        self.t.quota_police_slots = frozenset({0, 1})
+        self.t.quota_all_police = frozenset({0, 1, 2, 3, 4, 5, 6, 7})
+        self.t.quota_local_police = 1
+        self.t.paired_pursuit = True
+        self.t.local_patrol_slots = {2, 4, 6, 8}
+        self.assertEqual([slot for slot in range(12) if self.t._foreign_cop(slot)], [0, 3, 5, 7])
+        self.assertFalse(self.t._foreign_cop(0xFFFFFFFF))
+        sync, self.t.sync = self.t.sync, None
+        self.assertFalse(self.t._foreign_cop(0))
+        self.t.sync = sync
+
+    def test_enable_routine_is_stepped_into_with_one_stop(self):
+        address, stack = BASE + tr.SET_ACTOR_ENABLED, 0x1E90_0100
+        self.t.armed = {address: (b"\x55", "police_replica_enable")}
+        context = tr.Wow64Context()
+        context.eip, context.esp, context.ebp = address, stack, 0x1234_5678
+        self.t._step_over(None, BASE, address, context)
+        self.assertEqual((context.eip, context.esp), (address + 1, stack - 4))
+        self.assertEqual(self.game.mem.read_words(None, stack - 4, 1), (0x1234_5678,))
+        self.assertIn(address, self.t.armed)
+        self.t.armed = {}
+
     def test_player_arrested_on_his_pc_is_out_on_the_police_pc(self):
         self.end_setup()
         self.t.quota_speeder_humans = frozenset({1})

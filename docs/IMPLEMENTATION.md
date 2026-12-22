@@ -182,3 +182,8 @@ A human racer is busted by damage on his own PC, which tells the others (`QUOTA_
 ## Logs of the second PC
 
 `upload-log.bat` on the laptop sends the logs of the last two weeks (at most 40) to `download-log.bat` on the host, over TCP port 47852, into `logs\laptop`. Both sides prove that they have the key of `HP2 LAN Sync.ini` (HMAC over fresh numbers); only files named like a log are accepted (Mod/log_transfer.py).
+
+## Roadblocks on the other PC
+
+- The logs of both PCs showed roadblocks whose cars came up on the other PC only once their spikes were gone. The game lays a placed strip on the road (VA 0x4C7390 calls 0x4C7B00), so the strip's own place never matched the received one, and the mod placed it again in every frame. A frame has one such call, so the cars never got theirs. The received place is now compared with the one asked for last.
+- Copies of another PC's police cars start pursuits of their own in this game (`native_police_pursuit_started`, `owner` false) and could arrest a racer a second time. The bust routine (VA 0x4FB470) is skipped for them, log `lan_quota_copy_bust`: the PC that runs the car says whom it arrests.

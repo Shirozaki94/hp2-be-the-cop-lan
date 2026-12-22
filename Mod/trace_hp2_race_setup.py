@@ -86,7 +86,7 @@ PLAYER_POLICE_CARS = frozenset(car for cars in POLICE_BY_CLASS.values() for car 
 COP_SLOT = 0
 SUSPECT_SLOT = 1
 COP_SIGNATURE = b"be-the-cop-controls-v1"
-QUOTA_SIGNATURE = b"be-the-cop-race-v4"
+QUOTA_SIGNATURE = b"be-the-cop-race-v5"
 # LAN host "Race Type" toggle (server config dialog, VA 0x484141-0x4842A5). The stock code adds
 # only text 0x13 "Single Race" (value 0) and text 0x16 "Lap Knockout" (value 1). Accept copies the
 # value to the launch config as the race kind (VA 0x484B43). The LAN race factory (VA 0x5026B0)
@@ -665,7 +665,6 @@ VEHICLE_PROBES[NATIVE_PATROL_POINT_CALL] = (b"\xff", "native_patrol_seed_point")
 VEHICLE_PROBES[PLACE_ROADBLOCK_CAR] = (b"\x55", "police_replica_place")
 VEHICLE_PROBES[PLACE_POLICE_RETURN] = (b"\xc2", "police_replica_place_return")
 VEHICLE_PROBES[SET_ACTOR_ENABLED] = (b"\x55", "police_replica_enable")
-VEHICLE_PROBES[SET_ACTOR_ENABLED_RETURN] = (b"\xc2", "police_replica_enable_return")
 VEHICLE_PROBES[PROJECTILE_COLLISION] = (b"\x8b", "native_projectile_collision")
 VEHICLE_PROBES[PROJECTILE_COLLISION_RETURN] = (b"_", "native_projectile_collision_return")
 VEHICLE_PROBES[PROJECTILE_IMPULSE_START] = (b"\xd8", "native_projectile_impulse_start")
@@ -1415,6 +1414,7 @@ class RaceSetupTrace:
         self.hazard_call = None
         self.remote_spikes = {}
         self.remote_helicopters = {}
+        self.placed_spikes = {}
         self.placed_roadblock_cars = {}
         self.remote_projectiles = {}
         self.projectile_effects = deque(maxlen=64)
@@ -1498,6 +1498,7 @@ class RaceSetupTrace:
         self.last_hazard_capture = ()
         self.last_hazard_replication = ()
         self.remote_spikes.clear()
+        self.placed_spikes.clear()
         self.remote_helicopters.clear()
         self.placed_roadblock_cars.clear()
         self.remote_projectiles.clear()
@@ -1930,14 +1931,14 @@ class RaceSetupTrace:
                 return
         elif not (linked == entry and occupant == strip):
             return
-        if new:
+        # Against the place asked for last, not the strip's own: the game lays the strip on the road
+        # (VA 0x4C7B00), so its own never matched, and placing it again in every frame left no turn for
+        # the cars of the roadblock.
+        placed = self.placed_spikes.get(slot)
+        if (new or placed is None or placed[0] != strip or dist(placed[1][:3], pose[:3]) > 0.02
+                or dist(placed[1][3:], pose[3:]) > 0.01):
+            self.placed_spikes[slot] = strip, pose
             return PLACE_SPIKE, strip, (), pose, None
-        current = read_words(handle, body + 0x2A8, 12)
-        if current:
-            old_pose = unpack("<12f", pack("<12I", *current))
-            if (not valid_pose(old_pose) or dist(old_pose[:3], pose[:3]) > 0.02
-                    or dist(old_pose[3:], pose[3:]) > 0.01):
-                return PLACE_SPIKE, strip, (), pose, None
 
     def _release_hazard(self, handle, slot, spikes, helicopters, active_slots, table, count):
         if slot in self.remote_spikes:
@@ -3345,6 +3346,8 @@ class RaceSetupTrace:
         if offset == LAN_CLIENT_TICK:
             wanted = bool(self.sync is not None or self.observer_ticks or self.quota_patrol_slots or self.quota_race
                           or self.hazard_call is not None or self.observer_call is not None)
+        elif offset == SET_ACTOR_ENABLED:
+            wanted = self.sync is not None
         else:
             wanted = bool(self.vehicle_render_poses)
         if not wanted and address in self.armed:
@@ -3363,6 +3366,10 @@ class RaceSetupTrace:
             context.eax = state | 0xFFFF0000 if state & 0x8000 else state
             context.eip = base + LAN_CLIENT_TICK_NEXT
             self.frame_passed = True
+        elif offset == SET_ACTOR_ENABLED:               # push ebp
+            _write_data(handle, context.esp - 4, pack("<I", context.ebp))
+            context.esp -= 4
+            context.eip = address + 1
         else:                                           # test bl, bl
             value = context.ebx & 0xFF
             flags = context.eflags & ~0x8D5             # carry, parity, adjust, zero, sign, overflow
@@ -3409,6 +3416,7 @@ class RaceSetupTrace:
                                                      frame, data, 0, None)
                     elif kind == "unspike":
                         self.remote_spikes.pop(slot, None)
+                        self.placed_spikes.pop(slot, None)
                     elif kind == "seed_patrol":
                         entry, index, point, heading = detail
                         if context.eax & 0xFF and read_words(handle, entry + 0x1C, 1) == (native,):
@@ -4218,6 +4226,12 @@ class RaceSetupTrace:
         if self.sync is None:
             return True
         return slot in self.local_patrol_slots if self.paired_pursuit else self.sync.hosting
+
+    def _foreign_cop(self, slot: int) -> bool:
+        """Whether another PC runs this police car, as its driver's or as an AI cop, backup or roadblock car."""
+        if self.sync is None or slot not in self.quota_all_police or slot == self.quota_local_police:
+            return False
+        return slot in self.quota_police_slots or not self._owns_unit(slot)
 
     def _cop_elsewhere_near(self, handle, world: int, point) -> bool:
         """A police car of another PC within QUOTA_LOSE_DISTANCE: its pursuit is not seen in this game."""
@@ -5936,7 +5950,7 @@ class RaceSetupTrace:
         context.flags = X86_REGISTERS_WITH_FPU if netstats_probe or observer_probe else X86_REGISTERS
         try:
             require(get_context(thread, C.byref(context)))
-            every_frame = address - base == LAN_CLIENT_TICK or address - base in VEHICLE_RENDER_CALLS
+            every_frame = address - base in (LAN_CLIENT_TICK, SET_ACTOR_ENABLED, *VEHICLE_RENDER_CALLS)
             if not every_frame:                         # those stay: see _step_over
                 _write_byte(handle, address, original)
                 del self.armed[address]
@@ -5984,7 +5998,8 @@ class RaceSetupTrace:
             if name in ("police_replica_place", "police_replica_enable"):
                 placing = name == "police_replica_place"
                 end = PLACE_POLICE_RETURN if placing else SET_ACTOR_ENABLED_RETURN
-                self._arm(handle, base, end)
+                if placing:
+                    self._arm(handle, base, end)
                 arguments = read_words(handle, context.esp, 2)
                 foreign = context.ecx in self.foreign_patrols
                 replica = (context.ecx in self.remote_patrols.values()
@@ -5996,8 +6011,6 @@ class RaceSetupTrace:
                     context.eip = base + end
             elif name == "police_replica_place_return":
                 self._arm(handle, base, PLACE_ROADBLOCK_CAR)
-            elif name == "police_replica_enable_return":
-                self._arm(handle, base, SET_ACTOR_ENABLED)
             if name == "lan_race_end_check" and self.quota_race:
                 pending_finish = () if self.quota_end_allowed else (
                     self._quota_still_racing(handle, base, context.ecx) or (UNKNOWN_PLAYER,))
@@ -6078,8 +6091,18 @@ class RaceSetupTrace:
                         self.quota_finished.add(quota_lap[0])
             quota_bust_args = None
             if name == "quota_bust":
-                self._arm(handle, base, QUOTA_BUST_NEXT)
                 quota_bust_args = read_words(handle, context.esp + 4, 3)
+                if (quota_bust_args is not None and not self.quota_replaying
+                        and self._foreign_cop(quota_bust_args[0])):
+                    # The copy of another PC's police car: that PC says whom its car arrests.
+                    context.eip, = read_words(handle, context.esp, 1)
+                    context.esp += 16                   # ret 0xC
+                    self._arm(handle, base, QUOTA_BUST_HANDLER)
+                    self._quota_log({"probe": "lan_quota_copy_bust", "police_slot": quota_bust_args[0],
+                                     "suspect_slot": quota_bust_args[1]})
+                    quota_bust_args = None
+                else:
+                    self._arm(handle, base, QUOTA_BUST_NEXT)
             elif name == "quota_bust_rearm":
                 self._arm(handle, base, QUOTA_BUST_HANDLER)
             if netstats_probe:
@@ -6118,6 +6141,8 @@ class RaceSetupTrace:
         if name == "quota_bust":
             if quota_bust_args is not None and not self.quota_replaying:
                 police, suspect, _ = (unpack("<i", pack("<I", word))[0] for word in quota_bust_args)
+                if suspect in self.quota_busted:          # everybody knows
+                    return
                 if 0 <= suspect < 24:
                     self.quota_busted.add(suspect)
                     if suspect in self.quota_speeder_slots and (self.sync is None or self.sync.hosting):
