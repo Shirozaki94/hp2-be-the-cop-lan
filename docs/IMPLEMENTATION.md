@@ -190,7 +190,7 @@ Measured on the host after the first four: 16 to 25 % of the time instead of 60 
 
 ## A player arrested on his own PC
 
-A human racer is busted by damage on his own PC, which tells the others (`QUOTA_ARREST`). They take him out as well: nobody starts on him again, a pursuit of the credited driver ends with the usual arrest (VA 0x4A8C20, result 1), any other pursuit of him ends silently (`quota_drop`), then the race records him as busted. Log: `lan_quota_finished_elsewhere`. Before, only his own PC acted on it, and the police driver went on chasing the parked car.
+A human racer is busted by damage on his own PC, which tells the others (`QUOTA_ARREST`). They take him out as well: nobody starts on him again, a pursuit of the credited driver ends with the usual arrest (VA 0x4A8C20, result 1), any other pursuit of him ends silently (`quota_drop`), then the race records him as busted. Log: `lan_quota_finished_elsewhere`. His own screen shows the game's flashing "Busted!" for 5 s (`_quota_busted_text`): the HUD's Hud_BustedOverlay line (VA 0x4776E0), which only the single-player arrest scene turns on, gets its condition from the probe at VA 0x477711. Log: `lan_quota_busted_text` when the HUD drew it. Before, only his own PC acted on it, and the police driver went on chasing the parked car.
 
 ## Logs of the second PC
 

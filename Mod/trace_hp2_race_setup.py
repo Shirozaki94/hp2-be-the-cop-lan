@@ -504,6 +504,7 @@ BUST_SPEED, BUST_TIME = 0x14A4C, 0x14A50
 QUOTA_BUST_SPEED = 18.6        # mph, 30 km/h
 QUOTA_BUST_TIME = 2.0
 COP_NOTICE_SECONDS = 4.0
+QUOTA_BUSTED_SECONDS = 5.0     # the game's flashing "Busted!" on an arrested racer's own screen
 POLICE_ROSTER_SPAWN = 0x0C8DFD
 POLICE_PATROL_REGISTERED = 0x0ABACD
 POLICE_RESERVE_REGISTERED = 0x0ABB15
@@ -3735,8 +3736,10 @@ class RaceSetupTrace:
                         self._quota_log({"probe": "lan_quota_race_end", "seconds": QUOTA_END_SECONDS})
                     elif kind == "quota_arrest":
                         police, record = detail
+                        after = self._cop_slot_state(handle, record)
                         self._quota_log({"probe": "lan_quota_arrest_applied", "police_slot": police,
-                                         "suspect_slot": slot, "suspect_after": self._cop_slot_state(handle, record)})
+                                         "suspect_slot": slot, "suspect_after": after})
+                        self._quota_busted_text(handle, base, slot, after)
                     elif kind == "manual_arrest":
                         self._complete_cop_arrest(handle, base, detail)
                     elif kind == "radio":
@@ -4051,6 +4054,14 @@ class RaceSetupTrace:
         identity, status = (read_words(handle, client + 0x178, 2) if client else None) or (0xFFFFFFFF, 0)
         slot = identity >> 16
         return slot if status & 0xFFFF == 9 and slot < LAN_MAX_HUMANS else None
+
+    def _quota_busted_text(self, handle, base: int, slot: int, after: str) -> None:
+        """A racer of this PC was arrested: the game's own "Busted!" (Hud_BustedOverlay) for a few seconds."""
+        if after != "busted" or slot != self.quota_local_racer:
+            return
+        self.cop_hud_seen = False
+        self.cop_notice_until = monotonic() + QUOTA_BUSTED_SECONDS
+        self._arm(handle, base, COP_BUSTED_HUD)
 
     def _quota_log(self, payload: dict) -> None:
         with self.report.open("a", encoding="utf-8") as file:
@@ -6430,7 +6441,8 @@ class RaceSetupTrace:
                 if not self.cop_hud_seen:
                     self.cop_hud_seen = True
                     with self.report.open("a", encoding="utf-8") as file:
-                        file.write(json.dumps({"probe": "lan_manual_arrest_hud",
+                        file.write(json.dumps({"probe": "lan_quota_busted_text"} if self.quota_race else
+                                              {"probe": "lan_manual_arrest_hud",
                                                "suspect_slot": SUSPECT_SLOT}) + "\n")
             elif name == "cop_remote_audio" and self.cop_audio_actor:
                 channel, = read_words(handle, context.edi + 0xC, 1) or (None,)

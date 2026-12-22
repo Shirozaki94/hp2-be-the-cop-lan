@@ -1737,6 +1737,20 @@ class QuotaTick(unittest.TestCase):
             self.assertEqual(t._load_whole_ground(None, BASE, track)["status"], "no meshes")
             self.assertEqual(g.mem.read_words(None, page, 1), (0,))
 
+    def test_arrested_racer_sees_busted(self):
+        self.end_setup()
+        armed = []
+        self.t._arm = lambda h, b, offset: armed.append(offset)
+        self.t.quota_local_racer = 1
+        self.t.cop_notice_until = 0.0
+        self.t._quota_busted_text(None, BASE, 10, "busted")        # an AI racer
+        self.t._quota_busted_text(None, BASE, 1, "racing")         # not taken out
+        self.assertEqual((armed, self.t.cop_notice_until), ([], 0.0))
+        with mock.patch.object(tr, "monotonic", lambda: 50.0):
+            self.t._quota_busted_text(None, BASE, 1, "busted")
+        self.assertEqual((armed, self.t.cop_notice_until), ([tr.COP_BUSTED_HUD], 50.0 + tr.QUOTA_BUSTED_SECONDS))
+        self.t.cop_notice_until = 0.0
+
     def test_support_is_shared_by_drivers_and_ai_cops(self):
         self.end_setup()
         self.t.quota_local_police = 0
