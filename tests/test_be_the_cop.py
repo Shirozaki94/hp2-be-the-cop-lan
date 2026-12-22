@@ -878,6 +878,35 @@ class QuotaTick(unittest.TestCase):
             step(40.0, dt=1.0)
             self.assertAlmostEqual(damage(), before - tr.AI_REPAIR_RATE, places=3)
 
+    def test_flat_tyres_come_back_after_15_seconds_without_a_pursuit(self):
+        self.end_setup()
+        controller, entry = 0x1D00_0000, 0x1D10_0000
+        put, tyres = self.game.mem.put, ACTORS[1] + tr.FLAT_TYRES
+        self.t.sync = None
+        self.t.quota_speeder_humans = frozenset()
+        put(entry + 0x2C, controller)
+        put(entry + tr.SUSPECT_STATE, 2)
+        put(tyres, 3, 1000)
+        put(controller + tr.SPIKE_HIT, 1)
+        with mock.patch.object(type(self.t), "_suspect_entries", lambda *a: (entry,)), \
+                mock.patch.object(type(self.t), "_controller_of", lambda *a: (controller, (0, 0, 0))):
+            check = lambda now: self.t._quota_tyre_tick(None, BASE, STATE, WORLD, now)
+            check(10.0)
+            check(40.0)                                  # chased all along: still flat
+            self.assertEqual(self.game.mem.read_words(None, tyres, 1), (3,))
+            put(entry + tr.SUSPECT_STATE, 0)
+            check(41.0)
+            check(54.0)
+            self.assertEqual(self.game.mem.read_words(None, tyres, 1), (3,))
+            put(entry + tr.SUSPECT_STATE, 2)             # a new pursuit starts the 15 seconds again
+            check(54.5)
+            put(entry + tr.SUSPECT_STATE, 0)
+            check(69.0)
+            self.assertEqual(self.game.mem.read_words(None, tyres, 1), (3,))
+            check(69.6)
+            self.assertEqual(self.game.mem.read_words(None, tyres, 2), (0, 0xFFFFFFFF))
+            self.assertEqual(self.game.mem.byte(controller + tr.SPIKE_HIT), 0)
+
     def test_f6_in_a_pursuit_jumps_ahead_of_the_chased_racer(self):
         nodes = [(10.0 * i, 0.0, 0.0) for i in range(-80, 80)]
         self.game.place(0, (-400.0, 0.0, 0.0), (0.0, 0.0, 0.0))

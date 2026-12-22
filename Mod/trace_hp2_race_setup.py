@@ -408,6 +408,14 @@ AI_SPIKE_DAMAGE = 20.0         # first flat tyre, and at least this for hitting 
 AI_REPAIR_RATE = 1.0           # % a second while nobody chases the racer
 AI_DAMAGE_SPEED = ((75.0, 0.75), (50.0, 0.85), (25.0, 0.93))   # from this damage on: share of its speed
 FLAT_TYRES = 0x1F10            # actor: one bit per flat tyre (VA 0x429050)
+# Spikes: the game's test (VA 0x4C2FC0) skips a racer nobody chases (`jne` at VA 0x4C2FE1); in Be the Cop
+# it is a `jmp`, so a strip flattens every racer's tyres. A racer that stays without a pursuit for
+# TYRE_REPAIR_SECONDS gets them back, as the game's car reset does (VA 0x4290A0).
+SPIKE_IMMUNE = 0x0C2FE1
+SPIKE_IMMUNE_CODE, SPIKE_ALL_CODE = b"\x75\x17", b"\xeb\x17"
+SPIKE_HIT = 0x244              # controller: drove over spikes (byte)
+TYRE_REPAIR_SECONDS = 15.0
+TYRE_CHECK_SECONDS = 0.25
 # The speed share: every AI car's driving routine (vtable +0x84, VA 0x4A50E0) gets the speed it should
 # drive; at VA 0x4A5140 the mod multiplies it for the controllers (esi) in its table.
 AI_DRIVE = 0x0A5140
@@ -1181,6 +1189,8 @@ class RaceSetupTrace:
         self.ai_damage = {}
         self.ai_speed_shares = {}
         self.bust_rule_set = False
+        self.flat_tyres = {}
+        self.tyre_check_at = 0.0
         self.ground_track = 0
         self.ground_parts = []
         self.ground_data = 0
@@ -3611,6 +3621,8 @@ class RaceSetupTrace:
         self.ai_damage = {}
         self.ai_speed_shares = {}
         self.bust_rule_set = False
+        self.flat_tyres = {}
+        self.tyre_check_at = 0.0
         self.quota_config = config
         self.quota_grid_config = config
         self.quota_grid_pass = 0
@@ -3623,7 +3635,7 @@ class RaceSetupTrace:
             self.sync_cars = tuple(read_words(handle, config + 0xF8 + s * 0x54 + 0x3C, 1)[0]
                                    for s in range(total))
         return {"status": "police roster", "drivers": drivers, "support": support, "suspects": suspects,
-                "cop_units": units, "backups": patrol_cars - first,
+                "spikes": self._set_spike_rule(handle, base, True), "cop_units": units, "backups": patrol_cars - first,
                 "ai_police": len(QUOTA_AI_POLICE), "ai_reserves": len(reserves),
                 "class": _quota_class(setting), "class_setting": setting,
                 "ai_police_cars": police_cars[human_cops:], "speeder_cars": speeder_cars[:len(speeders)],
@@ -4365,6 +4377,7 @@ class RaceSetupTrace:
         if self.quota_local_police is not None and not self.quota_cuffo_armed:
             self.quota_cuffo_armed = True
             self._arm(handle, base, CUFFO_VIEWER)
+        self._quota_tyre_tick(handle, base, state, world, now)
         end = (self._quota_end_action(handle, base) or self._quota_escape_action(handle, base)
                or self._quota_show_action(handle, base) or self._quota_siren_action(handle, base, world)
                or self._quota_patrol_place_action(handle, base, world)
@@ -4641,7 +4654,7 @@ class RaceSetupTrace:
                                     round(hit["jolt"], 1))
             tyres, = read_words(handle, actor + FLAT_TYRES, 1) or (0,)
             flat = bool(tyres & 0x0F)
-            if flat and not car["flat"] and entry:
+            if flat and not car["flat"]:
                 chaser, = (read_words(handle, leader + 0x170, 1) if leader else None) or (0,)
                 _, by = (read_words(handle, chaser + 0x6E8, 2) if chaser else None) or (0, UNKNOWN_PLAYER)
                 self._ai_damage(slot, car, by, AI_SPIKE_DAMAGE, "spikes", None)
@@ -4677,6 +4690,64 @@ class RaceSetupTrace:
             self.ai_speed_shares = shares
             self._quota_log({"probe": "lan_quota_ai_speed", "status": status, "shares": sorted(shares.values())})
         return arrest
+
+    @staticmethod
+    def _set_spike_rule(handle, base: int, everyone: bool) -> str:
+        wanted, other = ((SPIKE_ALL_CODE, SPIKE_IMMUNE_CODE) if everyone else (SPIKE_IMMUNE_CODE, SPIKE_ALL_CODE))
+        code = C.create_string_buffer(2)
+        if not read_process(handle, base + SPIKE_IMMUNE, code, 2, None) or code.raw not in (wanted, other):
+            return "code differs"
+        if code.raw == other:
+            _write_data(handle, base + SPIKE_IMMUNE, wanted)
+            flush_instruction_cache(handle, base + SPIKE_IMMUNE, 2)
+        return "everyone" if everyone else "chased"
+
+    def _quota_tyre_tick(self, handle, base: int, state: int, world: int, now: float) -> None:
+        """Give a racer its tyres back after TYRE_REPAIR_SECONDS without a pursuit.
+
+        Each PC looks after the racers it drives: its own human racer and, as the owner, the AI racers.
+        """
+        if not world or now < self.tyre_check_at:
+            return
+        self.tyre_check_at = now + TYRE_CHECK_SECONDS
+        slots = set()
+        if self.sync is None or self.sync.hosting:
+            slots |= self.quota_speeder_slots - self.quota_speeder_humans
+        local = self._local_lan_slot(handle, state) if self.quota_speeder_humans else None
+        if local in self.quota_speeder_humans:
+            slots.add(local)
+        chased = None
+        for slot in sorted(slots):
+            actor, _ = self._human_actor(handle, world, slot)
+            tyres, = (read_words(handle, actor + FLAT_TYRES, 1) if actor else None) or (0,)
+            if not tyres & 0x0F:
+                self.flat_tyres.pop(slot, None)
+                continue
+            if chased is None:
+                chased = {suspect for entry in self._suspect_entries(base)
+                          for suspect, active in [(read_words(handle, entry + 0x2C, 1) or (0,))
+                                                  + (read_words(handle, entry + SUSPECT_STATE, 1) or (0,))]
+                          if active in (1, 2, 3)}
+            controller, point = self._controller_of(handle, world, slot)
+            pursued = controller in chased
+            if slot == local and self.sync is not None and not pursued and point is not None:
+                # The pursuit of a human racer runs on the police driver's PC: a cop near him counts.
+                pursued = any(place is not None
+                              and sum((a - b) ** 2 for a, b in zip(place, point)) <= QUOTA_LOSE_DISTANCE ** 2
+                              for place in (self._controller_of(handle, world, cop)[1]
+                                            for cop in (*self.quota_police_slots, *self.quota_ai_police)))
+            if slot not in self.flat_tyres:
+                self._quota_log({"probe": "lan_quota_tyres", "slot": slot, "status": "flat",
+                                 "tyres": tyres & 0x0F, "chased": pursued})
+            since = now if pursued else self.flat_tyres.get(slot, now)
+            self.flat_tyres[slot] = since
+            if now - since >= TYRE_REPAIR_SECONDS:
+                _write_data(handle, actor + FLAT_TYRES, b"\x00")
+                _write_data(handle, actor + FLAT_TYRES + 4, b"\xff" * 4)
+                if controller:
+                    _write_data(handle, controller + SPIKE_HIT, b"\x00")
+                del self.flat_tyres[slot]
+                self._quota_log({"probe": "lan_quota_tyres", "slot": slot, "status": "repaired"})
 
     def _ai_damage(self, slot: int, car: dict, by: int, amount: float, kind: str, jolt) -> None:
         car["by"][by] = car["by"].get(by, 0.0) + amount
@@ -5811,6 +5882,7 @@ class RaceSetupTrace:
             self.quota_race = False
             if self.cop_units_page:
                 _write_data(handle, self.cop_units_page, bytes(20))   # other races: the game's own rules
+            self._set_spike_rule(handle, base, False)
             if self.ai_drive_page:
                 _write_data(handle, self.ai_drive_page, bytes(4))
             self.ai_damage, self.ai_speed_shares = {}, {}
