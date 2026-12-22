@@ -1445,7 +1445,8 @@ class QuotaTick(unittest.TestCase):
             self.assertEqual((routine, this, args), (tr.PURSUIT_ROADBLOCK, manager, (entry,)))
             self.t._quota_ai_called(None, BASE, 1, entry, "roadblock", controller)
             now[0] = 131.0
-            put(helis[0] + 0x15C, 1)                   # one is out: the other stays the driver's
+            self.t.quota_cuffo_actor = ACTORS[1]
+            put(helis[0] + 0x15C, 1)                   # one is out: the other stays the chasing driver's
             self.assertIsNone(call())
             put(helis[0] + 0x15C, 0)
             now[0] = 134.0
@@ -1453,6 +1454,19 @@ class QuotaTick(unittest.TestCase):
             self.assertEqual(self.game.mem.bytes[entry + 0x14], 1)
             now[0] = 200.0
             self.assertIsNone(call())                  # each once per pursuit
+            # One helicopter on the track: an AI cop uses it while the driver chases nobody ...
+            put(BASE + tr.HELICOPTER_POOL, helis[0], 0, 1)
+            self.t.quota_cuffo_actor = 0
+            self.t.quota_ai_calls[1]["done"].discard("helicopter")
+            now[0] = 210.0
+            self.assertEqual(call()[2][0], tr.QUOTA_CALL_SPEECH["helicopter"])
+            put(helis[0] + 0x15C, 0x0101, 0)            # taken and in the air
+            put(entry + 0x30, helis[0])
+            self.assertIsNone(call())
+            self.t.quota_cuffo_actor = ACTORS[1]       # ... and gives it up when he starts a pursuit
+            self.assertEqual(call()[:3], (tr.HELICOPTER_LEAVE, helis[0], ()))
+            self.assertEqual(self.game.mem.read_words(None, entry + 0x30, 1), (0,))
+        self.assertIn("lan_quota_backup_place", self.t.report.read_text())
 
     def test_turn_matrix_follows_the_road(self):
         # Car axes as rows, forward along +x; the road turns to +z.
