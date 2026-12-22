@@ -2,11 +2,24 @@
 
 This project develops a human police role for private LAN races and builds on the [Hot Pursuit 2 LAN mod](https://github.com/Shirozaki94/hp2-lan-mod).
 
-The experimental PC 242 LAN base adds native AI racers, civilian traffic, police and synchronized radio. In a two-player LAN Single Race, each PC simulates two patrol cars and two reserves and sends their poses to the other PC. The race uses a 16-vehicle budget with two pilots, three bots, eight police cars and three civilian cars.
+It adds **Be the Cop** to the LAN race types of PC build 242: up to 2 human police drivers and 2 AI cops against human and AI racers, 16 cars in all. It also runs alone on one PC.
 
-The mod runs on Windows against the identified 32-bit PC 242 build. It uses Python 3.10 or later and its standard library. The source checkout requires a local test copy of the game and a separate LAN configuration. See [Testing on two PCs](docs/TESTING.md) for setup, launch and what to capture. See [Implementation and open questions](docs/IMPLEMENTATION.md) for the architecture and remaining investigations.
+- Pick Racer or Police in the game's own Choose Car dialog; police cars of the host's class.
+- Every cop, human or AI, runs its own pursuit with its own unit number, and calls backup, roadblocks or spikes, and the helicopter. Support lights stars: backup 1, helicopter 2, roadblock or spikes 2.
+- Damage as in the PS2 version: hits, spikes and roadblocks slow a racer down, and at 100 % it is arrested. Repaired slowly while nobody chases it.
+- Spikes flatten the tyres of every racer; they are back after 15 seconds without a pursuit.
+- A suspect more than 250 m away for 5 seconds has escaped. A busted racer is out. The race ends when every racer has finished or is busted.
+- F6 jumps ahead of the leading racer or of your suspect.
 
-The experimental [Be the Cop LAN mode](docs/TESTING.md#be-the-cop) gives the host a stock police livery, a siren on F7, and a manual arrest on F8 in a two-driver LAN Single Race. The host validates the arrest and both PCs apply the result through the game's LAN race routine.
+Played so far by one person against the AI. A race on two PCs in this mode has not been tested yet; see [Porting guide](docs/PORTING.md#not-tested).
+
+The mod runs on Windows against the identified 32-bit PC 242 build. It uses Python 3.10 or later and its standard library, changes the running game and a private copy of it, and never the installed game. The game itself is not included.
+
+| Document | For |
+| --- | --- |
+| [Porting guide](docs/PORTING.md) | Addresses, structures, patches and values, for use in another mod |
+| [Implementation](docs/IMPLEMENTATION.md) | How each part works and why |
+| [Testing](docs/TESTING.md) | Setup, what to check and what the logs should show |
 
 | File | Purpose |
 | --- | --- |
@@ -14,6 +27,8 @@ The experimental [Be the Cop LAN mode](docs/TESTING.md#be-the-cop) gives the hos
 | `Mod/lan_vehicle_sync.py` | Authenticated UDP replication, event delivery and pose interpolation |
 | `Mod/capture_hp2_crash.py` | Windows process debugger and JSONL exception capture |
 | `Mod/lan_tools.py` | Configuration, UDP connectivity test and race reports |
+| `tools/emulate_patches.py` | Checks the engine patches on the game's code in an emulator (needs `unicorn` and `pefile`) |
+| `tests/test_be_the_cop.py` | Unit tests, without the game |
 | `HP2LanLauncher.cs` | Source of the optional Windows launcher for a portable install |
 
 ## Scripts (Windows)

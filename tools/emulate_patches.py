@@ -1,0 +1,188 @@
+"""Run the mod's code patches on the game's own code in an x86 emulator, without starting the game.
+
+    pip install unicorn pefile
+    python tools/emulate_patches.py Joc/HP2RampTest.exe
+
+Stock and patched behaviour of: backup car pick (VA 0x4AB6C0), radio number of an AI cop (VA 0x524BE0,
+0x5261F0), wanted speed of a damaged AI racer (VA 0x4A5140), spike test (VA 0x4C2FC0).
+"""
+import hashlib
+import struct
+import sys
+from pathlib import Path
+
+import pefile
+from unicorn import UC_ARCH_X86, UC_MODE_32, Uc
+from unicorn.x86_const import (UC_X86_REG_EAX, UC_X86_REG_EBP, UC_X86_REG_EBX, UC_X86_REG_ECX, UC_X86_REG_EDI,
+                               UC_X86_REG_EDX, UC_X86_REG_EIP, UC_X86_REG_ESI, UC_X86_REG_ESP)
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path[:0] = [str(ROOT / "tests"), str(ROOT / "Mod")]
+try:
+    import test_be_the_cop as host         # stands in for the Windows API elsewhere
+    tr = host.tr
+except ImportError:
+    import trace_hp2_race_setup as tr
+
+BASE = 0x400000
+END, STUB = 0x10180000, 0x10180100
+PAGE, MANAGER, ENTRY, STACK, GAME, SPEECH, PLAYERS, VTABLE = (0x10000000 + i * 0x10000 for i in range(8))
+DRIVE, CONTROLLER, ACTOR, TYPE, STRIP = 0x10190000, 0x10110000, 0x10120000, 0x10130000, 0x10150000
+
+
+def unit(index: int) -> int:
+    return 0x10100000 + index * 0x1000
+
+
+class Emulator:
+    def __init__(self, path: Path):
+        image = pefile.PE(str(path), fast_load=True)
+        self.uc = Uc(UC_ARCH_X86, UC_MODE_32)
+        self.uc.mem_map(BASE, (image.OPTIONAL_HEADER.SizeOfImage + 0xFFFF) & ~0xFFF)
+        for section in image.sections:
+            data = section.get_data()[:max(section.Misc_VirtualSize, 1)]
+            self.uc.mem_write(BASE + section.VirtualAddress, data or b"\0")
+        self.uc.mem_map(0x10000000, 0x200000)
+        self.write(STUB, b"\xc2\x04\x00")
+        self.put(VTABLE, *([STUB] * 64))
+        self.code, self.jumps = tr.cop_units_code(PAGE + 0x100, BASE, PAGE)
+
+    def write(self, address, data):
+        self.uc.mem_write(address, bytes(data))
+        self.uc.ctl_flush_tb()
+
+    def put(self, address, *words):
+        self.write(address, struct.pack(f"<{len(words)}I", *(w & 0xFFFFFFFF for w in words)))
+
+    def get(self, address):
+        return struct.unpack("<I", self.uc.mem_read(address, 4))[0]
+
+    def expect(self, rva, original):
+        assert bytes(self.uc.mem_read(BASE + rva, len(original))) == original, f"other code at RVA {rva:#x}"
+
+    def call(self, rva, this, *args):
+        """thiscall that has to give back the stack and the saved registers."""
+        self.put(STACK + 0x8000, END, *args)
+        saved = {UC_X86_REG_EBX: 1, UC_X86_REG_ESI: 2, UC_X86_REG_EDI: 3, UC_X86_REG_EBP: 4}
+        for register, value in saved.items():
+            self.uc.reg_write(register, value)
+        self.uc.reg_write(UC_X86_REG_ESP, STACK + 0x8000)
+        self.uc.reg_write(UC_X86_REG_ECX, this)
+        self.uc.emu_start(BASE + rva, END, count=20000)
+        assert self.uc.reg_read(UC_X86_REG_EIP) == END
+        assert self.uc.reg_read(UC_X86_REG_ESP) == STACK + 0x8004 + 4 * len(args)
+        assert all(self.uc.reg_read(register) == value for register, value in saved.items())
+        return self.uc.reg_read(UC_X86_REG_EAX)
+
+    # Units 0 and 1 are the AI cops, 2 to 4 the backup cars, 9 the police driver.
+    def scene(self, leader, busy=()):
+        self.put(MANAGER, *(unit(i) for i in range(5)))
+        self.write(MANAGER + 0x50, struct.pack("<HH", 5, 4))
+        for i in range(10):
+            car = unit(i)
+            self.write(car, bytes(0x400))
+            self.put(car, VTABLE, car + 0x300)
+            self.put(car + 0x304, 0x20, 0x20, 0x20, 0x20)
+            self.put(car + 0x24, VTABLE)
+            self.put(car + 0x234, i)
+            self.put(car + 0x23C, 3 if i in busy else 0)
+        self.write(ENTRY, bytes(0x80))
+        self.put(ENTRY + 0x1C, leader)
+        self.put(ENTRY + 0x28, 1)
+
+    def backup(self, leader, busy=()):
+        self.scene(leader, busy)
+        taken = self.call(tr.COP_BACKUP, MANAGER, ENTRY, 7) & 0xFF
+        return (self.get(ENTRY + 0x20) - unit(0)) // 0x1000 if taken else None
+
+    def voice(self, leader):
+        self.scene(leader)
+        value = self.call(0x1261F0, SPEECH, ENTRY)
+        return value - (1 << 32) if value >> 31 else value
+
+    def channel(self, index):
+        self.put(SPEECH + 0x40, -1, -1, -1)
+        self.call(tr.COP_CHANNEL, SPEECH, 1, index)
+        return self.get(SPEECH + 0x44)
+
+    def wanted_speed(self, controller, speed, table):
+        self.put(DRIVE, len(table))
+        for i, (owner, share) in enumerate(table):
+            self.write(DRIVE + 0x10 + 8 * i, struct.pack("<If", owner, share))
+        self.uc.reg_write(UC_X86_REG_EBP, STACK)
+        self.uc.reg_write(UC_X86_REG_ESI, controller)
+        self.write(STACK + 8, struct.pack("<f", speed))
+        self.uc.emu_start(DRIVE + 0x800, BASE + tr.AI_DRIVE_NEXT, count=200)
+        return round(struct.unpack("<f", struct.pack("<I", self.uc.reg_read(UC_X86_REG_EDX)))[0], 2)
+
+    def flat_tyres(self, pursuit, everyone):
+        self.write(BASE + tr.SPIKE_IMMUNE, tr.SPIKE_ALL_CODE if everyone else tr.SPIKE_IMMUNE_CODE)
+        self.write(CONTROLLER, bytes(0x400))
+        self.write(ACTOR, bytes(0x2000))
+        self.put(CONTROLLER + 4, TYPE)
+        self.put(TYPE, 0, 0x20, 0x20, 0x20, 0x20)
+        self.put(CONTROLLER + 0x24, VTABLE + 0x200)
+        self.put(CONTROLLER + 0x2C, pursuit)
+        self.put(CONTROLLER + 0xD4, 1)
+        self.put(CONTROLLER + 0x170, ACTOR)
+        self.put(ACTOR + 0x6E8, ACTOR + 0x100)
+        self.put(STRIP + 0xD4, 1)
+        self.put(CONTROLLER + 0xC, STRIP)
+        self.call(0x0C2FC0, CONTROLLER)
+        return self.get(ACTOR + tr.FLAT_TYRES) & 0x0F
+
+
+def main() -> int:
+    path = Path(sys.argv[1])
+    if hashlib.sha256(path.read_bytes()).hexdigest() != tr.BUILD_SHA256:
+        print("Not the PC 242 executable this mod knows")
+        return 1
+    e, driver, cops = Emulator(path), unit(9), (unit(0), unit(1))
+    for rva, original in ((tr.COP_BACKUP, tr.COP_BACKUP_CODE), (tr.COP_CHANNEL, tr.COP_CHANNEL_CODE),
+                          (tr.COP_VOICE, tr.COP_VOICE_CODE), (tr.AI_DRIVE, tr.AI_DRIVE_CODE),
+                          (tr.SPIKE_IMMUNE, tr.SPIKE_IMMUNE_CODE)):
+        e.expect(rva, original)
+    e.write(0x4AFDF0, b"\x33\xc0\xc3")                       # not needed here: is this unit an AI cop
+    e.put(BASE + tr.GAME_STATE_POINTER, GAME)
+    e.put(GAME + 0x4C, PLAYERS)
+    e.put(GAME + 0x54, SPEECH)
+    e.put(PLAYERS + 0x148C4, driver, 0)
+    results = []
+
+    def check(name, value, expected):
+        results.append(value == expected)
+        print("ok  " if value == expected else "FAIL", name, value, "" if value == expected else f"expected {expected}")
+
+    check("stock: the driver's backup is AI cop", e.backup(driver), 0)
+    check("stock: radio channel of the first AI cop (the driver's own)", e.channel(0), 0)
+    check("stock: voice of an AI cop's pursuit", e.voice(cops[0]), -1)
+    e.write(PAGE + 0x100, e.code)
+    for rva, patch in e.jumps.items():
+        e.write(BASE + rva, patch)
+    e.put(PAGE, 5, 2, 3, 4, 1)
+    check("backup cars of driver, AI cop 1, AI cop 2", [e.backup(c) for c in (driver, *cops)], [2, 3, 4])
+    check("driver's backup while both AI cops chase", e.backup(driver, (0, 1)), 2)
+    check("driver's backup while his own is out", e.backup(driver, (2,)), None)
+    check("voices of driver, AI cop 1, AI cop 2", [e.voice(c) for c in (driver, *cops)], [0, 1, 2])
+    check("channels of AI cops 1 and 2", [e.channel(i) for i in (0, 1)], [1, 2])
+    e.put(PAGE, 0, 0, 0, 0, 0)
+    check("switched off: stock again", (e.backup(driver), e.voice(cops[0])), (0, -1))
+    e.write(DRIVE + 0x800, tr.ai_drive_code(DRIVE + 0x800, BASE, DRIVE))
+    table = [(0x111, 0.93), (0x222, 0.75)]
+    check("wanted 40 m/s: damaged, badly damaged, healthy",
+          [e.wanted_speed(c, 40, table) for c in (0x111, 0x222, 0x333)], [37.2, 30.0, 40.0])
+    # A racer (kind 1) with one strip near it and two wheels on it; no sound.
+    e.write(STUB + 0x10, b"\xb8\x01\x00\x00\x00\xc3")
+    e.put(VTABLE + 0x200, *([STUB + 0x10] * 4))
+    e.write(0x4AFF10, b"\xb8\x01\x00\x00\x00\xc3")
+    e.write(0x4AFE70, b"\x8b\xc1\xc3")
+    e.write(0x4C7430, b"\xb8\x03\x00\x00\x00\xc2\x04\x00")
+    e.write(0x519020, b"\xc3")
+    check("stock spikes: nobody chases him, chased", [e.flat_tyres(p, False) for p in (0, ENTRY)], [0, 3])
+    check("mod spikes: nobody chases him, chased", [e.flat_tyres(p, True) for p in (0, ENTRY)], [3, 3])
+    print(f"{sum(results)} of {len(results)} as expected")
+    return 0 if all(results) else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
