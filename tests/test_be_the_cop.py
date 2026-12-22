@@ -219,11 +219,21 @@ class SyncLayer(unittest.TestCase):
         now = pump(host, guest, 15)
         self.assertEqual(guest.chases(now), {1: (3, 0)})
         self.assertEqual(host.chases(now), {1: (lvs.NOT_CHASED, 42)})
-        host._accept_chases(("127.0.0.1", 9), 1, pack("<Q3B", host.stream, 1, 9, 0), now)    # not a star count
+        host._accept_chases(("127.0.0.1", 9), 1, pack("<QI3B", host.stream, 0, 1, 9, 0), now)    # not a star count
         self.assertEqual(host.remote_chases[("127.0.0.1", 9)][2], {})
         self.assertEqual(guest.chases(now + 1), {})
         self.assertEqual(lvs.LanVehicleSync._merge_chases([{1: (2, 10)}, {1: (lvs.NOT_CHASED, 50)}, {1: (5, 0)}]),
                          {1: (5, 50)})
+
+    def test_sirens_reach_the_other_pc_and_expire(self):
+        host, guest = self.connect()
+        host.own_sirens, guest.own_sirens = 1 << 1 | 1 << 6, 1 << 3
+        now = pump(host, guest, 15)
+        self.assertEqual((guest.sirens(now), host.sirens(now)), (1 << 1 | 1 << 6, 1 << 3))
+        host.own_sirens = 0
+        now = pump(host, guest, 40)
+        self.assertEqual(guest.sirens(now), 0)
+        self.assertEqual(host.sirens(now + 1), 0)                 # the other PC is gone
 
     def test_cop_events_arrive_in_order(self):
         host, guest = self.connect()
@@ -260,13 +270,13 @@ class SyncLayer(unittest.TestCase):
         self.assertEqual([(e[1], e[2]) for e in got], [(lvs.COP_ARREST, 1)])
 
     def test_quota_target_round_trip(self):
-        for police in range(-1, 9):
-            for suspect in range(24):
+        for police in range(-1, 14):
+            for suspect in range(16):
                 target = lvs.quota_target(police, suspect)
                 self.assertLess(target, lvs.UNKNOWN_PLAYER)
                 self.assertEqual(lvs.quota_slots(target), (police, suspect))
-        self.assertIsNone(lvs.quota_target(9, 0))
-        self.assertIsNone(lvs.quota_target(0, 24))
+        self.assertIsNone(lvs.quota_target(14, 0))
+        self.assertIsNone(lvs.quota_target(0, 16))
 
     def test_guest_bust_reaches_everyone_once(self):
         host, guest = self.connect()
@@ -760,12 +770,12 @@ class NativeBeTheCopRoster(unittest.TestCase):
                 self.assertEqual(row[16], tr.POLICE_LIVERY)       # police colours on every PC's screen
             self.assertEqual((self.row(g, 2)[2], self.row(g, 2)[15]), (0, 3))
             # AI police, then speeders on grid places the human racer does not use.
-            speeders = [self.row(g, s) for s in range(9, 15)]
+            speeders = [self.row(g, s) for s in range(11, 16)]     # with the human racer six
             self.assertNotIn(5, [r[5] for r in speeders])
             self.assertEqual(t.sync_cars, (self.row(g, 0)[15], self.row(g, 1)[15], 3))
-            self.assertEqual(t.quota_racer_slots, (0, 1, 2, 9, 10, 11, 12, 13, 14))
+            self.assertEqual(t.quota_racer_slots, (0, 1, 2, 11, 12, 13, 14, 15))
             rosters[local_slot] = [tuple(v for i, v in enumerate(self.row(g, s)) if i not in (0, 1, 2))
-                                   for s in range(15)]
+                                   for s in range(16)]
         # Apart from the local/remote flags, every PC builds the same roster.
         self.assertEqual(rosters[0], rosters[1])
         self.assertEqual(rosters[1], rosters[2])
@@ -777,13 +787,13 @@ class NativeBeTheCopRoster(unittest.TestCase):
         t, result = self.build(g, sync_settings=("127.0.0.1", KEY))
         self.assertEqual([d["role"] for d in result["drivers"]], ["police", "police"])
         police = [self.row(g, s) for s in range(2, 10)]
-        self.assertEqual([(r[2], r[3]) for r in police], [(1, 0)] * 4 + [(1, 1)] * 4)  # AI cops, backups, reserves
-        self.assertEqual(len(t.police_rows), tr.QUOTA_PAIRED_POLICE)
+        self.assertEqual([(r[2], r[3]) for r in police], [(1, 0)] * 6 + [(1, 1)] * 2)  # AI cops, four backups, reserves
+        self.assertEqual(len(t.police_rows), 8)
         self.assertEqual(t.quota_speeder_slots, frozenset(range(10, 16)))
         self.assertEqual(g.mem.read_words(None, self.CONFIG + 0xA8, 1), (16,))
 
     def test_each_pc_uses_the_backup_car_it_runs(self):
-        for slot, hosting, own, channel in ((1, 1, 2, 1), (0, 0, 3, 0), (0, 1, 2, 0), (1, 0, 3, 1)):
+        for slot, hosting, own, channel in ((1, 1, 3, 1), (0, 0, 2, 0), (0, 1, 2, 0), (1, 0, 3, 1)):
             g = Game(slot)
             self.lan_race(g, total=2, humans=2)
             for s in (0, 1):
@@ -792,8 +802,40 @@ class NativeBeTheCopRoster(unittest.TestCase):
             units = []
             with mock.patch.object(tr.RaceSetupTrace, "_set_cop_units", lambda s, h, b, data: units.append(data)), \
                     mock.patch.object(tr.RaceSetupTrace, "_lan_hosting", staticmethod(lambda h, b: bool(hosting))):
-                self.build(g, sync_settings=("127.0.0.1", KEY))
-            self.assertEqual(units, [(4, own, 0xFF, 0xFF, 2, channel)])
+                t, _ = self.build(g, sync_settings=("127.0.0.1", KEY))
+            self.assertEqual(units, [(6, own, 4, 5, 2, channel)])
+            # Rows 2 and 3 are the AI cops, 4 and 5 the drivers' backups, 6 and 7 theirs, 8 and 9 for roadblocks.
+            mine = t.quota_host_units if hosting else set(range(2, 10)) - t.quota_host_units
+            ai_cop = 2 if hosting else 3
+            self.assertEqual(mine, {ai_cop, 2 + own, ai_cop + 4, ai_cop + 6})
+
+    def test_line_up_for_any_mix_of_players(self):
+        for humans in range(1, 7):
+            for cops in range(0, min(humans, 2) + 1):
+                views = []
+                for hosting in (True, False):
+                    g = Game(0)
+                    self.lan_race(g, total=humans, humans=humans)
+                    local = 0 if hosting else humans - 1
+                    for s in range(humans):
+                        skin = tr.PLAYER_POLICE_SKIN if s < cops else 0
+                        g.mem.put(self.CONFIG + 0xF8 + s * 0x54, int(s == local), int(s != local), 0, 0, 0, 7 - s,
+                                  *([0] * 9), 8, skin, *([0] * 4))
+                    units = []
+                    with mock.patch.object(tr.RaceSetupTrace, "_set_cop_units", lambda s, h, b, data: units.append(data)), \
+                            mock.patch.object(tr.RaceSetupTrace, "_lan_hosting", staticmethod(lambda h, b: hosting)):
+                        t, _ = self.build(g, sync_settings=("127.0.0.1", KEY))
+                    total = g.mem.read_words(None, self.CONFIG + 0xA8, 1)[0]
+                    rows = [self.row(g, s) for s in range(total)]
+                    reserves = sum(r[3] for r in rows[humans:])
+                    self.assertLessEqual(total, 16)
+                    self.assertEqual(len(t.quota_speeder_slots), 6, (humans, cops))        # racers, human or AI
+                    self.assertEqual(len(t.quota_all_police), cops + 2 + cops + 2 + reserves)
+                    self.assertEqual(reserves, 2 if cops == 2 else 4)
+                    self.assertEqual(len({r[5] for r in rows}), total)                     # a grid place each
+                    self.assertEqual(units[0][2:4], (2 + cops, 3 + cops))
+                    views.append(([r[3:] for r in rows], t.quota_host_units if humans == 2 else None))
+                self.assertEqual(views[0], views[1])       # both PCs agree on the cars and on whose they are
 
     def test_other_rosters_untouched(self):
         g = Game(0)
@@ -1094,27 +1136,72 @@ class QuotaTick(unittest.TestCase):
     def damage(self, now):
         self.t._quota_damage_tick(None, BASE, STATE, WORLD, 1, now)
 
-    def test_human_racer_is_busted_by_police_hits(self):
-        self.t.quota_all_police = frozenset({0})
+    def hit(self, now, side=(3.0, 0.0, 0.0), police=(-20.0, 0.0, 30.0), pushed=0.0):
+        """One contact from the side; pushed: the jolt in m/s the racer's car takes."""
         self.game.place(1, (0.0, 0.0, 0.0), (0.0, 0.0, 30.0))
-        self.game.place(0, (10.0, 0.0, 0.0), (0.0, 0.0, 30.0))
-        self.damage(1.0)
-        self.assertEqual(self.t.quota_damage, {})                          # not touching
-        self.game.place(0, (3.0, 0.0, 0.0), (-20.0, 0.0, 30.0))           # 72 km/h into the side
-        self.damage(1.1)
-        self.assertAlmostEqual(self.t.quota_damage[0], 72.0 - tr.QUOTA_HIT_FLOOR, places=3)
-        self.damage(1.2)                                                   # same contact: no new hit
-        self.assertAlmostEqual(self.t.quota_damage[0], 64.0, places=3)
-        self.assertIsNone(self.t.quota_arrest_pending)
-        self.game.place(0, (20.0, 0.0, 0.0), (0.0, 0.0, 30.0))            # apart again
-        self.damage(1.3)
-        self.game.place(0, (4.0, 0.0, 0.0), (-12.5, 0.0, 30.0))           # 45 km/h: past 100 %
-        self.damage(1.4)
-        self.assertEqual(self.t.quota_arrest_pending, (0, 1))
+        self.game.place(0, (20.0, 0.0, 0.0), (0.0, 0.0, 30.0))
+        self.damage(now)
+        self.game.place(0, side, police)
+        self.game.place(1, (0.0, 0.0, 0.0), (-pushed, 0.0, 30.0))
+        self.damage(now + 0.02)
+        self.game.place(0, (20.0, 0.0, 0.0), (0.0, 0.0, 30.0))
+        self.damage(now + 0.04)
+        self.damage(now + 0.4)
+        return sum(self.t.quota_damage.values())
+
+    def test_human_racer_is_hurt_like_an_ai_racer(self):
+        self.t.quota_all_police, self.t.quota_police_slots = frozenset({0}), frozenset({0})
+        self.t.quota_own_stars = 1                                          # chased: no repair
+        self.assertAlmostEqual(self.hit(1.0), tr.QUOTA_TOUCH_MOST)          # 72 km/h closing, no jolt: a push
+        self.t.quota_damage = {}
+        jolt = (10.0 - tr.AI_HIT_GRIP * 0.02) * 3.6
+        self.assertAlmostEqual(self.hit(2.0, pushed=10.0), min(20.0, (jolt - tr.AI_HIT_FLOOR) * tr.AI_HIT_RATE))
+        self.t.quota_damage = {}
+        self.assertEqual(self.hit(3.0, police=(-90.0, 0.0, 30.0), pushed=40.0), tr.AI_HIT_MOST)  # never a bust at once
+        self.t.quota_damage = {}
+        self.assertEqual(self.hit(4.0, side=(4.9, 0.0, 0.0), police=(0.0, 0.0, -40.0)), 0.0)     # driving past
+        self.t.quota_police_slots, self.t.quota_ai_police = frozenset(), frozenset({0})
+        self.game.mem.put(BODIES[0] + tr.BODY_SHOWN, 1)
+        self.assertEqual(self.hit(5.0, pushed=40.0), tr.AI_HIT_MOST * tr.AI_HIT_BY_AI)           # an AI cop: half
+        self.t.quota_police_slots, self.t.quota_ai_police = frozenset({0}), frozenset()
+        self.t.quota_damage = {}
+        for number in range(5):
+            self.assertIsNone(self.t.quota_arrest_pending)
+            self.hit(10.0 + number, pushed=40.0)
+        self.assertEqual(self.t.quota_arrest_pending, (0, 1))               # five full hits
         self.assertIn((tr.QUOTA_ARREST, tr.quota_target(0, 1)), self.t.quota_applied)
 
+    def test_human_racer_spikes_and_repair(self):
+        self.t.quota_all_police, self.t.quota_police_slots = frozenset({0}), frozenset({0})
+        self.game.place(1, (0.0, 0.0, 0.0), (0.0, 0.0, 30.0))
+        self.game.place(0, (90.0, 0.0, 0.0), (0.0, 0.0, 30.0))
+        self.game.mem.put(ACTORS[1] + tr.FLAT_TYRES, 0)
+        self.t.quota_own_stars = 0
+        self.damage(1.0)
+        self.game.mem.put(ACTORS[1] + tr.FLAT_TYRES, 3)
+        self.damage(1.1)
+        self.damage(1.2)
+        self.assertEqual(self.t.quota_damage, {0: tr.AI_SPIKE_DAMAGE})      # once
+        self.t.quota_own_stars = None                                       # he got away
+        for step in range(40):
+            self.damage(1.3 + step * 0.25)
+        self.assertAlmostEqual(sum(self.t.quota_damage.values()), tr.AI_SPIKE_DAMAGE - 9.85 * tr.AI_REPAIR_RATE, places=1)
+
+    def test_hidden_backup_car_on_the_grid_does_no_damage(self):
+        self.t.quota_all_police, self.t.quota_police_slots = frozenset({0}), frozenset()
+        self.game.place(1, (0.0, 0.0, 0.0), (0.0, 0.0, 0.0))                # waiting at the start
+        self.game.place(0, (3.0, 0.0, 0.0), (0.0, 0.0, 0.0))
+        self.game.mem.put(BODIES[0] + tr.BODY_SHOWN, 0)
+        for step in range(40):
+            self.damage(1.0 + step * 0.25)
+        self.assertEqual(self.t.quota_damage, {})
+        self.game.mem.put(BODIES[0] + tr.BODY_SHOWN, 1)
+        self.damage(12.0)
+        self.damage(12.2)
+        self.assertGreater(self.t.quota_damage[0], 0)
+
     def test_held_racer_is_busted(self):
-        self.t.quota_all_police = frozenset({0})
+        self.t.quota_all_police = self.t.quota_police_slots = frozenset({0})
         self.game.place(1, (0.0, 0.0, 0.0), (0.0, 0.0, 1.0))               # nearly stopped
         self.game.place(0, (0.0, 0.0, 4.5), (0.0, 0.0, 1.0))               # boxed in, no impact
         now = 10.0
@@ -1607,6 +1694,53 @@ class QuotaTick(unittest.TestCase):
             self.game.mem.write_data(None, BASE + tr.COP_VOICE, tr.COP_VOICE_CODE)
             self.assertEqual(self.t._set_cop_units(None, BASE, (5, 2, 3, 4, 1, 0)), "set")
         self.assertEqual(self.game.mem.read_words(None, 0x2000_0000, 5), (5, 2, 3, 4, 1))
+
+    def test_sirens_and_map_cars_of_the_other_pc(self):
+        self.t.quota_all_police = self.t.quota_police_slots = frozenset({0, 1})
+        self.t.quota_local_police = 0
+        page = 0x2000_0000
+        self.game.mem.put(page, *([0] * 16))
+        self.t.radar_page, self.t.siren_page = page, 0x2000_1000
+        siren = lambda slot: self.game.mem.bytes[ACTORS[slot] + tr.COP_SIREN_FLAG]
+        for slot in (0, 1):
+            self.game.mem.put(ACTORS[slot] + tr.COP_SIREN_FLAG, 0)
+        self.game.mem.write_data(None, ACTORS[0] + tr.COP_SIREN_FLAG, b"\1")
+        self.t.sync = mock.Mock(sirens=lambda now: 1 << 1)
+        self.t._quota_sirens(None, BASE, WORLD, 1.0)
+        self.assertEqual((self.t.sync.own_sirens, siren(0), siren(1)), (1, 1, 1))
+        self.assertEqual(self.game.mem.read_words(None, page, 3), (1, 1, ACTORS[1]))
+        self.t.sync = mock.Mock(sirens=lambda now: 0)
+        self.t._quota_sirens(None, BASE, WORLD, 2.0)
+        self.assertEqual((siren(0), siren(1)), (1, 0))             # only the other PC's car changes
+        self.t._list_radar(None, (), False)
+        self.assertEqual(self.game.mem.read_words(None, page, 2), (0, 0))
+        self.t.sync = None
+
+    def test_each_police_driver_starts_somewhere_else(self):
+        nodes = [(10.0 * i, 0.0, 0.0) for i in range(-100, 200)]
+        self.t.quota_grid_config, world = 0x1E60_0000, 0x1E70_0000
+        put = self.game.mem.put
+        for slot in range(24):
+            put(self.t.quota_grid_config + 0xF8 + slot * 0x54, *([0] * 6))
+        for slot, grid in ((0, 8), (1, 9), (4, 0)):
+            put(self.t.quota_grid_config + 0xF8 + slot * 0x54, 1, 0, 0, 0, 0, grid)
+        self.game.mem.put_floats(world + tr.GRID_POSITION_OFFSET, 0.0, 12.0, 0.0)
+        self.game.mem.put_floats(world + tr.GRID_MATRIX_OFFSET, 1, 0, 0, 0, 1, 0, 0, 0, 1)
+        self.t.quota_police_slots, self.t.quota_speeder_slots = frozenset({0, 1}), frozenset({4})
+        self.t.quota_ai_police = frozenset({2, 3})
+        x_of = lambda starts, grid: unpack("<3f", starts[grid][0])
+        with mock.patch.object(type(self.t), "_spline_nodes", lambda s, h, b: nodes):
+            starts = self.t._quota_police_starts(None, BASE, world)
+            self.assertAlmostEqual(x_of(starts, 8)[0], 300.0, places=1)
+            self.assertAlmostEqual(x_of(starts, 9)[0], 800.0, places=1)
+            self.assertAlmostEqual(x_of(starts, 9)[1], 12.0 + tr.QUOTA_POLICE_DROP, places=3)    # no ground data
+            self.assertEqual([round(self.t.quota_patrol_targets[s][0]) for s in (2, 3)], [350, 850])
+            # The road climbs 1 in 10; another one passes 60 m above it.
+            self.t.ground_parts = [(1, "road"), (2, "bridge")]
+            heights = lambda data, x, z: [12.0 + x / 10 + (60.0 if data == "bridge" else 0.0)]
+            with mock.patch.object(tr, "ground_heights", heights):
+                starts = self.t._quota_police_starts(None, BASE, world)
+        self.assertAlmostEqual(x_of(starts, 9)[1], 92.0 + tr.QUOTA_CATCH_UP_CLEARANCE, places=1)
 
     def test_two_pcs_each_run_their_own_ai_cop(self):
         self.t.quota_ai_police = frozenset({2, 3})

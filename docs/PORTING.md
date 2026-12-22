@@ -114,7 +114,9 @@ Clear the bytes at VA 0x70319A and 0x70319B before a second pursuit of racers, o
 | Be the Cop in the LAN race types | `--lan-be-the-cop-menu`, VA 0x484288 | probe |
 | Roster: cops, AI cops, backup, reserves, racers | `_setup_lan_quota` | probe |
 | Racer or Police in the Choose Car dialog | `role_*` | probe |
-| Police start 300 m ahead | `_quota_police_starts` | probe |
+| Police start 300 m ahead, the second driver 800 m | `_quota_police_starts` | probe |
+| Sirens of the other PC's police cars | `_quota_sirens`, `siren_code` | tick, VA 0x51B29F |
+| Police cars on the map | `radar_code` | VA 0x4742EC, 0x4742FC, 0x47430F |
 | AI cops hunt racers | `_quota_hunt_action` | tick |
 | AI cops call support | `_quota_ai_call_action` | tick |
 | One helicopter, shared, 45 s | `_quota_helicopter_action` | tick |
@@ -136,6 +138,9 @@ All are constants at the top of `Mod/trace_hp2_race_setup.py`.
 | --- | --- | --- |
 | `QUOTA_SUPPORT` | 10 each | backup, helicopter, roadblock |
 | `SUPPORT_STARS` | 1, 2, 2 | backup, helicopter, roadblock |
+| `QUOTA_RACERS` | 6 | racers, human or AI |
+| `QUOTA_POLICE_LEAD`, `QUOTA_SECOND_DRIVER` | 300 m, 500 m | first police driver ahead of the racers, second one beyond him |
+| `QUOTA_TOUCH_RATE`, `QUOTA_TOUCH_MOST` | 0.25 %, 10 % | least damage of a contact, human racer |
 | `QUOTA_AI_SIGHT` | 80 m | an AI cop takes a racer this close |
 | `QUOTA_AI_CALLS` | 8, 18, 30 s | AI cop's backup, roadblock, helicopter |
 | `QUOTA_HELICOPTER_SECONDS` | 45 s | longest use of the helicopter |
@@ -156,11 +161,12 @@ so far (Parkland, class 2).
 - 16 cars. Building a 17th crashed the game; the cause is unknown.
 - At most 8 people, 2 of them police: the game has two local police drivers (+0x148C4 / +0x148C8) and the
   roster is built for two.
-- With two police drivers the AI cops have no backup car of their own.
-- Damage is not shown on screen, only in the log.
+- With two police drivers two cars are left for roadblocks, one per PC.
+- The damage of AI racers is not shown on screen, only in the log.
 
 ## Not tested
 
 - The fixes made after the first race on two PCs (22 December 2026): own backup car, two-car roadblocks, each PC running its own AI cop.
 - Three or more PCs. The roster fits, but backup and roadblocks are exchanged between two PCs.
+- In the game: sirens and map icons of the other PC's police cars, the second police driver's start, the six-racer line-up with four backup cars, and the capped damage of a human racer. The code patches ran on the game's own code in the emulator only.
 - In the game: spikes for racers nobody chases, tyre repair, and F6 during a pursuit.

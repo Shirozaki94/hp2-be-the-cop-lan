@@ -5,7 +5,8 @@
 
 Stock and patched behaviour of: backup car pick (VA 0x4AB6C0), radio number of an AI cop (VA 0x524BE0,
 0x5261F0), units and drivers of the other PC (VA 0x4ABF14, 0x4ABF74, 0x4AAC3F), wanted speed of a damaged AI racer (VA 0x4A5140), spike test (VA 0x4C2FC0),
-arrest bar (VA 0x453A55, 0x453B0C), helicopter flown by another PC (VA 0x4B4370, 0x4B1A60, 0x4B2550, 0x4B1C60).
+arrest bar (VA 0x453A55, 0x453B0C), helicopter flown by another PC (VA 0x4B4370, 0x4B1A60, 0x4B2550, 0x4B1C60),
+map icons (VA 0x4742EC, 0x4742FC, 0x47430F), siren of a remote police driver (VA 0x51B29F).
 """
 import hashlib
 import struct
@@ -225,6 +226,63 @@ class Emulator:
                 "turns": struct.unpack("<f", self.uc.mem_read(heli + 0x678, 4))[0] > 0}
 
 
+    def icon(self, kind, siren, *, clock=0, remote=()):
+        """(colour, shape) the map (VA 0x474250) draws for one car of this controller kind, None when not shown."""
+        widget, control, actor, info, table, shape = (0x101A0000 + i * 0x4000 for i in range(6))
+        self.write(widget, bytes(0x18000))
+        self.put(control, 0, info)                        # +4: offsets of its parts
+        self.put(info, 0, 0x20, 0x20)
+        for name, code in (("null", b"\x33\xc0\xc3"), ("self", b"\x8d\x41\xdc\xc3"),
+                           ("kind", b"\xb8" + struct.pack("<I", kind) + b"\xc3")):
+            self.write(table + 0x100 + 0x10 * ("null", "self", "kind").index(name), code)
+        # Part at control+0x24: vtable +0 its kind, +4 the controller, +8..+0x10 no pursuit part.
+        self.put(table, table + 0x120, table + 0x110, table + 0x100, table + 0x100, table + 0x100)
+        self.put(control + 0x24, table)
+        self.write(control + 0xD4, b"\1")
+        self.put(control + 0x170, actor)
+        self.put(actor + 0x1F34, control)
+        self.write(actor + tr.COP_SIREN_FLAG, bytes((siren,)))
+        self.put(BASE + tr.RADAR_CLOCK, clock)
+        self.put(self.radar, 1, len(remote), *(actor if r else 0x999 for r in remote))
+        self.write(0x4B08B0, b"\xc2\x04\x00")              # the list of controllers: this one
+        for rva, code in ((0x4B08F0, b"\xb8" + struct.pack("<I", control) + b"\xc3"), (0x4B0900, b"\x33\xc0\xc3")):
+            self.write(rva, code)
+        self.write(0x4B0920, b"\xa1" + struct.pack("<I", table + 0x200) + b"\xff\x05"
+                   + struct.pack("<I", table + 0x200) + b"\xc3")        # al: 0 the first time, then 1
+        self.write(0x473E30, b"\xc2\x10\x00")
+        drawn = []
+
+        def watch(uc, address, size, user):
+            if address == 0x473E30:
+                stack = struct.unpack("<5I", uc.mem_read(uc.reg_read(UC_X86_REG_ESP), 20))
+                drawn.append((stack[3], stack[4] - widget))
+        hook = self.uc.hook_add(UC_HOOK_CODE, watch)
+        self.call(0x074250, widget, shape, kind, widget + (0x1D8 if kind == 3 else 0x188))
+        self.uc.hook_del(hook)
+        return drawn[0] if drawn else None
+
+    def siren(self, kind, on):
+        """Which way the sound code goes for a nearby car: 'siren', 'silent' or 'horn'."""
+        car, actor = 0x101A0000, 0x101A1000
+        self.write(car, bytes(0x2000))
+        self.put(car + 0xC, 7)
+        self.put(car + 0x18, kind)
+        self.write(actor + tr.COP_SIREN_FLAG, bytes((on,)))
+        self.uc.reg_write(UC_X86_REG_EDI, car)
+        self.uc.reg_write(UC_X86_REG_EDX, actor)
+        ends = {0x51B2BA: "siren", 0x51B3B6: "silent", 0x51B3C7: "horn"}
+        found = []
+
+        def watch(uc, address, size, user):
+            if address in ends:
+                found.append(ends[address])
+                uc.emu_stop()
+        hook = self.uc.hook_add(UC_HOOK_CODE, watch)
+        self.uc.emu_start(0x51B29F, END, count=60)
+        self.uc.hook_del(hook)
+        return found[0] if self.uc.reg_read(UC_X86_REG_EBX) == 7 else "channel lost"
+
+
 def main() -> int:
     path = Path(sys.argv[1])
     if hashlib.sha256(path.read_bytes()).hexdigest() != tr.BUILD_SHA256:
@@ -233,7 +291,8 @@ def main() -> int:
     e, driver, cops = Emulator(path), unit(9), (unit(0), unit(1))
     for rva, original in (*tr.COP_UNITS_CODE.items(), (tr.AI_DRIVE, tr.AI_DRIVE_CODE),
                           (tr.SPIKE_IMMUNE, tr.SPIKE_IMMUNE_CODE),
-                          *tr.CUFFO_CODE.items(), *tr.HELICOPTER_CODE.items()):
+                          *tr.CUFFO_CODE.items(), *tr.HELICOPTER_CODE.items(),
+                          *tr.RADAR_CODE.items(), *tr.SIREN_CODE.items()):
         e.expect(rva, original)
     e.write(0x4AFDF0, b"\x33\xc0\xc3")                       # not needed here: is this unit an AI cop
     e.put(BASE + tr.GAME_STATE_POINTER, GAME)
@@ -260,14 +319,14 @@ def main() -> int:
     check("channels of AI cops 1 and 2", [e.channel(i) for i in (0, 1)], [1, 2])
     # Two PCs: this driver is the second one; units 3 and 7 and the driver at unit 8 are the other PC's.
     e.scene(driver, busy=(4,))
-    e.put(PAGE, 4, 2, 0xFF, 0xFF, 2, 1, unit(3), unit(7), 0, 0, unit(8), 0)
+    e.put(PAGE, 4, 2, 0xFF, 0xFF, 2, 1, unit(3), unit(7), 0, 0, 0, 0, unit(8), 0)
     check("own idle, other PC's, own busy car at each pick",
           [[e.idle(rva, unit(i)) for i in (2, 3, 4)] for rva in tr.UNIT_PICKS], [[True, False, False]] * 4)
     check("their states at the roadblock's second car",
           [[e.state(rva, unit(i)) for i in (2, 7, 4)] for rva in tr.UNIT_LOADS], [[0, 1, 3]] * 2)
     check("pursuit refused: the other driver, a racer", [e.refused(unit(8)), e.refused(unit(5))], [1, 0])
     check("voices of driver 2 and the AI cops", [e.voice(c) for c in (driver, *cops)], [1, 2, 3])
-    e.put(PAGE, *([0] * 12))
+    e.put(PAGE, *([0] * 14))
     check("switched off: stock again", (e.backup(driver), e.voice(cops[0])), (0, -1))
     e.write(DRIVE + 0x800, tr.ai_drive_code(DRIVE + 0x800, BASE, DRIVE))
     table = [(0x111, 0.93), (0x222, 0.75)]
@@ -295,6 +354,24 @@ def main() -> int:
     copy = e.helicopter(True)
     check("helicopter of another PC", [name for name, right in copy.items() if not right], [])
     check("a helicopter of this PC still flies itself", e.helicopter(False)["still"], False)
+    e.radar = 0x101C3000
+    check("stock siren: AI police car on, off, remote driver on", [e.siren(3, 1), e.siren(3, 0), e.siren(1, 1)],
+          ["siren", "silent", "horn"])
+    check("stock map: AI cop of another chase, remote driver", [e.icon(3, 1), e.icon(6, 1)], [None, (0xFFFFFFFF, 0x188)])
+    for maker, page in ((tr.radar_code, e.radar), (tr.siren_code, 0x101C4000)):
+        code, jumps = maker(page + 0x100, BASE, page)
+        e.write(page + 0x100, code)
+        for rva, patch in jumps.items():
+            e.write(BASE + rva, patch)
+    check("siren: AI police car on, off, remote driver on, off",
+          [e.siren(3, 1), e.siren(3, 0), e.siren(1, 1), e.siren(1, 0)], ["siren", "silent", "siren", "horn"])
+    blue, dark, cop, racer_icon = tr.RADAR_CHASE, tr.RADAR_IDLE, tr.RADAR_COP_SHAPE, 0x188
+    check("map: other PC's AI cop idle, chasing, half a second later",
+          [e.icon(3, 0, remote=(0, 1)), e.icon(3, 1, remote=(0, 1)), e.icon(3, 1, clock=20, remote=(1, 0))],
+          [None, (blue, cop), (0, cop)])
+    check("map: remote police driver idle, chasing", [e.icon(6, 0, remote=(1,)), e.icon(6, 1, remote=(0, 0, 1))],
+          [(dark, cop), (blue, cop)])
+    check("map: remote racer, AI racer", [e.icon(6, 0, remote=(0, 0)), e.icon(0, 0)], [(0xFFFFFFFF, racer_icon)] * 2)
     print(f"{sum(results)} of {len(results)} as expected")
     return 0 if all(results) else 1
 
