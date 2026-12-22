@@ -208,7 +208,11 @@ QUOTA_AI_CALL_LIMIT = 10       # of each kind and race, as the driver
 PURSUIT_ADD_BACKUP = 0x0A8BB0      # thiscall entry
 PURSUIT_ROADBLOCK = 0x0ABED0       # thiscall manager, (entry) ret 4; entry+0x10 = 0 spikes, 1 cars, 2 both
 # Radio events of a call, as the driver's own calls make them (VA 0x4C22F0, 0x4C2440, 0x4C25F0).
-HELICOPTER_LEAVE = 0x0B1CD0        # thiscall helicopter: flies off and is free again (VA 0x4A8858)
+# One helicopter for everybody (track data): whoever calls first keeps it until it expires, then any cop
+# may call it. The game sends it off after its barrels (VA 0x4B3162) or with the pursuit; the mod at the
+# latest after QUOTA_HELICOPTER_SECONDS, for the driver and the AI cops alike, with the same routine.
+PURSUIT_HELICOPTER_LEAVE = 0x0A8D00   # thiscall entry
+QUOTA_HELICOPTER_SECONDS = 45.0
 QUOTA_BACKUP_CHECK = 3.0           # seconds after a backup call its car's place is logged
 QUOTA_CALL_SPEECH = {"backup": 0x00, "roadblock": 0x15, "helicopter": 0x0D}
 # The race ends when every speeder has finished or been busted. Until then the host defers any
@@ -375,6 +379,8 @@ QUOTA_CATCH_UP_SECONDS = 10.0
 QUOTA_CATCH_UP_LIFT = 12.0     # without ground data
 QUOTA_CATCH_UP_CLEARANCE = 1.0 # above the road
 QUOTA_CATCH_UP_LEADS = (QUOTA_POLICE_LEAD, 280.0, 320.0, 260.0, 340.0)
+# In a pursuit: ahead of the chased racer, inside QUOTA_LOSE_DISTANCE so the pursuit goes on.
+QUOTA_CATCH_UP_CHASE_LEADS = (150.0, 130.0, 170.0, 110.0, 190.0)
 COP_ARREST_DISTANCE = 15.0
 COP_ARREST_SPEED = 10.0
 COP_ARREST_STEPS = 180  # 3 seconds of game simulation
@@ -1134,6 +1140,7 @@ class RaceSetupTrace:
         self.quota_ai_used = {}
         self.quota_backup_checks = []
         self.quota_helicopters = None
+        self.quota_helicopter_held = {}
         self.ground_track = 0
         self.ground_parts = []
         self.ground_data = 0
@@ -3560,6 +3567,7 @@ class RaceSetupTrace:
         self.quota_ai_used = {}
         self.quota_backup_checks = []
         self.quota_helicopters = None
+        self.quota_helicopter_held = {}
         self.quota_config = config
         self.quota_grid_config = config
         self.quota_grid_pass = 0
@@ -3996,43 +4004,50 @@ class RaceSetupTrace:
         index, = read_words(handle, controller + COP_PATROL_INDEX, 1) or (COP_CHANNELS,)
         return min(self.cop_units.get("drivers", 1) + index, COP_CHANNELS - 1)
 
+    @staticmethod
+    def _quota_helicopters(handle, base: int) -> list:
+        pool = read_words(handle, base + HELICOPTER_POOL, 3) or (0, 0, 0)
+        return [heli for heli in pool[:min(pool[2], 2)] if heli]
+
+    def _quota_helicopter_action(self, handle, base: int):
+        """Send a helicopter off after QUOTA_HELICOPTER_SECONDS, so another cop can call it."""
+        helis = self._quota_helicopters(handle, base)
+        if self.quota_helicopters != len(helis):
+            self.quota_helicopters = len(helis)
+            self._quota_log({"probe": "lan_quota_helicopters", "count": len(helis)})
+        now, held = monotonic(), {}
+        for entry in self._suspect_entries(base):
+            words = read_words(handle, entry, SUSPECT_ENTRY // 4)
+            if not words or words[SUSPECT_STATE // 4] not in (1, 2) or words[0x30 // 4] not in helis:
+                continue
+            key = entry, words[0x40 // 4], words[0x30 // 4]        # entry, pursuit number, helicopter
+            held[key] = self.quota_helicopter_held.get(key, now)
+            if key not in self.quota_helicopter_held:
+                self._quota_log({"probe": "lan_quota_helicopter", "status": "taken",
+                                 "voice": self._pursuer_voice(handle, base, entry)})
+        for key, since in self.quota_helicopter_held.items():
+            if key not in held:
+                self._quota_log({"probe": "lan_quota_helicopter", "status": "left",
+                                 "seconds": round(now - since, 1)})
+        self.quota_helicopter_held = held
+        for key, since in held.items():
+            if now - since >= QUOTA_HELICOPTER_SECONDS:
+                return PURSUIT_HELICOPTER_LEAVE, key[0], (), None, ("quota_helicopter_leave", 0, key[0], None)
+        return None
+
     def _quota_ai_call_action(self, handle, base: int, world: int):
         """An AI cop that leads a pursuit calls its own backup, roadblock or spikes, and helicopter.
 
         It never takes what the driver needs: its backup car is its own, a roadblock (two cars)
-        only when another full set stays free. The helicopter: a second one, or the only one while the
-        driver chases nobody.
+        only when another full set stays free. The helicopter goes to whoever calls first.
         """
         if not world or not self.cop_units or (self.sync is not None and not self.sync.hosting):
             return None
         now = monotonic()
         manager = base + POLICE_MANAGER_OBJECT
         self._quota_backup_report(handle, base, world, now)
-        pool = read_words(handle, base + HELICOPTER_POOL, 3) or (0, 0, 0)
-        helis = [heli for heli in pool[:min(pool[2], 2)] if heli]
-        free = sum(1 for heli in helis if not (read_words(handle, heli + 0x15C, 1) or (1,))[0] & 0xFF)
-        if self.quota_helicopters != len(helis):
-            self.quota_helicopters = len(helis)
-            self._quota_log({"probe": "lan_quota_helicopters", "count": len(helis)})
-        driver_chases = bool(self.quota_cuffo_actor)
-        if driver_chases and helis and not free:
-            # Most tracks may have one helicopter: an AI cop gives it up when the driver starts a pursuit.
-            for slot in sorted(self.quota_ai_police):
-                controller, _ = self._controller_of(handle, world, slot)
-                entry = self._pursuit_of(handle, controller) if controller else 0
-                if (not entry or read_words(handle, entry + 0x1C, 1) != (controller,)
-                        or "helicopter" not in self.quota_ai_calls.get(slot, {}).get("done", ())):
-                    continue
-                heli, = read_words(handle, entry + 0x30, 1) or (0,)
-                if heli not in helis:
-                    continue
-                _write_data(handle, entry + 0x14, b"\x00")
-                _write_data(handle, entry + 0x30, bytes(4))
-                self._quota_log({"probe": "lan_quota_ai_helicopter_released", "police_slot": slot})
-                if (read_words(handle, heli + 0x15D, 1) or (0,))[0] & 0xFF:
-                    return HELICOPTER_LEAVE, heli, (), None, ("quota_helicopter_leave", slot, heli, None)
-                _write_data(handle, heli + 0x15C, b"\x00")       # not in the air yet
-                return None
+        free = any(not (read_words(handle, heli + 0x15C, 1) or (1,))[0] & 0xFF
+                   for heli in self._quota_helicopters(handle, base))
         for index, slot in enumerate(sorted(self.quota_ai_police)):
             controller, _ = self._controller_of(handle, world, slot)
             entry = self._pursuit_of(handle, controller) if controller else 0
@@ -4071,7 +4086,7 @@ class RaceSetupTrace:
                     return (PURSUIT_ROADBLOCK, manager, (entry,), None,
                             ("quota_ai_call", slot, entry, (kind, controller)))
                 else:
-                    if free < (2 if driver_chases else 1) or words[0x30 // 4]:
+                    if not free or words[0x30 // 4]:
                         continue
                     # The manager's update sends the helicopter (VA 0x4ACB10) while this is set.
                     _write_data(handle, entry + 0x14, b"\x01")
@@ -4311,6 +4326,7 @@ class RaceSetupTrace:
                or self._quota_show_action(handle, base) or self._quota_siren_action(handle, base, world)
                or self._quota_patrol_place_action(handle, base, world)
                or self._quota_hunt_action(handle, base, world)
+               or self._quota_helicopter_action(handle, base)
                or self._quota_ai_call_action(handle, base, world))
         if end:
             return end
@@ -4395,7 +4411,7 @@ class RaceSetupTrace:
         return point, speed
 
     def _quota_catch_up(self, handle, base: int, state: int, world: int, local: int, now: float):
-        """F6: the police driver jumps QUOTA_POLICE_LEAD ahead of the leading racer."""
+        """F6: the police driver jumps ahead of the leading racer, or of the racer he is chasing."""
         foreground_pid = W.DWORD()
         window = get_foreground_window()
         if window:
@@ -4408,10 +4424,7 @@ class RaceSetupTrace:
             self._quota_log({"probe": "lan_quota_catch_up", "status": "wait",
                              "seconds": round(QUOTA_CATCH_UP_SECONDS - (now - self.quota_catch_up_at), 1)})
             return
-        controller, _ = self._controller_of(handle, world, local)
-        if controller and self._pursuit_of(handle, controller):
-            self._quota_log({"probe": "lan_quota_catch_up", "status": "in pursuit"})
-            return
+        chased = self._quota_chased_actor(handle, world)
         nodes = self._spline_nodes(handle, base)
         if len(nodes) < 2:
             return
@@ -4423,9 +4436,9 @@ class RaceSetupTrace:
             _, record = self._race_record(handle, base, state, slot)
             if self._cop_slot_state(handle, record) != "racing":
                 continue
-            _, body = self._human_actor(handle, world, slot)
+            actor, body = self._human_actor(handle, world, slot)
             motion = self._body_motion(handle, body)
-            if motion is None:
+            if motion is None or chased and actor != chased:
                 continue
             point, _ = motion
             node = min(range(n), key=lambda i: (nodes[i][0] - point[0]) ** 2 + (nodes[i][2] - point[2]) ** 2)
@@ -4440,7 +4453,8 @@ class RaceSetupTrace:
         if rotation is None or not cop_body:
             return
         place = None
-        for lead in QUOTA_CATCH_UP_LEADS if self.ground_parts else (QUOTA_POLICE_LEAD,):
+        leads = QUOTA_CATCH_UP_CHASE_LEADS if chased else QUOTA_CATCH_UP_LEADS
+        for lead in leads if self.ground_parts else leads[:1]:
             plan = plan_police_starts(nodes, {leader: point}, 1, lead, QUOTA_POLICE_GAP)
             if plan is None:
                 return

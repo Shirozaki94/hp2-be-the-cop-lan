@@ -809,7 +809,7 @@ class QuotaTick(unittest.TestCase):
         self.t.quota_speeder_slots = frozenset({1})
         self.game.keys.add(tr.QUOTA_CATCH_UP_KEY)
         with mock.patch.object(type(self.t), "_spline_nodes", lambda s, h, b: nodes), \
-                mock.patch.object(type(self.t), "_controller_of", lambda s, h, w, slot: (0, None)):
+                mock.patch.object(type(self.t), "_quota_chased_actor", lambda s, h, w: 0):
             self.t._quota_catch_up(None, BASE, STATE, WORLD, 0, 100.0)
             position = self.game.mem.read_floats(BODIES[0] + 0x2A8, 3)
             self.assertAlmostEqual(position[0], 350.0, places=3)           # 300 m ahead of the leader
@@ -822,6 +822,19 @@ class QuotaTick(unittest.TestCase):
             self.game.keys.add(tr.QUOTA_CATCH_UP_KEY)
             self.t._quota_catch_up(None, BASE, STATE, WORLD, 0, 103.0)
             self.assertAlmostEqual(self.game.mem.read_floats(BODIES[0] + 0x2A8, 1)[0], -400.0, places=3)
+
+    def test_f6_in_a_pursuit_jumps_ahead_of_the_chased_racer(self):
+        nodes = [(10.0 * i, 0.0, 0.0) for i in range(-80, 80)]
+        self.game.place(0, (-400.0, 0.0, 0.0), (0.0, 0.0, 0.0))
+        self.game.place(1, (50.0, 3.0, 0.0), (30.0, 0.0, 0.0))
+        self.game.mem.put_floats(BODIES[1] + 0x2B4, 1, 0, 0, 0, 1, 0, 0, 0, 1)
+        self.t.quota_speeder_slots = frozenset({1})
+        self.game.keys.add(tr.QUOTA_CATCH_UP_KEY)
+        with mock.patch.object(type(self.t), "_spline_nodes", lambda s, h, b: nodes), \
+                mock.patch.object(type(self.t), "_quota_chased_actor", lambda s, h, w: ACTORS[1]):
+            self.t._quota_catch_up(None, BASE, STATE, WORLD, 0, 100.0)
+        self.assertAlmostEqual(self.game.mem.read_floats(BODIES[0] + 0x2A8, 1)[0], 200.0, places=3)
+        self.assertLess(max(tr.QUOTA_CATCH_UP_CHASE_LEADS), tr.QUOTA_LOSE_DISTANCE)
 
     def test_f6_loads_the_map_there_and_lands_on_the_road(self):
         def flat(height):       # one 200 m square face around x = 350, one grid cell
@@ -840,7 +853,7 @@ class QuotaTick(unittest.TestCase):
         self.t.ground_parts = [(2, flat(2.0)), (5, flat(20.0))]      # a road below, near the leader's height
         self.game.keys.add(tr.QUOTA_CATCH_UP_KEY)
         with mock.patch.object(type(self.t), "_spline_nodes", lambda s, h, b: nodes), \
-                mock.patch.object(type(self.t), "_controller_of", lambda s, h, w, slot: (0, None)):
+                mock.patch.object(type(self.t), "_quota_chased_actor", lambda s, h, w: 0):
             action = self.t._quota_catch_up(None, BASE, STATE, WORLD, 0, 100.0)
         routine, this, args, _, (kind, leader, body, (pose, compartment)) = action
         self.assertEqual((routine, this, args), (tr.TRACK_MOVE_PLAYER, track, (0, 5)))
@@ -1445,8 +1458,8 @@ class QuotaTick(unittest.TestCase):
             self.assertEqual((routine, this, args), (tr.PURSUIT_ROADBLOCK, manager, (entry,)))
             self.t._quota_ai_called(None, BASE, 1, entry, "roadblock", controller)
             now[0] = 131.0
-            self.t.quota_cuffo_actor = ACTORS[1]
-            put(helis[0] + 0x15C, 1)                   # one is out: the other stays the chasing driver's
+            put(BASE + tr.HELICOPTER_POOL, helis[0], 0, 1)    # one on the track, and somebody has it
+            put(helis[0] + 0x15C, 1)
             self.assertIsNone(call())
             put(helis[0] + 0x15C, 0)
             now[0] = 134.0
@@ -1454,18 +1467,18 @@ class QuotaTick(unittest.TestCase):
             self.assertEqual(self.game.mem.bytes[entry + 0x14], 1)
             now[0] = 200.0
             self.assertIsNone(call())                  # each once per pursuit
-            # One helicopter on the track: an AI cop uses it while the driver chases nobody ...
-            put(BASE + tr.HELICOPTER_POOL, helis[0], 0, 1)
-            self.t.quota_cuffo_actor = 0
-            self.t.quota_ai_calls[1]["done"].discard("helicopter")
-            now[0] = 210.0
-            self.assertEqual(call()[2][0], tr.QUOTA_CALL_SPEECH["helicopter"])
-            put(helis[0] + 0x15C, 0x0101, 0)            # taken and in the air
+            # It expires for whoever holds it, so another cop can call it.
             put(entry + 0x30, helis[0])
-            self.assertIsNone(call())
-            self.t.quota_cuffo_actor = ACTORS[1]       # ... and gives it up when he starts a pursuit
-            self.assertEqual(call()[:3], (tr.HELICOPTER_LEAVE, helis[0], ()))
-            self.assertEqual(self.game.mem.read_words(None, entry + 0x30, 1), (0,))
+            with mock.patch.object(type(self.t), "_suspect_entries", lambda *a: (entry,)):
+                expire = lambda: self.t._quota_helicopter_action(None, BASE)
+                self.assertIsNone(expire())
+                now[0] += tr.QUOTA_HELICOPTER_SECONDS - 1
+                self.assertIsNone(expire())
+                now[0] += 1
+                self.assertEqual(expire()[:3], (tr.PURSUIT_HELICOPTER_LEAVE, entry, ()))
+                put(entry + 0x30, 0)
+                self.assertIsNone(expire())
+                self.assertEqual(self.t.quota_helicopter_held, {})
         self.assertIn("lan_quota_backup_place", self.t.report.read_text())
 
     def test_turn_matrix_follows_the_road(self):
