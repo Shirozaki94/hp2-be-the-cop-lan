@@ -65,7 +65,7 @@ Target design: the first two players to join are police drivers, with one AI pol
 
 ## Losing a pursuit by distance
 
-Two static suspect entries (VA 0x7030B0 and 0x703124, 0x74 bytes each) describe the active pursuits: +0x2C is the suspect's controller (its +0x170 the actor) and +0x60 the pursuit index (-1 when none). The police manager (static object VA 0x703348, pursuit array at +0x84) ends a pursuit as escaped with `thiscall` VA 0x4AC6E0(entry) (`ret 4`): it calls the pursuit's end at 0x4AEC10, which posts cop event 7 (`CopEventSpeederEscaped`) to every pursuing unit and releases the helicopter, then sets +0x60 to -1. The native game never lets a racer escape a human police driver in this race, so the client tick does: when every police car is farther than 250 m (`QUOTA_LOSE_DISTANCE`) from a pursued speeder for 5 s (`QUOTA_LOSE_SECONDS`), it marks the entry escaped (state 3, see below) and logs `lan_quota_pursuit_lost`.
+Two static suspect entries (VA 0x7030B0 and 0x703124, 0x74 bytes each) describe the active pursuits: +0x2C is the suspect's controller (its +0x170 the actor) +0x58 the state (0 none, 1 starting, 2 chased, 3 being arrested) and +0x60 the index of its roadblock (-1 when none). The police manager (static object VA 0x703348, pursuit array at +0x84) ends a pursuit as escaped with `thiscall` VA 0x4AC6E0(entry) (`ret 4`): it calls the pursuit's end at 0x4AEC10, which posts cop event 7 (`CopEventSpeederEscaped`) to every pursuing unit and releases the helicopter, then clears the entry. The native game never lets a racer escape a human police driver in this race, so the client tick does: when every car of that pursuit (its units +0x1C, count +0x28) is farther than 250 m (`QUOTA_LOSE_DISTANCE`) from the speeder for 5 s (`QUOTA_LOSE_SECONDS`), it marks the entry escaped (state 3, see below) and logs `lan_quota_pursuit_lost`.
 
 ## Busted racers are out; AI racers do not reset
 
@@ -101,11 +101,18 @@ The cuffometer (`WCuffometer`, update VA 0x453A40) shows the viewer car's own bu
 
 The AI patrols start 50 m (`QUOTA_PATROL_LEAD`) beyond the last police driver on the racing line, 25 m apart: the start-grid planner computes their points with the drivers', and the host places each patrol once with the native police placement (VA 0x4A6380, position and rotation arrays) as soon as it exists in the running race (log `lan_quota_patrol_start`); the moving-patrol seed leaves it there and the hunt waits until both are placed (at most 5 s). Before, the stock patrol started among the racers and took one at the line.
 
-The roster has two AI police patrols (grid 10, 11) next to the reserves (grid 13, 14; with two police drivers 12 to 15). Each patrol is started on the client tick at a track spawn point away from the racers; they chase racers like the police drivers do, and a bust by an AI unit goes through the same Quota bust handler, so the racer is taken out of the race.
+The roster has two AI police patrols (grid 10, 11), the backup cars and the reserves (see "Every cop its own unit"). Each patrol is started on the client tick at a track spawn point away from the racers; they chase racers like the police drivers do, and a bust by an AI unit goes through the same Quota bust handler, so the racer is taken out of the race.
 
 ## Stars on the arrest bar
 
-The cuffometer lights `[state+0]` of its five stars (`[ebp-8]` at VA 0x453B0C). While it shows a chased racer, a probe there sets the count to the support units called since that pursuit started (backup, helicopter, roadblock / spikes, read from config+0x8DC types 3, 7, 8), one star each, at most five. The race allows config+0x8DC+4*type calls of each kind (VA 0x5356A0) and counts each driver's calls on its race record (race+0x248+slot*0x3DC), +0x37C+4*type: VA 0x503630 adds a call, VA 0x503680 takes a failed one back; the allowed counts themselves never go down; `lan_quota_stars` logs each change and `lan_quota_support` every change of the units left.
+The cuffometer lights `[state+0]` of its five stars (`[ebp-8]` at VA 0x453B0C). While it shows a chased racer, a probe there sets the count from the kinds of support called since that pursuit started (`SUPPORT_STARS`): backup 1, helicopter 2, roadblock or spikes 2, each kind once, so five with all three. The race allows config+0x8DC+4*type calls of each kind (VA 0x5356A0) and counts each driver's calls on its race record (race+0x248+slot*0x3DC), +0x37C+4*type: VA 0x503630 adds a call, VA 0x503680 takes a failed one back; the allowed counts themselves never go down; `lan_quota_stars` logs each change and `lan_quota_support` every change of the units left.
+
+## Every cop its own unit
+
+- Cars: a backup call (VA 0x4AB6C0) takes the first idle car of the police manager's patrol list (manager+0x00, count +0x50), roadblocks two cars of the reserve list (+0x20, count +0x52, at most 4). The AI cops are the first two cars of the patrol list, so a driver's backup was an AI cop, and with both chasing there was none. The roster now adds patrol-list cars that are never sent on patrol: alone on the PC three (driver, AI cop 1, AI cop 2) and four reserves, 16 cars with six AI racers; with two human drivers one per driver and four reserves (the AI cops have no backup of their own there).
+- `cop_units_code` (page allocated in the game, jump at VA 0x4AB6C0): the backup car is chosen by the pursuit's first unit (entry+0x1C); an occupied one refuses the call. Off (the game's own code) when the patrol list has another length and in other races.
+- Radio numbers: VA 0x524BE0 gives a new AI pursuit the first channel neither +0x40 nor +0x44 uses, which is 0, the driver's own; VA 0x5261F0 returns -1 for an AI unit, which its callers turn into 0. Both now give AI cop n (controller+0x234) channel drivers + n, at most 3. Channels 0-3 have different unit numbers (table VA 0x6A35B0).
+- AI cops' own calls (`_quota_ai_call_action`): the game never calls support against AI racers. While an AI cop leads a pursuit it calls backup after 8 s (VA 0x4A8BB0), spikes / cars / both after 18 s (entry+0x10, VA 0x4ABED0) and the helicopter after 30 s (entry+0x14 = 1, sent by VA 0x4ACB10), each once per pursuit and at most 10 per race. A roadblock only when all four reserves are free and the helicopter only when both are, so a full set stays for the driver. Log: `lan_quota_ai_call`; status in the roster entry's `cop_units` and `backups`.
 
 ## AI police hunt racers
 
@@ -115,7 +122,7 @@ Four pursuits: the suspects live in a static array of two 0x74-byte C++ entries 
 
 One-pursuit lock: VA 0x4AAC10 refuses a pursuit on a Quota-style suspect while the byte at VA 0x70319A (or 0x70319B) is set and sets it when such a pursuit starts, so once the AI patrol chased a racer the police driver could not start his own. The siren assist clears both bytes before its request.
 
-Siren assist: the police driver's own target pick (VA 0x4C2090) runs once per key press and takes only a car ahead within a narrow angle. While the siren is on (actor+0x62B) without a pursuit, the mod asks through VA 0x4C1C90 for the nearest free racer within 120 m, in any direction. Log: `lan_quota_ai_pursuit`. A pursuit is lost when the racer stays 250 m from every police car, the police driver and the AI patrols alike.
+Siren assist: the police driver's own target pick (VA 0x4C2090) runs once per key press and takes only a car ahead within a narrow angle. While the siren is on (actor+0x62B) without a pursuit, the mod asks through VA 0x4C1C90 for the nearest free racer within 120 m, in any direction. Log: `lan_quota_ai_pursuit`. A pursuit is lost when the racer stays 250 m from every car of that pursuit.
 
 
 ## Cops vs racers

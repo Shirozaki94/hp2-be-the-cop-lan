@@ -620,16 +620,20 @@ class NativeBeTheCopRoster(unittest.TestCase):
         self.assertEqual(host[16], tr.PLAYER_POLICE_SKIN)
         cops = [self.row(g, s) for s in (1, 2)]
         self.assertEqual([(c[0], c[2], c[3], c[5]) for c in cops], [(0, 1, 0, 10), (0, 1, 0, 11)])
-        reserves = [self.row(g, s) for s in (3, 4)]
-        self.assertEqual([(r[2], r[3], r[5]) for r in reserves], [(1, 1, 13), (1, 1, 14)])
-        for r in (*cops, *reserves):
+        backups = [self.row(g, s) for s in (3, 4, 5)]          # one for the driver, one per AI cop
+        self.assertEqual([(r[2], r[3], r[5]) for r in backups], [(1, 0, 9), (1, 0, 1), (1, 0, 0)])
+        reserves = [self.row(g, s) for s in range(6, 10)]
+        self.assertEqual([(r[2], r[3], r[5]) for r in reserves], [(1, 1, grid) for grid in (12, 13, 14, 15)])
+        self.assertEqual(len({self.row(g, s)[5] for s in range(16)}), 16)
+        self.assertEqual(t.quota_ai_police, frozenset({1, 2}))  # the backups never hunt on their own
+        for r in (*cops, *backups, *reserves):
             self.assertIn(r[15], tr.POLICE_BY_CLASS[3])
-        speeders = [self.row(g, s) for s in range(5, 11)]
+        speeders = [self.row(g, s) for s in range(10, 16)]
         self.assertEqual([r[13] for r in speeders], [tr.QUOTA_RACER_PROFILE] * 6)   # stock racers
         self.assertTrue(all(r[2] == 0 and tr.CAR_CLASSES[r[15]] == 3 for r in speeders))
         self.assertEqual(len({r[15] for r in speeders}), 6)   # six different class-3 racers
         counts = g.mem.read_words(None, self.CONFIG + 0xA8, 4)
-        self.assertEqual(counts, (11, 4, 1, 6))
+        self.assertEqual(counts, (16, 9, 1, 6))
         self.assertEqual(g.mem.read_words(None, self.CONFIG + 0xE8, 1), (1,))
         self.assertEqual(g.mem.read_words(None, self.CONFIG + tr.QUOTA_CLASS_OPTION, 1), (40,))  # kept
         support = BASE + tr.POLICE_SUPPORT_COUNTS
@@ -637,9 +641,9 @@ class NativeBeTheCopRoster(unittest.TestCase):
         self.assertEqual(g.mem.read_words(None, support + 4 * 7, 2), (10, 10))  # helicopter, roadblock
         copy = self.CONFIG + tr.RACE_SUPPORT_COUNTS
         self.assertEqual([g.mem.read_words(None, copy + 4 * k, 1)[0] for k in (3, 7, 8)], [10, 10, 10])
-        self.assertEqual(self.row(g, 11), (0,) * 21)
+        self.assertEqual(self.row(g, 16), (0,) * 21)
         # Speeders are registered for the native AI branch redirect.
-        self.assertEqual(t.bot_rows, tuple(self.CONFIG + 0xF8 + s * 0x54 for s in range(5, 11)))
+        self.assertEqual(t.bot_rows, tuple(self.CONFIG + 0xF8 + s * 0x54 for s in range(10, 16)))
 
     def test_without_class_police_drive_diablo_or_murcielago(self):
         for setting in (43, 44, 0):            # kRandomClass, kClassSame, unset
@@ -648,14 +652,14 @@ class NativeBeTheCopRoster(unittest.TestCase):
             _, result = self.build(g)
             self.assertIsNone(result["class"])
             self.assertIn(self.row(g, 0)[15], (8, 16))
-            self.assertTrue(all(tr.CAR_CLASSES[self.row(g, s)[15]] == 2 for s in range(5, 11)))
+            self.assertTrue(all(tr.CAR_CLASSES[self.row(g, s)[15]] == 2 for s in range(10, 16)))
 
     def test_class_without_police_model(self):
         g = Game(0)
         self.lan_race(g, class_setting=38)     # class 1
         _, result = self.build(g)
         self.assertIn(self.row(g, 0)[15], (8, 16))
-        self.assertTrue(all(tr.CAR_CLASSES[self.row(g, s)[15]] == 1 for s in range(5, 11)))
+        self.assertTrue(all(tr.CAR_CLASSES[self.row(g, s)[15]] == 1 for s in range(10, 16)))
 
     def test_patrol_start_waits_for_race_and_stops_after(self):
         g = Game(0)
@@ -670,7 +674,7 @@ class NativeBeTheCopRoster(unittest.TestCase):
             t._arm = lambda *a: None
             t._setup_lan_quota(None, BASE, self.CONFIG)
             self.assertEqual(t.quota_patrol_slots, {1, 2})
-            self.assertEqual(t.quota_racer_slots, (0, 5, 6, 7, 8, 9, 10))
+            self.assertEqual(t.quota_racer_slots, (0, 10, 11, 12, 13, 14, 15))
             self.assertIsNone(t._quota_patrol_action(None, BASE))
             self.assertEqual(t.quota_patrol_slots, {1, 2})
             for slot in (1, 2):
@@ -738,12 +742,12 @@ class NativeBeTheCopRoster(unittest.TestCase):
                 self.assertEqual(row[16], tr.PLAYER_POLICE_SKIN)
             self.assertEqual((self.row(g, 2)[2], self.row(g, 2)[15]), (0, 3))
             # AI police, then speeders on grid places the human racer does not use.
-            speeders = [self.row(g, s) for s in range(7, 13)]
+            speeders = [self.row(g, s) for s in range(9, 15)]
             self.assertNotIn(5, [r[5] for r in speeders])
             self.assertEqual(t.sync_cars, (self.row(g, 0)[15], self.row(g, 1)[15], 3))
-            self.assertEqual(t.quota_racer_slots, (0, 1, 2, 7, 8, 9, 10, 11, 12))
+            self.assertEqual(t.quota_racer_slots, (0, 1, 2, 9, 10, 11, 12, 13, 14))
             rosters[local_slot] = [tuple(v for i, v in enumerate(self.row(g, s)) if i not in (0, 1, 2))
-                                   for s in range(13)]
+                                   for s in range(15)]
         # Apart from the local/remote flags, every PC builds the same roster.
         self.assertEqual(rosters[0], rosters[1])
         self.assertEqual(rosters[1], rosters[2])
@@ -754,11 +758,11 @@ class NativeBeTheCopRoster(unittest.TestCase):
         g.mem.put(self.CONFIG + 0xF8 + 0x54, 0, 1, 0, 0, 0, 6, *([0] * 9), 8, tr.PLAYER_POLICE_SKIN, *([0] * 4))
         t, result = self.build(g, sync_settings=("127.0.0.1", KEY))
         self.assertEqual([d["role"] for d in result["drivers"]], ["police", "police"])
-        police = [self.row(g, s) for s in range(2, 8)]
-        self.assertEqual([(r[2], r[3]) for r in police], [(1, 0)] * 2 + [(1, 1)] * 4)  # patrols, reserves
+        police = [self.row(g, s) for s in range(2, 10)]
+        self.assertEqual([(r[2], r[3]) for r in police], [(1, 0)] * 4 + [(1, 1)] * 4)  # AI cops, backups, reserves
         self.assertEqual(len(t.police_rows), tr.QUOTA_PAIRED_POLICE)
-        self.assertEqual(t.quota_speeder_slots, frozenset(range(8, 14)))
-        self.assertEqual(g.mem.read_words(None, self.CONFIG + 0xA8, 1), (14,))
+        self.assertEqual(t.quota_speeder_slots, frozenset(range(10, 16)))
+        self.assertEqual(g.mem.read_words(None, self.CONFIG + 0xA8, 1), (16,))
 
     def test_other_rosters_untouched(self):
         g = Game(0)
@@ -1364,13 +1368,91 @@ class QuotaTick(unittest.TestCase):
         self.game.mem.put(record + tr.SUPPORT_USED + 4 * 3, 2)    # two backups
         self.game.mem.put(record + tr.SUPPORT_USED + 4 * 7, 1)    # one helicopter
         with mock.patch.object(self.t, "_race_record", lambda *a: (RACE, record)):
-            self.assertEqual(self.t._quota_support_left(None, BASE), 27)
+            self.assertEqual(self.t._quota_support_left(None, BASE), (8, 9, 10))
 
     def test_stars_count_support_called_in_the_pursuit(self):
-        self.assertEqual(tr.quota_stars(30, 30), 0)
-        self.assertEqual(tr.quota_stars(30, 28), 2)    # backup, then a roadblock
-        self.assertEqual(tr.quota_stars(30, 20), 5)    # at most five stars
-        self.assertEqual(tr.quota_stars(None, 20), 0)
+        full = (10, 10, 10)                            # backup, helicopter, roadblock or spikes
+        self.assertEqual(tr.quota_stars(full, full), 0)
+        self.assertEqual(tr.quota_stars(full, (9, 10, 10)), 1)
+        self.assertEqual(tr.quota_stars(full, (8, 10, 10)), 1)     # the same kind again adds nothing
+        self.assertEqual(tr.quota_stars(full, (9, 9, 10)), 3)
+        self.assertEqual(tr.quota_stars(full, (10, 10, 9)), 2)
+        self.assertEqual(tr.quota_stars(full, (9, 9, 9)), 5)
+        self.assertEqual(tr.quota_stars(None, full), 0)
+
+    def test_cop_units_code_is_installed_only_on_the_known_game(self):
+        code, jumps = tr.cop_units_code(0x2000_0100, BASE, 0x2000_0000)
+        self.assertEqual({rva: len(patch) for rva, patch in jumps.items()},
+                         {tr.COP_BACKUP: 7, tr.COP_CHANNEL: 6, tr.COP_VOICE: 25})
+        self.assertLess(len(code), 0xF00)
+        read = lambda h, a, b, n, _: ctypes.memmove(b, bytes(self.game.mem.bytes[a + i] for i in range(n)), n) or 1
+        with mock.patch.object(tr, "read_process", read), \
+                mock.patch.object(tr, "flush_instruction_cache", lambda *a: 1), \
+                mock.patch.object(tr, "virtual_alloc", lambda *a: 0x2000_0000):
+            for rva, original in ((tr.COP_BACKUP, tr.COP_BACKUP_CODE), (tr.COP_CHANNEL, tr.COP_CHANNEL_CODE),
+                                  (tr.COP_VOICE, bytes(25))):
+                self.game.mem.write_data(None, BASE + rva, original)
+            self.assertEqual(self.t._set_cop_units(None, BASE, (5, 2, 3, 4, 1)), "code differs")
+            self.game.mem.write_data(None, BASE + tr.COP_VOICE, tr.COP_VOICE_CODE)
+            self.assertEqual(self.t._set_cop_units(None, BASE, (5, 2, 3, 4, 1)), "set")
+        self.assertEqual(self.game.mem.read_words(None, 0x2000_0000, 5), (5, 2, 3, 4, 1))
+
+    def test_ai_cop_calls_its_own_support(self):
+        self.end_setup()
+        controller, entry, game, speech = 0x1D00_0000, 0x1D10_0000, 0x1D20_0000, 0x1D30_0000
+        manager, cars, helis = BASE + tr.POLICE_MANAGER_OBJECT, [0x1D40_0000 + i * 0x1000 for i in range(4)], \
+            [0x1D50_0000, 0x1D51_0000]
+        put = self.game.mem.put
+        put(entry, *([0] * (tr.SUSPECT_ENTRY // 4)))
+        put(entry + 0x1C, controller)
+        put(entry + 0x28, 1)
+        put(entry + 0x2C, 0x1234)
+        put(entry + tr.SUSPECT_STATE, 2)
+        put(entry + 0x60, 0xFFFFFFFF)
+        put(controller + tr.COP_PATROL_INDEX, 0)
+        put(manager + 0x50, 4 << 16 | 5)
+        put(manager + 0x20, *cars)
+        for car in cars:
+            put(car + 0x23C, 0)
+        put(manager + 0x88, 0x1D60_0000, 0x1D61_0000)
+        for strip in (0x1D60_0000, 0x1D61_0000):
+            put(strip + 0xE8, 0)
+        put(BASE + tr.HELICOPTER_POOL, *helis, 2)
+        for heli in helis:
+            put(heli + 0x15C, 0)
+        put(BASE + tr.GAME_STATE_POINTER, game)
+        put(game + 0x54, speech)
+        self.t.sync = None
+        self.t.quota_ai_police = frozenset({1})
+        self.t.cop_units = {"patrol_cars": 5, "backup": (2, 3, 4), "drivers": 1}
+        now = [100.0]
+        with mock.patch.object(tr, "monotonic", lambda: now[0]), \
+                mock.patch.object(type(self.t), "_controller_of", lambda *a: (controller, (0, 0, 0))), \
+                mock.patch.object(type(self.t), "_pursuit_of", lambda *a: entry):
+            call = lambda: self.t._quota_ai_call_action(None, BASE, WORLD)
+            self.assertIsNone(call())
+            now[0] = 109.0
+            routine, this, args, _, done = call()
+            self.assertEqual((routine, this, args, done[3]), (tr.PURSUIT_ADD_BACKUP, entry, (), ("backup", controller)))
+            routine, this, words, _, _ = self.t._quota_ai_called(None, BASE, 1, entry, "backup", controller)
+            self.assertEqual((routine, this, words[1]), (tr.SPEECH_EVENT, speech, 1))   # not the driver's 0
+            now[0] = 119.0
+            put(cars[0] + 0x23C, 3)                    # the driver's roadblock is out: wait
+            self.assertIsNone(call())
+            put(cars[0] + 0x23C, 0)
+            now[0] = 122.0
+            routine, this, args, _, _ = call()
+            self.assertEqual((routine, this, args), (tr.PURSUIT_ROADBLOCK, manager, (entry,)))
+            self.t._quota_ai_called(None, BASE, 1, entry, "roadblock", controller)
+            now[0] = 131.0
+            put(helis[0] + 0x15C, 1)                   # one is out: the other stays the driver's
+            self.assertIsNone(call())
+            put(helis[0] + 0x15C, 0)
+            now[0] = 134.0
+            self.assertEqual(call()[2][:2], (tr.QUOTA_CALL_SPEECH["helicopter"], 1))
+            self.assertEqual(self.game.mem.bytes[entry + 0x14], 1)
+            now[0] = 200.0
+            self.assertIsNone(call())                  # each once per pursuit
 
     def test_turn_matrix_follows_the_road(self):
         # Car axes as rows, forward along +x; the road turns to +z.
@@ -1419,7 +1501,11 @@ class QuotaTick(unittest.TestCase):
         self.t.quota_local_police = 0
         entry, wrapper = BASE + tr.PURSUIT_SUSPECTS[0], 0x1D00_0000
         self.game.mem.put(entry + 0x2C, wrapper)
-        self.game.mem.put(entry + 0x60, 0)
+        self.game.mem.put(entry + 0x60, 0xFFFFFFFF)                    # no roadblock was called
+        self.game.mem.put(entry + 0x58, 2)
+        self.game.mem.put(entry + 0x1C, 0x1D01_0000)
+        self.game.mem.put(entry + 0x28, 1)
+        self.game.mem.put(0x1D01_0000 + 0x170, ACTORS[0])
         self.game.mem.put(wrapper + 0x170, ACTORS[1])
         self.game.place(1, (400.0, 0.0, 0.0), (30.0, 0.0, 0.0))
         self.assertIsNone(self.t._quota_escape_action(None, BASE))      # far, timer starts
@@ -1431,6 +1517,7 @@ class QuotaTick(unittest.TestCase):
         # Once escaped the game finishes it: no second call while the state is 3.
         self.game.mem.put(entry + 0x58, 3)
         self.t.quota_far[entry] = 0.0
+        self.game.place(1, (400.0, 0.0, 0.0), (30.0, 0.0, 0.0))
         self.assertIsNone(self.t._quota_escape_action(None, BASE))
         self.game.mem.put(entry + 0x58, 2)
         # Close again: the timer resets.
@@ -1438,7 +1525,7 @@ class QuotaTick(unittest.TestCase):
         self.assertIsNone(self.t._quota_escape_action(None, BASE))
         self.assertNotIn(entry, self.t.quota_far)
         # No pursuit: nothing to lose.
-        self.game.mem.put(entry + 0x60, 0xFFFFFFFF)
+        self.game.mem.put(entry + 0x58, 0)
         self.game.place(1, (400.0, 0.0, 0.0), (30.0, 0.0, 0.0))
         self.assertIsNone(self.t._quota_escape_action(None, BASE))
         self.assertNotIn(entry, self.t.quota_far)
