@@ -26,6 +26,10 @@ A probe must never re-arm the instruction it stands on; re-arm it from a second 
 | Own backup car for each cop | VA 0x4AB6C0 | `55 8B EC 0F B7 51 50` | jump, `cop_units_code` |
 | Own radio number for each AI cop | VA 0x524BE0 | `55 8B EC 56 8B F1` | jump, `cop_units_code` |
 | Voice of an AI cop's pursuit | VA 0x52621B | `56 8B B1 C8 48 01 00 ...` (25 bytes) | `cop_units_code` |
+| Skip the other PC's units in the game's picks | VA 0x4ABF14, 0x4AB345, 0x4AB477, 0x4AB5E8 | `83 BE 3C 02 00 00 00` | call, `cop_units_code` |
+| The same at a roadblock's second car | VA 0x4ABF74, 0x4AC012 | `8B 97 3C 02 00 00` | call, `cop_units_code` |
+| Refuse a pursuit of the other police driver | VA 0x4AAC3F | `8A 88 54 02 00 00` | call, `cop_units_code` |
+| Radio channel of the local driver | VA 0x526215 | `33 C0 5D C2 04 00` | jump, `cop_units_code` |
 | Speed share of each AI car | VA 0x4A5140 | `D9 45 08 8B 55 08` | jump, `ai_drive_code` |
 | Ground under the whole map | VA 0x43B2FE | `5F 66 C7 46 50 00 00` | jump, `ground_cave` |
 | Four pursuits instead of two | 37 references, `SUSPECT_REFS` | table VA 0x7030B0, limits `cmp ax, 2` | new table, limits 4 |
@@ -155,6 +159,6 @@ so far (Parkland, class 2).
 
 ## Not tested
 
-- A real race on two PCs in this mode. The two-PC path is written and has unit tests only.
+- The fixes made after the first race on two PCs (22 December 2026): own backup car, two-car roadblocks, each PC running its own AI cop.
 - Three or more PCs. The roster fits, but backup and roadblocks are exchanged between two PCs.
 - In the game: spikes for racers nobody chases, tyre repair, and F6 during a pursuit.

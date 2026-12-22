@@ -764,6 +764,19 @@ class NativeBeTheCopRoster(unittest.TestCase):
         self.assertEqual(t.quota_speeder_slots, frozenset(range(10, 16)))
         self.assertEqual(g.mem.read_words(None, self.CONFIG + 0xA8, 1), (16,))
 
+    def test_each_pc_uses_the_backup_car_it_runs(self):
+        for slot, hosting, own, channel in ((1, 1, 2, 1), (0, 0, 3, 0), (0, 1, 2, 0), (1, 0, 3, 1)):
+            g = Game(slot)
+            self.lan_race(g, total=2, humans=2)
+            for s in (0, 1):
+                g.mem.put(self.CONFIG + 0xF8 + s * 0x54, 1, int(s != slot), 0, 0, 0, 6 + s, *([0] * 9), 8,
+                          tr.PLAYER_POLICE_SKIN, *([0] * 4))
+            units = []
+            with mock.patch.object(tr.RaceSetupTrace, "_set_cop_units", lambda s, h, b, data: units.append(data)), \
+                    mock.patch.object(tr.RaceSetupTrace, "_lan_hosting", staticmethod(lambda h, b: bool(hosting))):
+                self.build(g, sync_settings=("127.0.0.1", KEY))
+            self.assertEqual(units, [(4, own, 0xFF, 0xFF, 2, channel)])
+
     def test_other_rosters_untouched(self):
         g = Game(0)
         self.lan_race(g)
@@ -1480,19 +1493,45 @@ class QuotaTick(unittest.TestCase):
     def test_cop_units_code_is_installed_only_on_the_known_game(self):
         code, jumps = tr.cop_units_code(0x2000_0100, BASE, 0x2000_0000)
         self.assertEqual({rva: len(patch) for rva, patch in jumps.items()},
-                         {tr.COP_BACKUP: 7, tr.COP_CHANNEL: 6, tr.COP_VOICE: 25})
+                         {rva: len(original) for rva, original in tr.COP_UNITS_CODE.items()})
         self.assertLess(len(code), 0xF00)
         read = lambda h, a, b, n, _: ctypes.memmove(b, bytes(self.game.mem.bytes[a + i] for i in range(n)), n) or 1
         with mock.patch.object(tr, "read_process", read), \
                 mock.patch.object(tr, "flush_instruction_cache", lambda *a: 1), \
                 mock.patch.object(tr, "virtual_alloc", lambda *a: 0x2000_0000):
-            for rva, original in ((tr.COP_BACKUP, tr.COP_BACKUP_CODE), (tr.COP_CHANNEL, tr.COP_CHANNEL_CODE),
-                                  (tr.COP_VOICE, bytes(25))):
+            for rva, original in tr.COP_UNITS_CODE.items():
                 self.game.mem.write_data(None, BASE + rva, original)
-            self.assertEqual(self.t._set_cop_units(None, BASE, (5, 2, 3, 4, 1)), "code differs")
+            self.game.mem.write_data(None, BASE + tr.COP_VOICE, bytes(25))
+            self.assertEqual(self.t._set_cop_units(None, BASE, (5, 2, 3, 4, 1, 0)), "code differs")
             self.game.mem.write_data(None, BASE + tr.COP_VOICE, tr.COP_VOICE_CODE)
-            self.assertEqual(self.t._set_cop_units(None, BASE, (5, 2, 3, 4, 1)), "set")
+            self.assertEqual(self.t._set_cop_units(None, BASE, (5, 2, 3, 4, 1, 0)), "set")
         self.assertEqual(self.game.mem.read_words(None, 0x2000_0000, 5), (5, 2, 3, 4, 1))
+
+    def test_two_pcs_each_run_their_own_ai_cop(self):
+        self.t.quota_ai_police = frozenset({2, 3})
+        self.t.quota_police_slots = frozenset({0, 1})
+        self.t.quota_local_police = 1                       # the host sits in the second lobby slot
+        self.t.paired_pursuit = True
+        self.t.local_patrol_slots = {2, 4, 6, 8}
+        self.assertEqual([self.t._owns_unit(slot) for slot in (2, 3, 4, 5)], [True, False, True, False])
+        self.t.quota_patrol_targets = {2: (0,) * 12, 3: (0,) * 12}
+        self.t.quota_patrols_placed = {2}                   # the other PC places its own patrol
+        asked, cop, racer = [], 0x1D00_0000, 0x1D01_0000
+        self.game.mem.put(cop, 0x1D02_0000)
+        self.game.mem.put(0x1D02_0000 + 0xE4, BASE + tr.AI_REQUEST_PURSUIT)
+        with mock.patch.object(type(self.t), "_free_racers", lambda *a: ([(10, racer, (0, 0, 0))], 0)), \
+                mock.patch.object(type(self.t), "_pursuit_of", lambda *a: 0), \
+                mock.patch.object(type(self.t), "_controller_of",
+                                  lambda s, h, w, slot: asked.append(slot) or (cop, (1.0, 0, 0))):
+            action = self.t._quota_hunt_action(None, BASE, WORLD)
+        self.assertEqual((asked, action[0], action[1]), ([2], tr.AI_REQUEST_PURSUIT, cop))
+        # A racer the other driver is chasing over there is not repaired here.
+        places = {0: (100.0, 0, 0), 1: (900.0, 0, 0), 2: (900.0, 0, 0), 3: (900.0, 0, 0)}
+        with mock.patch.object(type(self.t), "_controller_of", lambda s, h, w, slot: (1, places[slot])):
+            self.assertTrue(self.t._cop_elsewhere_near(None, WORLD, (0, 0, 0)))
+            places[0] = (900.0, 0, 0)
+            places[1] = (0.0, 0, 0)                         # the local driver's pursuits are known here
+            self.assertFalse(self.t._cop_elsewhere_near(None, WORLD, (0, 0, 0)))
 
     def test_ai_cop_calls_its_own_support(self):
         self.end_setup()

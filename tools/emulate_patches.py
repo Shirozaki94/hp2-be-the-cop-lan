@@ -4,7 +4,7 @@
     python tools/emulate_patches.py Joc/HP2RampTest.exe
 
 Stock and patched behaviour of: backup car pick (VA 0x4AB6C0), radio number of an AI cop (VA 0x524BE0,
-0x5261F0), wanted speed of a damaged AI racer (VA 0x4A5140), spike test (VA 0x4C2FC0).
+0x5261F0), units and drivers of the other PC (VA 0x4ABF14, 0x4ABF74, 0x4AAC3F), wanted speed of a damaged AI racer (VA 0x4A5140), spike test (VA 0x4C2FC0).
 """
 import hashlib
 import struct
@@ -14,7 +14,7 @@ from pathlib import Path
 import pefile
 from unicorn import UC_ARCH_X86, UC_MODE_32, Uc
 from unicorn.x86_const import (UC_X86_REG_EAX, UC_X86_REG_EBP, UC_X86_REG_EBX, UC_X86_REG_ECX, UC_X86_REG_EDI,
-                               UC_X86_REG_EDX, UC_X86_REG_EIP, UC_X86_REG_ESI, UC_X86_REG_ESP)
+                               UC_X86_REG_EDX, UC_X86_REG_EFLAGS, UC_X86_REG_EIP, UC_X86_REG_ESI, UC_X86_REG_ESP)
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path[:0] = [str(ROOT / "tests"), str(ROOT / "Mod")]
@@ -115,6 +115,30 @@ class Emulator:
         self.uc.emu_start(DRIVE + 0x800, BASE + tr.AI_DRIVE_NEXT, count=200)
         return round(struct.unpack("<f", struct.pack("<I", self.uc.reg_read(UC_X86_REG_EDX)))[0], 2)
 
+    def site(self, rva, size, **registers):
+        """Run one patched instruction in place."""
+        names = {"eax": UC_X86_REG_EAX, "ecx": UC_X86_REG_ECX, "esi": UC_X86_REG_ESI, "edi": UC_X86_REG_EDI}
+        self.uc.reg_write(UC_X86_REG_ESP, STACK + 0x8000)
+        for name, value in registers.items():
+            self.uc.reg_write(names[name], value)
+        self.uc.emu_start(BASE + rva, BASE + rva + size, count=100)
+        assert self.uc.reg_read(UC_X86_REG_ESP) == STACK + 0x8000
+        return self.uc
+
+    def idle(self, rva, car):
+        """Whether the pick at rva takes this car; ecx is the game's loop counter."""
+        uc = self.site(rva, 7, esi=car, ecx=0x77)
+        assert uc.reg_read(UC_X86_REG_ECX) == 0x77
+        return bool(uc.reg_read(UC_X86_REG_EFLAGS) & 0x40)
+
+    def state(self, rva, car):
+        uc = self.site(rva, 6, edi=car, ecx=0x77)
+        assert uc.reg_read(UC_X86_REG_ECX) == 0x77
+        return uc.reg_read(UC_X86_REG_EDX)
+
+    def refused(self, suspect):
+        return self.site(tr.PURSUIT_REFUSE, 6, eax=suspect, esi=suspect).reg_read(UC_X86_REG_ECX) & 0xFF
+
     def flat_tyres(self, pursuit, everyone):
         self.write(BASE + tr.SPIKE_IMMUNE, tr.SPIKE_ALL_CODE if everyone else tr.SPIKE_IMMUNE_CODE)
         self.write(CONTROLLER, bytes(0x400))
@@ -138,8 +162,7 @@ def main() -> int:
         print("Not the PC 242 executable this mod knows")
         return 1
     e, driver, cops = Emulator(path), unit(9), (unit(0), unit(1))
-    for rva, original in ((tr.COP_BACKUP, tr.COP_BACKUP_CODE), (tr.COP_CHANNEL, tr.COP_CHANNEL_CODE),
-                          (tr.COP_VOICE, tr.COP_VOICE_CODE), (tr.AI_DRIVE, tr.AI_DRIVE_CODE),
+    for rva, original in (*tr.COP_UNITS_CODE.items(), (tr.AI_DRIVE, tr.AI_DRIVE_CODE),
                           (tr.SPIKE_IMMUNE, tr.SPIKE_IMMUNE_CODE)):
         e.expect(rva, original)
     e.write(0x4AFDF0, b"\x33\xc0\xc3")                       # not needed here: is this unit an AI cop
@@ -165,7 +188,16 @@ def main() -> int:
     check("driver's backup while his own is out", e.backup(driver, (2,)), None)
     check("voices of driver, AI cop 1, AI cop 2", [e.voice(c) for c in (driver, *cops)], [0, 1, 2])
     check("channels of AI cops 1 and 2", [e.channel(i) for i in (0, 1)], [1, 2])
-    e.put(PAGE, 0, 0, 0, 0, 0)
+    # Two PCs: this driver is the second one; units 3 and 7 and the driver at unit 8 are the other PC's.
+    e.scene(driver, busy=(4,))
+    e.put(PAGE, 4, 2, 0xFF, 0xFF, 2, 1, unit(3), unit(7), 0, 0, unit(8), 0)
+    check("own idle, other PC's, own busy car at each pick",
+          [[e.idle(rva, unit(i)) for i in (2, 3, 4)] for rva in tr.UNIT_PICKS], [[True, False, False]] * 4)
+    check("their states at the roadblock's second car",
+          [[e.state(rva, unit(i)) for i in (2, 7, 4)] for rva in tr.UNIT_LOADS], [[0, 1, 3]] * 2)
+    check("pursuit refused: the other driver, a racer", [e.refused(unit(8)), e.refused(unit(5))], [1, 0])
+    check("voices of driver 2 and the AI cops", [e.voice(c) for c in (driver, *cops)], [1, 2, 3])
+    e.put(PAGE, *([0] * 12))
     check("switched off: stock again", (e.backup(driver), e.voice(cops[0])), (0, -1))
     e.write(DRIVE + 0x800, tr.ai_drive_code(DRIVE + 0x800, BASE, DRIVE))
     table = [(0x111, 0.93), (0x222, 0.75)]

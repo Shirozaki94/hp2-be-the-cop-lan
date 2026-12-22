@@ -85,7 +85,7 @@ PLAYER_POLICE_CARS = frozenset(car for cars in POLICE_BY_CLASS.values() for car 
 COP_SLOT = 0
 SUSPECT_SLOT = 1
 COP_SIGNATURE = b"be-the-cop-controls-v1"
-QUOTA_SIGNATURE = b"be-the-cop-race-v1"
+QUOTA_SIGNATURE = b"be-the-cop-race-v2"
 # LAN host "Race Type" toggle (server config dialog, VA 0x484141-0x4842A5). The stock code adds
 # only text 0x13 "Single Race" (value 0) and text 0x16 "Lap Knockout" (value 1). Accept copies the
 # value to the launch config as the race kind (VA 0x484B43). The LAN race factory (VA 0x5026B0)
@@ -199,6 +199,24 @@ COP_CHANNEL_CODE = bytes.fromhex("558bec568bf1")
 COP_CHANNEL_NEXT = 0x124BE6
 COP_VOICE = 0x12621B
 COP_VOICE_CODE = bytes.fromhex("568bb1c848010033d23bc60f94c25e8d5412ff8bc25dc20400")
+# Two PCs: each one runs its own police cars, and the other's stand in its game as copies. The game's own
+# picks (`cmp [unit+0x23C], 0`: first idle roadblock car or patrol) took copies too, so a roadblock
+# had one car; they skip the other PC's units. A pursuit of the other police driver is refused
+# (VA 0x4AAC3F, StartPursuit), and each driver speaks with his own channel (VA 0x526215 returned 0).
+UNIT_PICKS = (0x0ABF14, 0x0AB345, 0x0AB477, 0x0AB5E8)       # cmp dword [esi+0x23C], 0
+UNIT_PICK_CODE = bytes.fromhex("83be3c02000000")
+UNIT_LOADS = (0x0ABF74, 0x0AC012)                           # mov edx, [edi+0x23C]
+UNIT_LOAD_CODE = bytes.fromhex("8b973c020000")
+PURSUIT_REFUSE = 0x0AAC3F
+PURSUIT_REFUSE_CODE = bytes.fromhex("8a8854020000")
+DRIVER_VOICE = 0x126215
+DRIVER_VOICE_CODE = bytes.fromhex("33c05dc20400")
+COP_UNITS_CODE = {COP_BACKUP: COP_BACKUP_CODE, COP_CHANNEL: COP_CHANNEL_CODE, COP_VOICE: COP_VOICE_CODE,
+                  PURSUIT_REFUSE: PURSUIT_REFUSE_CODE, DRIVER_VOICE: DRIVER_VOICE_CODE,
+                  **dict.fromkeys(UNIT_PICKS, UNIT_PICK_CODE), **dict.fromkeys(UNIT_LOADS, UNIT_LOAD_CODE)}
+COP_UNITS_DATA = 0x30          # bytes of data, see cop_units_code
+OTHER_UNITS, OTHER_DRIVERS = 0x18, 0x28
+UNIT_NUMBERS = 0x2A35B0        # four radio unit numbers, one per channel, shuffled by each PC
 COP_PATROL_INDEX = 0x234       # police controller: its place in the manager's patrol list
 COP_CHANNELS = 4
 # An AI cop calls its own support while it leads a pursuit: (kind, seconds after the pursuit started).
@@ -405,6 +423,7 @@ AI_HIT_RATE = 0.75             # % per km/h of jolt above it
 AI_HIT_MOST = 20.0             # % of one hit
 AI_HIT_BY_AI = 0.5             # hits of AI cops and backup cars count half
 AI_SPIKE_DAMAGE = 20.0         # first flat tyre, and at least this for hitting a roadblock car
+AI_ROADBLOCK_JOLT = 10.0       # km/h of jolt that make it a crash into the roadblock
 AI_REPAIR_RATE = 1.0           # % a second while nobody chases the racer
 AI_DAMAGE_SPEED = ((75.0, 0.75), (50.0, 0.85), (25.0, 0.93))   # from this damage on: share of its speed
 FLAT_TYRES = 0x1F10            # actor: one bit per flat tyre (VA 0x429050)
@@ -1083,7 +1102,8 @@ def cop_units_code(cave: int, base: int, data: int) -> tuple[bytes, dict]:
     """The per-cop code (see COP_BACKUP) at cave and the jumps into it, {RVA: bytes}.
 
     data: +0 cars in the patrol list (0: off), +4 the driver's backup index, +8 and +0xC the AI cops',
-    +0x10 human drivers (0: the game's own radio numbers).
+    +0x10 human drivers (0: the game's own radio numbers), +0x14 the local driver's radio channel,
+    +0x18 up to four units of the other PC, +0x28 up to two police drivers of other PCs.
     """
     code = bytearray()
     fixes, labels = [], {}
@@ -1130,17 +1150,44 @@ def cop_units_code(cave: int, base: int, data: int) -> tuple[bytes, dict]:
     emit("0305", data + 16)
     emit("83f803" "7605" "b8", 3)
     emit("5dc20400")
+    labels["mine"] = len(code)
+    emit("a1", data + 0x14)                    # mov eax, [channel]
+    emit("5dc20400")
+    # Called in place of the compare: the zero flag is set for an idle unit of this PC.
+    labels["pick"] = len(code)
+    emit("51" "b9", 4)                         # push ecx; mov ecx, 4
+    emit("3b348d", data + OTHER_UNITS - 4)     # next: cmp esi, [others + ecx * 4 - 4]
+    emit("740c" "49" "75f4")                   # je other; dec ecx; jne next
+    emit("59" "83be3c02000000" "c3")           # pop ecx; cmp dword [esi+0x23C], 0; ret
+    emit("59" "85e4" "c3")                     # other: pop ecx; test esp, esp; ret
+    labels["load"] = len(code)
+    emit("51" "b9", 4)
+    emit("3b3c8d", data + OTHER_UNITS - 4)     # cmp edi, [others + ecx * 4 - 4]
+    emit("740b" "49" "75f4")
+    emit("59" "8b973c020000" "c3")             # pop ecx; mov edx, [edi+0x23C]; ret
+    emit("59" "ba", 1)                         # other: edx = 1, busy
+    emit("c3")
+    labels["refuse"] = len(code)
+    code.extend(PURSUIT_REFUSE_CODE)           # mov cl, [eax+0x254]: 1 refuses the pursuit
+    emit("3b35", data + OTHER_DRIVERS)
+    emit("7409")
+    emit("3b35", data + OTHER_DRIVERS + 4)
+    emit("7401" "c3" "b101" "c3")
     for end, target in fixes:
         there = cave + labels[target] if isinstance(target, str) else base + target
         pack_into("<i", code, end - 4, there - (cave + end))
 
-    def to(rva: int, label: str, size: int) -> bytes:
-        return (b"\xe9" + pack("<i", cave + labels[label] - (base + rva + 5))).ljust(size, b"\x90")
+    def to(rva: int, label: str, size: int, opcode: bytes = b"\xe9") -> bytes:
+        return (opcode + pack("<i", cave + labels[label] - (base + rva + 5))).ljust(size, b"\x90")
     voice = bytes.fromhex("3b81c84801007507" "6a01585dc20400")   # cmp eax, [ecx+0x148C8]; jne; return 1
     return bytes(code), {
         COP_BACKUP: to(COP_BACKUP, "backup", len(COP_BACKUP_CODE)),
         COP_CHANNEL: to(COP_CHANNEL, "channel", len(COP_CHANNEL_CODE)),
-        COP_VOICE: (voice + to(COP_VOICE + len(voice), "voice", 5)).ljust(len(COP_VOICE_CODE), b"\x90")}
+        COP_VOICE: (voice + to(COP_VOICE + len(voice), "voice", 5)).ljust(len(COP_VOICE_CODE), b"\x90"),
+        PURSUIT_REFUSE: to(PURSUIT_REFUSE, "refuse", len(PURSUIT_REFUSE_CODE), b"\xe8"),
+        DRIVER_VOICE: to(DRIVER_VOICE, "mine", len(DRIVER_VOICE_CODE)),
+        **{rva: to(rva, "pick", len(UNIT_PICK_CODE), b"\xe8") for rva in UNIT_PICKS},
+        **{rva: to(rva, "load", len(UNIT_LOAD_CODE), b"\xe8") for rva in UNIT_LOADS}}
 
 
 def turn_matrix(m, cos: float, sin: float, heading):
@@ -1181,6 +1228,7 @@ class RaceSetupTrace:
         self.cop_units_page = 0
         self.ai_drive_page = 0
         self.cop_units = {}
+        self.other_units = None
         self.quota_ai_calls = {}
         self.quota_ai_used = {}
         self.quota_backup_checks = []
@@ -1673,6 +1721,8 @@ class RaceSetupTrace:
         cars = read_words(handle, world + 0x14, 24) or ()
         if patrol_slots is None:
             patrol_slots = self.local_patrol_slots
+            if self.quota_race:
+                patrol_slots = patrol_slots & self.quota_ai_police   # the backup cars wait to be called
         for slot in sorted(patrol_slots - self.patrol_seed_points.keys()):
             unit = wrappers.get(slot)
             if not unit:
@@ -3611,8 +3661,14 @@ class RaceSetupTrace:
         # Place of each cop's backup car in the patrol list: the two AI cops come first, then the cars.
         first, local_slot = len(QUOTA_AI_POLICE), next((d["slot"] for d in drivers if d["local"]), 0)
         patrol_cars = len(police_slots) - len(reserves)
-        own = [first, first + 1, first + 2] if total == 1 else [first + min(local_slot, backups - 1), 0xFF, 0xFF]
-        units = self._set_cop_units(handle, base, (patrol_cars, *own, max(1, len(cop_rows))))
+        channel = cop_rows.index(local_slot) if local_slot in cop_rows else 0
+        if total == 1:
+            own = [first, first + 1, first + 2]
+        else:
+            # Two PCs own the police rows in turn, the host the first (_start_sync), whatever its slot is.
+            mine = (0 if self._lan_hosting(handle, base) else 1) if total == 2 else min(channel, backups - 1)
+            own = [first + mine, 0xFF, 0xFF]
+        units = self._set_cop_units(handle, base, (patrol_cars, *own, max(1, len(cop_rows)), channel))
         self.quota_ai_calls = {}
         self.quota_ai_used = {}
         self.quota_backup_checks = []
@@ -3770,7 +3826,7 @@ class RaceSetupTrace:
             if words:
                 rows[slot] = words
         police = [rows[s][5] for s in sorted(self.quota_police_slots)
-                  if s in rows and rows[s][0] and rows[s][2] and rows[s][5] < 24]
+                  if s in rows and rows[s][0] and rows[s][5] < 24]   # every PC plans both drivers
         racers = [rows[s][5] for s in sorted(self.quota_speeder_slots) if s in rows and rows[s][5] < 24]
         if not nodes or not police or not racers:
             return {}
@@ -3833,7 +3889,7 @@ class RaceSetupTrace:
         if not pursuer or not players:
             return None
         if read_words(handle, players + 0x148C4, 1) == (pursuer,):
-            return 0
+            return self.cop_units.get("channel", 0)
         if read_words(handle, players + 0x148C8, 1) == (pursuer,):
             return 1
         return self._quota_ai_channel(handle, pursuer) if self.cop_units else None
@@ -3927,9 +3983,8 @@ class RaceSetupTrace:
 
     def _quota_patrol_place_action(self, handle, base: int, world: int):
         """Put each AI patrol QUOTA_PATROL_LEAD ahead of the police drivers, once, as the race runs."""
-        if self.sync is not None and not self.sync.hosting:
-            return None                                   # the host owns the AI patrols
-        pending = [slot for slot in sorted(self.quota_patrol_targets) if slot not in self.quota_patrols_placed]
+        pending = [slot for slot in sorted(self.quota_patrol_targets)
+                   if slot not in self.quota_patrols_placed and self._owns_unit(slot)]
         if not pending:
             return None
         now = monotonic()
@@ -3980,19 +4035,21 @@ class RaceSetupTrace:
 
     def _quota_hunt_action(self, handle, base: int, world: int):
         """An idle AI patrol asks for a pursuit on the nearest racer nobody chases."""
-        if not self.quota_ai_police or not world or (self.sync is not None and not self.sync.hosting):
+        if not self.quota_ai_police or not world:
             return None
         now = monotonic()
         if now < self.quota_hunt_at:
             return None
         self.quota_hunt_at = now + QUOTA_AI_HUNT_SECONDS
-        if any(slot not in self.quota_patrols_placed for slot in self.quota_patrol_targets):
+        if any(slot not in self.quota_patrols_placed and self._owns_unit(slot) for slot in self.quota_patrol_targets):
             return None
         racers, chased = self._free_racers(handle, world)
         moved = self.suspect_entries is not None and len(self.suspect_entries) >= QUOTA_MAX_PURSUITS
         if chased >= (QUOTA_MAX_PURSUITS if moved else QUOTA_STOCK_AI_PURSUITS) or not racers:
             return None
         for slot in sorted(self.quota_ai_police):
+            if not self._owns_unit(slot):
+                continue
             controller, point = self._controller_of(handle, world, slot)
             if not controller or point is None or self._pursuit_of(handle, controller):
                 continue
@@ -4032,11 +4089,56 @@ class RaceSetupTrace:
             left.append(max(0, allowed - used))
         return tuple(left)
 
+    @staticmethod
+    def _lan_hosting(handle, base: int) -> bool:
+        state, = read_words(handle, base + GAME_STATE_POINTER, 1) or (0,)
+        server, = (read_words(handle, state + 0x6C, 1) if state else None) or (0,)
+        return bool(((read_words(handle, server + 0x2C, 1) if server else None) or (0,))[0])
+
+    def _owns_unit(self, slot: int) -> bool:
+        """Whether this PC runs an AI police car: all of them alone, every other one with two PCs."""
+        if self.sync is None:
+            return True
+        return slot in self.local_patrol_slots if self.paired_pursuit else self.sync.hosting
+
+    def _cop_elsewhere_near(self, handle, world: int, point) -> bool:
+        """A police car of another PC within QUOTA_LOSE_DISTANCE: its pursuit is not seen in this game."""
+        if self.sync is None or point is None:
+            return False
+        for cop in self.quota_police_slots | self.quota_ai_police:
+            if cop == self.quota_local_police or cop not in self.quota_police_slots and self._owns_unit(cop):
+                continue
+            _, place = self._controller_of(handle, world, cop)
+            if place and sum((a - b) ** 2 for a, b in zip(place, point)) <= QUOTA_LOSE_DISTANCE ** 2:
+                return True
+        return False
+
+    def _quota_other_units(self, handle, base: int, world: int) -> None:
+        """Tell the patched code which units and police drivers belong to other PCs; same radio numbers on both."""
+        if self.sync is None or not world or not self.cop_units_page or not self.cop_units:
+            return
+        drivers = [self._controller_of(handle, world, slot)[0]
+                   for slot in sorted(self.quota_police_slots - {self.quota_local_police})]
+        units = sorted(self.foreign_patrols)[:4] if self.paired_pursuit else []
+        wanted = tuple(units + [0] * (4 - len(units)) + drivers[:2] + [0] * (2 - len(drivers[:2])))
+        if wanted == self.other_units:
+            return
+        if self.other_units is None:
+            numbers = read_words(handle, base + UNIT_NUMBERS, 4)
+            if numbers and len(set(numbers)) == 4:
+                numbers = sorted(numbers)
+                _lan_lineup_random(tuple(self.sync_cars), b"unit numbers").shuffle(numbers)
+                _write_data(handle, base + UNIT_NUMBERS, pack("<4I", *numbers))
+        self.other_units = wanted
+        _write_data(handle, self.cop_units_page + OTHER_UNITS, pack("<6I", *wanted))
+        self._quota_log({"probe": "lan_quota_other_units", "units": sum(map(bool, units)),
+                         "drivers": sum(map(bool, drivers)), "channel": self.cop_units["channel"],
+                         "own": sorted(slot for slot in self.quota_ai_police if self._owns_unit(slot))})
+
     def _set_cop_units(self, handle, base: int, data: tuple) -> str:
         """Give each cop its own backup car and radio number (cop_units_code)."""
         if not self.cop_units_page:
-            for rva, original in ((COP_BACKUP, COP_BACKUP_CODE), (COP_CHANNEL, COP_CHANNEL_CODE),
-                                  (COP_VOICE, COP_VOICE_CODE)):
+            for rva, original in COP_UNITS_CODE.items():
                 code = C.create_string_buffer(len(original))
                 if not read_process(handle, base + rva, code, len(original), None) or code.raw != original:
                     return "code differs"
@@ -4050,8 +4152,9 @@ class RaceSetupTrace:
                 _write_data(handle, base + rva, patch)
                 flush_instruction_cache(handle, base + rva, len(patch))
             self.cop_units_page = page
-        _write_data(handle, self.cop_units_page, pack("<5I", *data))
-        self.cop_units = {"patrol_cars": data[0], "backup": data[1:4], "drivers": data[4]}
+        _write_data(handle, self.cop_units_page, pack("<6I", *data).ljust(COP_UNITS_DATA, b"\0"))
+        self.cop_units = {"patrol_cars": data[0], "backup": data[1:4], "drivers": data[4], "channel": data[5]}
+        self.other_units = None
         return "set"
 
     def _quota_ai_channel(self, handle, controller: int) -> int:
@@ -4096,7 +4199,7 @@ class RaceSetupTrace:
         It never takes what the driver needs: its backup car is its own, a roadblock (two cars)
         only when another full set stays free. The helicopter goes to whoever calls first.
         """
-        if not world or not self.cop_units or (self.sync is not None and not self.sync.hosting):
+        if not world or not self.cop_units:
             return None
         now = monotonic()
         manager = base + POLICE_MANAGER_OBJECT
@@ -4104,6 +4207,8 @@ class RaceSetupTrace:
         free = any(not (read_words(handle, heli + 0x15C, 1) or (1,))[0] & 0xFF
                    for heli in self._quota_helicopters(handle, base))
         for index, slot in enumerate(sorted(self.quota_ai_police)):
+            if not self._owns_unit(slot):
+                continue
             controller, _ = self._controller_of(handle, world, slot)
             entry = self._pursuit_of(handle, controller) if controller else 0
             words = read_words(handle, entry, SUSPECT_ENTRY // 4) if entry else None
@@ -4126,6 +4231,8 @@ class RaceSetupTrace:
                     if self.cop_units["backup"][1 + index] < self.cop_units["patrol_cars"] and words[0x28 // 4] < 3:
                         return (PURSUIT_ADD_BACKUP, entry, (), None, ("quota_ai_call", slot, entry, (kind, controller)))
                 elif kind == "roadblock":
+                    if self.paired_pursuit:
+                        continue                     # two PCs: this PC's two cars are the driver's
                     counts, = read_words(handle, manager + 0x50, 1) or (0,)
                     cars = read_words(handle, manager + 0x20, 4) if counts >> 16 == 4 else None
                     if not cars or words[0x60 // 4] != 0xFFFFFFFF or any(
@@ -4377,6 +4484,7 @@ class RaceSetupTrace:
         if self.quota_local_police is not None and not self.quota_cuffo_armed:
             self.quota_cuffo_armed = True
             self._arm(handle, base, CUFFO_VIEWER)
+        self._quota_other_units(handle, base, world)
         self._quota_tyre_tick(handle, base, state, world, now)
         end = (self._quota_end_action(handle, base) or self._quota_escape_action(handle, base)
                or self._quota_show_action(handle, base) or self._quota_siren_action(handle, base, world)
@@ -4604,13 +4712,15 @@ class RaceSetupTrace:
 
     def _quota_ai_damage_action(self, handle, base: int, state: int, world: int, now: float):
         """Hits, spikes and roadblocks damage an AI racer: it gets slower, and at 100 % it is arrested."""
-        if not world or (self.sync is not None and not self.sync.hosting):
+        if not world:
             return None
         if not self.bust_rule_set:
             tuning, = read_words(handle, state + AI_TUNING, 1) or (0,)
             if tuning and read_words(handle, tuning + BUST_SPEED, 2) is not None:
                 _write_data(handle, tuning + BUST_SPEED, pack("<2f", QUOTA_BUST_SPEED, QUOTA_BUST_TIME))
                 self.bust_rule_set = True
+        if self.sync is not None and not self.sync.hosting:
+            return None                              # the host drives the AI racers and keeps their damage
         pursuits = {}
         for entry in self._suspect_entries(base):
             words = read_words(handle, entry, SUSPECT_ENTRY // 4)
@@ -4645,7 +4755,7 @@ class RaceSetupTrace:
             if hit and now - hit["at"] >= AI_HIT_WINDOW:
                 car["hit"] = None
                 amount = min(AI_HIT_MOST, max(0.0, hit["jolt"] - AI_HIT_FLOOR) * AI_HIT_RATE)
-                if amount and hit["blocking"]:
+                if amount and hit["blocking"] and hit["jolt"] >= AI_ROADBLOCK_JOLT:
                     amount = AI_SPIKE_DAMAGE
                 elif hit["by"] not in self.quota_police_slots:
                     amount *= AI_HIT_BY_AI
@@ -4660,7 +4770,7 @@ class RaceSetupTrace:
                 self._ai_damage(slot, car, by, AI_SPIKE_DAMAGE, "spikes", None)
             car["flat"] = flat
             total = sum(car["by"].values())
-            if total and not entry and not car["hit"]:
+            if total and not entry and not car["hit"] and not self._cop_elsewhere_near(handle, world, point):
                 keep = max(0.0, total - AI_REPAIR_RATE * min(dt, 1.0)) / total
                 car["by"] = {cop: part * keep for cop, part in car["by"].items()} if keep else {}
                 total *= keep
@@ -4674,8 +4784,8 @@ class RaceSetupTrace:
                     self._quota_log({"probe": "lan_quota_ai_damage_bust", "suspect_slot": slot, "most_by": top,
                                      "damage": {str(k): round(v, 1) for k, v in car["by"].items()}})
                     arrest = SUSPECT_RESULT, entry, (1,), None, ("quota_damage_arrest", slot, entry, None)
-                elif not entry and self.sync is not None and top in self.quota_police_slots \
-                        and top != self.quota_local_police:
+                elif not entry and self.sync is not None and top != self.quota_local_police \
+                        and (top in self.quota_police_slots or not self._owns_unit(top)):
                     # The other driver's pursuit runs in his own game: bust the racer here and tell him.
                     car["arrest"] = now + 5.0
                     self.quota_busted.add(slot)
@@ -4729,7 +4839,7 @@ class RaceSetupTrace:
                                                   + (read_words(handle, entry + SUSPECT_STATE, 1) or (0,))]
                           if active in (1, 2, 3)}
             controller, point = self._controller_of(handle, world, slot)
-            pursued = controller in chased
+            pursued = controller in chased or self._cop_elsewhere_near(handle, world, point)
             if slot == local and self.sync is not None and not pursued and point is not None:
                 # The pursuit of a human racer runs on the police driver's PC: a cop near him counts.
                 pursued = any(place is not None
@@ -5881,7 +5991,7 @@ class RaceSetupTrace:
             self.cop_grid_config = 0
             self.quota_race = False
             if self.cop_units_page:
-                _write_data(handle, self.cop_units_page, bytes(20))   # other races: the game's own rules
+                _write_data(handle, self.cop_units_page, bytes(COP_UNITS_DATA))   # other races: the game's own rules
             self._set_spike_rule(handle, base, False)
             if self.ai_drive_page:
                 _write_data(handle, self.ai_drive_page, bytes(4))

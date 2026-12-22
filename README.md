@@ -11,7 +11,7 @@ It adds **Be the Cop** to the LAN race types of PC build 242: up to 2 human poli
 - A suspect more than 250 m away for 5 seconds has escaped. A busted racer is out. The race ends when every racer has finished or is busted.
 - F6 jumps ahead of the leading racer or of your suspect.
 
-Played so far by one person against the AI. A race on two PCs in this mode has not been tested yet; see [Porting guide](docs/PORTING.md#not-tested).
+Played so far by one person against the AI. One race on two PCs with two police drivers ran to the end; the fixes made after it are not tested yet; see [Porting guide](docs/PORTING.md#not-tested).
 
 The mod runs on Windows against the identified 32-bit PC 242 build. It uses Python 3.10 or later and its standard library, changes the running game and a private copy of it, and never the installed game. The game itself is not included.
 
@@ -38,6 +38,7 @@ The mod runs on Windows against the identified 32-bit PC 242 build. It uses Pyth
 - `curata-folder.bat`: moves old session logs into `logs\` and removes the old start scripts and shortcuts.
 - `setup-lan-host.bat`: on the host, writes `HP2 LAN Sync.ini` with this PC's LAN IPv4 and a key (keeps an existing key). Copy that file to the other PC.
 - `fa-arhiva-laptop.bat`: on the host, writes the LAN settings and packs the mod and your own game copy into `arhiva\HP2-Be-the-Cop-laptop.zip` for your second PC. The archive holds your game and LAN key: do not share it.
+- `actualizeaza-mod.bat`: gets the latest version of the mod from GitHub and prints its number; both PCs need the same one. It leaves the game, the LAN settings and the logs alone.
 - `verifica-laptop.bat`: on the second PC, checks Python, the game version, the normal game install and the LAN settings.
 
 The game must be started with the start script; started directly, the mod is not loaded and writes no log.
