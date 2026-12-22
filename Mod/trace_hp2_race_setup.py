@@ -157,6 +157,10 @@ GROUND_MISS_CODE = bytes.fromhex("5f66c746500000")   # pop edi; mov word ptr [es
 GROUND_CELL = 0x03BA80           # thiscall mesh, (point) -> grid cell or 0
 GROUND_TEST = 0x03AE10           # cdecl (cell, mesh, point, result, flag) -> found
 GROUND_MESH = 0x1C
+# The game moves its three compartments one neighbour at a time (VA 0x439F40), so a long jump leaves
+# the walls and the drawn map behind. Its own car reset (VA 0x4F0FF7) calls this to load around a new
+# place: thiscall track manager, (local player, compartment index), ret 8.
+TRACK_MOVE_PLAYER = 0x0396A0
 GROUND_MESHES = 64
 HUD_MESSAGE_NEXT = 0x076E61     # mov ebp, esp: re-arms the entry once the handler runs
 CHOOSECAR_NOTIFY_NEXT = 0x0DF741
@@ -337,7 +341,9 @@ COP_ARREST_KEY = 0x77  # F8
 # at rest. The leader is the racer furthest along the racing line, laps counted.
 QUOTA_CATCH_UP_KEY = 0x75  # F6
 QUOTA_CATCH_UP_SECONDS = 10.0
-QUOTA_CATCH_UP_LIFT = 12.0
+QUOTA_CATCH_UP_LIFT = 12.0     # without ground data
+QUOTA_CATCH_UP_CLEARANCE = 1.0 # above the road
+QUOTA_CATCH_UP_LEADS = (QUOTA_POLICE_LEAD, 280.0, 320.0, 260.0, 340.0)
 COP_ARREST_DISTANCE = 15.0
 COP_ARREST_SPEED = 10.0
 COP_ARREST_STEPS = 180  # 3 seconds of game simulation
@@ -788,6 +794,35 @@ def ground_mesh(data: bytes, address: int) -> tuple[bytes, bytes]:
                             address, address + cells, 0, 1)
 
 
+def ground_heights(data: bytes, x: float, z: float) -> list[float]:
+    """Heights of the mesh.sim faces over (x, z), by the game's own test (VA 0x43AE10)."""
+    faces, = unpack_from("<I", data, 0)
+    header = 8 + faces * 0x40
+    left, near, cell_x, cell_z = unpack_from("<4f", data, header)
+    width, height = unpack_from("<2I", data, header + 16)
+    if not cell_x or not cell_z:
+        return []
+    column, row = round((x - left) / cell_x), round((z - near) / cell_z)   # fistp
+    if not (0 <= column < width and 0 <= row < height):
+        return []
+    cells = header + 24
+    wanted, position = row * width + column, cells + width * height * 8
+    for cell in range(wanted):
+        position += unpack_from("<H", data, cells + cell * 8)[0] * 2
+    found = []
+    for face in unpack_from(f"<{unpack_from('<H', data, cells + wanted * 8)[0]}H", data, position):
+        corners = unpack_from("<12f", data, 8 + face * 0x40)
+        points = [corners[i:i + 3] for i in range(0, 12, 3)]
+        if any((x - b[0]) * (a[2] - b[2]) < (z - b[2]) * (a[0] - b[0])
+               for a, b in zip(points, points[1:] + points[:1])):
+            continue
+        normal = unpack_from("<3h", data, 8 + face * 0x40 + 0x34)
+        if normal[1]:
+            first = points[0]
+            found.append(first[1] - (normal[0] * (x - first[0]) + normal[2] * (z - first[2])) / normal[1])
+    return found
+
+
 def ground_cave(cave: int, base: int, count: int, table: int) -> bytes:
     """Code run where the ground query gave up: the same lookup over count meshes at table.
 
@@ -998,6 +1033,8 @@ class RaceSetupTrace:
         self.lan_be_the_cop_menu = lan_be_the_cop_menu
         self.race_type_injecting = False
         self.ground_page = 0
+        self.ground_track = 0
+        self.ground_parts = []
         self.ground_data = 0
         self.ground_size = 0
         self.quota_config = 0
@@ -3149,6 +3186,8 @@ class RaceSetupTrace:
                     elif kind == "quota_escape_radio":
                         self._quota_log({"probe": "lan_quota_escape_radio", "suspect_slot": slot,
                                          "channel": hex(detail)})
+                    elif kind == "quota_catch_up":
+                        self._quota_catch_up_place(handle, native, detail[0], slot, detail[1])
                     elif kind == "quota_patrol_start":
                         self._quota_log({"probe": "lan_quota_patrol_start", "slot": slot, "position": detail})
                     elif kind == "quota_end":
@@ -4010,7 +4049,9 @@ class RaceSetupTrace:
         if local in self.quota_speeder_humans:
             self._quota_damage_tick(handle, base, state, world, local, now)
         if local in self.quota_police_slots:
-            self._quota_catch_up(handle, base, state, world, local, now)
+            jump = self._quota_catch_up(handle, base, state, world, local, now)
+            if jump:
+                return jump
         if local not in self.quota_police_slots:
             self.quota_hold = None
             return None
@@ -4064,7 +4105,7 @@ class RaceSetupTrace:
             return None
         return point, speed
 
-    def _quota_catch_up(self, handle, base: int, state: int, world: int, local: int, now: float) -> None:
+    def _quota_catch_up(self, handle, base: int, state: int, world: int, local: int, now: float):
         """F6: the police driver jumps QUOTA_POLICE_LEAD ahead of the leading racer."""
         foreground_pid = W.DWORD()
         window = get_foreground_window()
@@ -4105,21 +4146,48 @@ class RaceSetupTrace:
             return
         leader = max(racers, key=lambda slot: racers[slot][0])
         _, point, leader_body = racers[leader]
-        plan = plan_police_starts(nodes, {leader: point}, 1, QUOTA_POLICE_LEAD, QUOTA_POLICE_GAP)
         rotation = read_words(handle, leader_body + 0x2B4, 9)
         _, cop_body = self._human_actor(handle, world, local)
-        if plan is None or rotation is None or not cop_body:
+        if rotation is None or not cop_body:
             return
-        (_, [(target, turn)]) = plan
+        place = None
+        for lead in QUOTA_CATCH_UP_LEADS if self.ground_parts else (QUOTA_POLICE_LEAD,):
+            plan = plan_police_starts(nodes, {leader: point}, 1, lead, QUOTA_POLICE_GAP)
+            if plan is None:
+                return
+            (_, [(target, turn)]) = plan
+            if not self.ground_parts:
+                place = target, turn, point[1] + QUOTA_CATCH_UP_LIFT, None
+                break
+            road = [(abs(y - target[1]), y, index) for index, data in self.ground_parts
+                    for y in ground_heights(data, target[0], target[2])]
+            if road:
+                _, y, index = min(road)
+                place = target, turn, y + QUOTA_CATCH_UP_CLEARANCE, index
+                break
+        if place is None:
+            self._quota_log({"probe": "lan_quota_catch_up", "status": "no road"})
+            return
+        target, turn, height, compartment = place
         matrix = turn_matrix(unpack("<9f", pack("<9I", *rotation)), *turn)
-        pose = (target[0], point[1] + QUOTA_CATCH_UP_LIFT, target[2], *matrix)
-        inverse = (*matrix[0::3], *matrix[1::3], *matrix[2::3])
-        _write_data(handle, cop_body + 0x2A8, pack("<12f", *pose))
-        _write_data(handle, cop_body + 0x48, pack("<9f", *inverse))
-        _write_data(handle, cop_body + BODY_VELOCITY, pack("<3f", 0.0, 0.0, 0.0))
+        pose = (target[0], height, target[2], *matrix)
         self.quota_catch_up_at = now
+        if compartment is None:
+            self._quota_catch_up_place(handle, cop_body, pose, leader, None)
+            return
+        # As the game's car reset: load the map around the new place first, then put the car there.
+        _write_data(handle, self.ground_track + 8, b"\x00")   # 1 would skip the load (VA 0x43912B)
+        return (TRACK_MOVE_PLAYER, self.ground_track, (0, compartment), None,
+                ("quota_catch_up", leader, cop_body, (pose, compartment)))
+
+    def _quota_catch_up_place(self, handle, body: int, pose: tuple, leader: int, compartment) -> None:
+        matrix = pose[3:]
+        inverse = (*matrix[0::3], *matrix[1::3], *matrix[2::3])
+        _write_data(handle, body + 0x2A8, pack("<12f", *pose))
+        _write_data(handle, body + 0x48, pack("<9f", *inverse))
+        _write_data(handle, body + BODY_VELOCITY, bytes(24))   # linear and angular, as the car reset
         self._quota_log({"probe": "lan_quota_catch_up", "status": "moved", "leader": leader,
-                         "position": [round(v, 1) for v in pose[:3]]})
+                         "compartment": compartment, "position": [round(v, 1) for v in pose[:3]]})
 
     def _quota_damage_tick(self, handle, base: int, state: int, world: int, local: int, now: float) -> None:
         """Damage from police contact on this PC's human racer; a bust at 100 %."""
@@ -4477,6 +4545,7 @@ class RaceSetupTrace:
 
     def _load_whole_ground(self, handle, base: int, track: int) -> dict:
         """Put every compartment's ground mesh of the loading track in the game (see TRACK_LOADED)."""
+        self.ground_track, self.ground_parts = 0, []
         if self.ground_page:
             _write_data(handle, self.ground_page, pack("<I", 0))      # never the last track's ground
         game, = read_words(handle, base + GAME_STATE_POINTER, 1) or (0,)
@@ -4491,13 +4560,14 @@ class RaceSetupTrace:
                 return {"status": "no track path"}
             parts.append(text.value.decode("latin-1"))
         folder = self.game_dir / "".join(parts).replace("\\", "/")
-        meshes, missing = [], []
+        meshes, missing, parts = [], [], []
         for index in range(total):
             number, = read_words(handle, track + 0xA8 + 0x150 * index, 1) or (0xFFFFFFFF,)
             path = folder / f"comp{number:02d}.viv"
             data = viv_file(path.read_bytes(), "mesh.sim") if number < 100 and path.is_file() else None
             if data:
                 meshes.append(data)
+                parts.append((index, data))
             else:
                 missing.append(number)
         if not meshes:
@@ -4531,7 +4601,8 @@ class RaceSetupTrace:
             self.ground_page = page
         _write_data(handle, self.ground_page + 0x10, bytes(table))
         _write_data(handle, self.ground_page, pack("<I", len(meshes)))
-        return {"status": "loaded", "compartments": len(meshes), "missing": missing, "bytes": size}
+        self.ground_track, self.ground_parts = track, parts
+        return {"status": "loaded", "track": folder.name, "compartments": len(meshes), "missing": missing, "bytes": size}
 
     def _hud_message_setup(self, handle, base: int, context):
         """Hide the HUD message line during a LAN Be the Cop Setup Phase (see HUD_MESSAGE_EVENT)."""

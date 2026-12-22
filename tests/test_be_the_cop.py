@@ -819,6 +819,34 @@ class QuotaTick(unittest.TestCase):
             self.t._quota_catch_up(None, BASE, STATE, WORLD, 0, 103.0)
             self.assertAlmostEqual(self.game.mem.read_floats(BODIES[0] + 0x2A8, 1)[0], -400.0, places=3)
 
+    def test_f6_loads_the_map_there_and_lands_on_the_road(self):
+        def flat(height):       # one 200 m square face around x = 350, one grid cell
+            corners = [(250, height, -100), (450, height, -100), (450, height, 100), (250, height, 100)]
+            face = b"".join(pack("<3f", *c) for c in corners) + bytes(4) + pack("<3h", 0, 16383, 0) + bytes(6)
+            return pack("<2I", 1, 0) + face + pack("<4f", 250, -100, 1000, 1000) + pack("<2I", 1, 1) \
+                + pack("<2HI", 1, 0, 0) + pack("<H", 0)
+        self.assertEqual(tr.ground_heights(flat(20.0), 350.0, 0.0), [20.0])
+        self.assertEqual(tr.ground_heights(flat(20.0), 460.0, 0.0), [])
+        nodes = [(10.0 * i, 21.0 if i > 10 else 0.0, 0.0) for i in range(-80, 80)]   # the road climbs
+        self.game.place(0, (-400.0, 0.0, 0.0), (0.0, 0.0, 0.0))
+        self.game.place(1, (50.0, 3.0, 0.0), (30.0, 0.0, 0.0))
+        self.game.mem.put_floats(BODIES[1] + 0x2B4, 1, 0, 0, 0, 1, 0, 0, 0, 1)
+        self.t.quota_speeder_slots = frozenset({1})
+        self.t.ground_track = track = 0x2200_0000
+        self.t.ground_parts = [(2, flat(2.0)), (5, flat(20.0))]      # a road below, near the leader's height
+        self.game.keys.add(tr.QUOTA_CATCH_UP_KEY)
+        with mock.patch.object(type(self.t), "_spline_nodes", lambda s, h, b: nodes), \
+                mock.patch.object(type(self.t), "_controller_of", lambda s, h, w, slot: (0, None)):
+            action = self.t._quota_catch_up(None, BASE, STATE, WORLD, 0, 100.0)
+        routine, this, args, _, (kind, leader, body, (pose, compartment)) = action
+        self.assertEqual((routine, this, args), (tr.TRACK_MOVE_PLAYER, track, (0, 5)))
+        self.assertEqual((kind, leader, body, compartment), ("quota_catch_up", 1, BODIES[0], 5))
+        self.assertAlmostEqual(self.game.mem.read_floats(BODIES[0] + 0x2A8, 1)[0], -400.0, places=3)  # map first
+        self.t._quota_catch_up_place(None, body, pose, leader, compartment)
+        x, y, _ = self.game.mem.read_floats(BODIES[0] + 0x2A8, 3)
+        self.assertGreater(x, 300.0)
+        self.assertAlmostEqual(y, 20.0 + tr.QUOTA_CATCH_UP_CLEARANCE, places=3)
+
     def test_ai_patrols_use_single_player_spawns_ahead(self):
         nodes = [(10.0 * i, 0.0, 0.0) for i in range(-80, 80)]
         identity = (1.0, 0, 0, 0, 1.0, 0, 0, 0, 1.0)

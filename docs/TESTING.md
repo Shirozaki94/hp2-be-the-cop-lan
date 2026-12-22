@@ -101,4 +101,4 @@ The log should contain `lan_race_type_menu` when the list is built and `race_fac
 
 - Police catch-up: fall behind the racers and press F6 (not in a pursuit): you land about 300 m ahead of the leading racer. Again within 10 s: refused (`lan_quota_catch_up` status `wait`).
 
-- Whole-map ground: the log has `whole_map_ground` with status `loaded` for every track load. Fall far behind and press F6: the car lands on the road.
+- Whole-map ground: the log has `whole_map_ground` with status `loaded` for every track load. Fall far behind and press F6: after at most a short pause the car stands on the road with the map drawn around it, and `lan_quota_catch_up` status `moved` gives the `compartment`.
