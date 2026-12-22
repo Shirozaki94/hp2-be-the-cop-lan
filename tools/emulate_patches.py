@@ -4,7 +4,8 @@
     python tools/emulate_patches.py Joc/HP2RampTest.exe
 
 Stock and patched behaviour of: backup car pick (VA 0x4AB6C0), radio number of an AI cop (VA 0x524BE0,
-0x5261F0), units and drivers of the other PC (VA 0x4ABF14, 0x4ABF74, 0x4AAC3F), wanted speed of a damaged AI racer (VA 0x4A5140), spike test (VA 0x4C2FC0).
+0x5261F0), units and drivers of the other PC (VA 0x4ABF14, 0x4ABF74, 0x4AAC3F), wanted speed of a damaged AI racer (VA 0x4A5140), spike test (VA 0x4C2FC0),
+arrest bar (VA 0x453A55, 0x453B0C), helicopter flown by another PC (VA 0x4B4370, 0x4B1A60, 0x4B2550, 0x4B1C60).
 """
 import hashlib
 import struct
@@ -12,7 +13,7 @@ import sys
 from pathlib import Path
 
 import pefile
-from unicorn import UC_ARCH_X86, UC_MODE_32, Uc
+from unicorn import UC_ARCH_X86, UC_HOOK_CODE, UC_MODE_32, Uc
 from unicorn.x86_const import (UC_X86_REG_EAX, UC_X86_REG_EBP, UC_X86_REG_EBX, UC_X86_REG_ECX, UC_X86_REG_EDI,
                                UC_X86_REG_EDX, UC_X86_REG_EFLAGS, UC_X86_REG_EIP, UC_X86_REG_ESI, UC_X86_REG_ESP)
 
@@ -43,6 +44,7 @@ class Emulator:
             data = section.get_data()[:max(section.Misc_VirtualSize, 1)]
             self.uc.mem_write(BASE + section.VirtualAddress, data or b"\0")
         self.uc.mem_map(0x10000000, 0x200000)
+        self.uc.mem_map(0, 0x1000)                 # fs:[0], the exception chain
         self.write(STUB, b"\xc2\x04\x00")
         self.put(VTABLE, *([STUB] * 64))
         self.code, self.jumps = tr.cop_units_code(PAGE + 0x100, BASE, PAGE)
@@ -156,6 +158,73 @@ class Emulator:
         return self.get(ACTOR + tr.FLAT_TYRES) & 0x0F
 
 
+    def bar(self, actor, stars=0, damage=None, own=(2, 40, 80)):
+        """(stars, share of the bar) the widget at VA 0x453A40 draws, None when it hides; own: the racer's own meter."""
+        widget, meter, viewer = 0x101A0000, 0x101B0000, 0x101B1000
+        drawn, hidden = [], []
+        self.put(meter, own[0], 0, 0, 0, own[2], own[1], 0, 0, 0)
+        self.write(0x474E70, b"\xb8" + struct.pack("<I", viewer) + b"\xc3")             # the viewer's actor
+        self.write(0x414100, b"\xb8" + struct.pack("<I", meter) + b"\xc3")
+        self.write(0x592FE0, b"\xc2\x04\x00")
+        self.write(0x4536C0, b"\xc2\x08\x00")
+        self.write(actor + 0x718 if actor else viewer + 0x718, b"\0")
+        self.put(GAME + 0x48, PLAYERS + 0x8000)
+        self.put(PLAYERS + 0x8000 + 0x98, 10)
+        self.write(widget, bytes(0x200))
+        self.put(widget + 0x118, *([widget + 0x180] * 5))
+        page = 0x101C0000
+        self.put(page, actor, stars, damage is not None, 0, stars, 0, 0, 0, 100, damage or 0, 0, 0, 0)
+
+        def watch(uc, address, size, user):
+            stack = struct.unpack("<3I", uc.mem_read(uc.reg_read(UC_X86_REG_ESP), 12))
+            if address == 0x4536C0:
+                drawn.append(struct.unpack("<f", struct.pack("<I", stack[2]))[0])
+            elif address == 0x592FE0 and uc.reg_read(UC_X86_REG_ECX) == widget + 0x180:
+                hidden.append(stack[1])
+        hook = self.uc.hook_add(UC_HOOK_CODE, watch)
+        self.call(0x053A40, widget)
+        self.uc.hook_del(hook)
+        return (sum(hidden), round(drawn[0], 2)) if drawn else None
+
+    def helicopter(self, copied):
+        """One tick of the pool (VA 0x4B4370) and both thinking steps on a helicopter built by the game's constructor."""
+        heli, body, visual, rotor, blade = 0x101D0000, 0x101E0000, 0x101E1000, 0x101E2000, 0x101E3000
+        self.write(0x101D0000, bytes(0x20000))
+        self.write(0x5C476A, b"\xc3")                      # atexit
+        self.write(0x4BE170, b"\xc2\x08\x00")              # the road under it: none here
+        self.put(STACK + 0x8000, END, 0x101F0000, 1)                # car data: empty
+        self.uc.reg_write(UC_X86_REG_ESP, STACK + 0x8000)
+        self.uc.reg_write(UC_X86_REG_ECX, heli)
+        self.uc.emu_start(0x4B12A0, END, count=200000)
+        assert self.get(heli) == BASE + tr.HELICOPTER_VTABLE, hex(self.get(heli))
+        for picture, shape in ((visual, body), (rotor, rotor + 0x800), (blade, blade + 0x800)):
+            self.put(picture + 0x50, shape)
+        self.put(heli + 0x144, body)
+        self.put(heli + 0x170, visual, rotor, blade)
+        self.call(tr.HELICOPTER_ENABLE, heli, 1)
+        shown = [self.uc.mem_read(shape + 0x2D8, 2)[:] for shape in (body, rotor + 0x800, blade + 0x800)]
+        place = (120.0, 40.0, -300.0, 1.0, 0, 0, 0, 1.0, 0, 0, 0, 1.0)
+        self.write(body + 0x2A8, struct.pack("<12f", *place))
+        self.write(body + 8, struct.pack("<3f", 30.0, 0, 0))         # an old speed
+        self.write(rotor + 0x800 + 0x2D9, b"\0")
+        page = 0x101C1000
+        self.put(page, heli if copied else 0, 0)
+        pool = 0x101C2000
+        self.put(pool, heli, 0, 1)
+        self.call(0x0B4370, pool)
+        after = struct.unpack("<3f", self.uc.mem_read(body + 0x2A8, 12))
+        near = [max(abs(a - b) for a, b in zip(after, struct.unpack("<3f", self.uc.mem_read(shape + 0x2A8, 12)))) < 15
+                for shape in (rotor + 0x800, blade + 0x800)]
+        picture = struct.unpack("<3f", self.uc.mem_read(visual + 0x1C, 12))
+        if copied:
+            self.call(0x0B1A60, heli)
+            self.call(0x0B2550, heli, 0)
+        return {"built shown, no physics": [bytes(row) for row in shown] == [b"\0\1"] * 3, "still": after == place[:3],
+                "rotors at it": all(near), "rotor shown": self.uc.mem_read(rotor + 0x800 + 0x2D9, 1)[0] == 1,
+                "picture": picture == (120.0, 40.0, 300.0),
+                "turns": struct.unpack("<f", self.uc.mem_read(heli + 0x678, 4))[0] > 0}
+
+
 def main() -> int:
     path = Path(sys.argv[1])
     if hashlib.sha256(path.read_bytes()).hexdigest() != tr.BUILD_SHA256:
@@ -163,7 +232,8 @@ def main() -> int:
         return 1
     e, driver, cops = Emulator(path), unit(9), (unit(0), unit(1))
     for rva, original in (*tr.COP_UNITS_CODE.items(), (tr.AI_DRIVE, tr.AI_DRIVE_CODE),
-                          (tr.SPIKE_IMMUNE, tr.SPIKE_IMMUNE_CODE)):
+                          (tr.SPIKE_IMMUNE, tr.SPIKE_IMMUNE_CODE),
+                          *tr.CUFFO_CODE.items(), *tr.HELICOPTER_CODE.items()):
         e.expect(rva, original)
     e.write(0x4AFDF0, b"\x33\xc0\xc3")                       # not needed here: is this unit an AI cop
     e.put(BASE + tr.GAME_STATE_POINTER, GAME)
@@ -212,6 +282,19 @@ def main() -> int:
     e.write(0x519020, b"\xc3")
     check("stock spikes: nobody chases him, chased", [e.flat_tyres(p, False) for p in (0, ENTRY)], [0, 3])
     check("mod spikes: nobody chases him, chased", [e.flat_tyres(p, True) for p in (0, ENTRY)], [3, 3])
+    e.put(BASE + tr.GAME_STATE_POINTER, GAME)
+    check("stock arrest bar in Be the Cop", e.bar(0), None)
+    for maker, page in ((tr.cuffo_code, 0x101C0000), (tr.helicopter_code, 0x101C1000)):
+        code, jumps = maker(page + 0x100, BASE, page)
+        e.write(page + 0x100, code)
+        for rva, patch in jumps.items():
+            e.write(BASE + rva, patch)
+    racer = ACTOR
+    check("bar: nobody chased, a computer racer half caught with 3 stars, a player with 35 % damage and 1 star",
+          [e.bar(0), e.bar(racer, 3), e.bar(racer, 1, 35)], [None, (3, 0.5), (1, 0.35)])
+    copy = e.helicopter(True)
+    check("helicopter of another PC", [name for name, right in copy.items() if not right], [])
+    check("a helicopter of this PC still flies itself", e.helicopter(False)["still"], False)
     print(f"{sum(results)} of {len(results)} as expected")
     return 0 if all(results) else 1
 

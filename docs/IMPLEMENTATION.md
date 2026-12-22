@@ -92,7 +92,7 @@ The lap probe works out when the LAN lap handler finishes a racer (lap reaching 
 
 ## Arrest bar
 
-The cuffometer (`WCuffometer`, update VA 0x453A40) shows the viewer car's own bust meter, read through VA 0x414100 (controller suspect state +0x34: +0x14 progress over +0x10 needed), and hides itself in race kinds 10 and 4. While the local police driver's pursuit chases a racer (police controller c: pursuit [c + [[c+4]+0x10] + 0xC], suspect controller +0x2C, actor +0x170), a probe after the viewer lookup (VA 0x453A55) puts that racer's actor in ecx and `[ebp-0x10]`, clears esi and resumes at the meter read (VA 0x453A8C), so the bar fills as that racer is being busted. The probe is rearmed at VA 0x453A57 (native path) or VA 0x453A8C (redirected path).
+The cuffometer (`WCuffometer`, update VA 0x453A40) shows the viewer car's own bust meter, read through VA 0x414100 (controller suspect state +0x34: +0x14 progress over +0x10 needed), and hides itself in race kinds 10 and 4. While the local police driver's pursuit chases a racer (police controller c: pursuit [c + [[c+4]+0x10] + 0xC], suspect controller +0x2C, actor +0x170), a cave after the viewer lookup (VA 0x453A55, `cuffo_code`) puts that racer's actor in ecx and `[ebp-0x10]`, clears esi and resumes at the meter read (VA 0x453A8C), so the bar fills as that racer is being busted. It is code in the game, not a breakpoint: the breakpoints here stopped the game several times for every picture. A human racer is busted by damage, so his bar, on his own screen while he is chased and on that of the driver who chases him, goes on at VA 0x453AB0 with a meter of the mod's own that holds the damage. Only the chasing PC knows the pursuit and its stars, and only the racer's PC the damage: they tell each other ten times a second (`CHASES`, rows of slot, stars, damage; dropped after 0.6 s). Log: `lan_quota_chased`.
 
 ## AI patrol
 
@@ -102,7 +102,7 @@ The roster has two AI police patrols (grid 10, 11), the backup cars and the rese
 
 ## Stars on the arrest bar
 
-The cuffometer lights `[state+0]` of its five stars (`[ebp-8]` at VA 0x453B0C). While it shows a chased racer, a probe there sets the count from the kinds of support called since that pursuit started (`SUPPORT_STARS`): backup 1, helicopter 2, roadblock or spikes 2, each kind once, so five with all three. The race allows config+0x8DC+4*type calls of each kind (VA 0x5356A0) and counts each driver's calls on its race record (race+0x248+slot*0x3DC), +0x37C+4*type: VA 0x503630 adds a call, VA 0x503680 takes a failed one back; the allowed counts themselves never go down; `lan_quota_stars` logs each change and `lan_quota_support` every change of the units left.
+The cuffometer lights `[state+0]` of its five stars (`[ebp-8]` at VA 0x453B0C). While it shows a chased racer, a second cave there sets the count from the kinds of support called since that pursuit started (`SUPPORT_STARS`): backup 1, helicopter 2, roadblock or spikes 2, each kind once, so five with all three. The race allows config+0x8DC+4*type calls of each kind (VA 0x5356A0) and counts each driver's calls on its race record (race+0x248+slot*0x3DC), +0x37C+4*type: VA 0x503630 adds a call, VA 0x503680 takes a failed one back; the allowed counts themselves never go down; `lan_quota_stars` logs each change and `lan_quota_support` every change of the units left.
 
 ## Every cop its own unit
 
@@ -154,3 +154,14 @@ Each player picks a role in the LAN Choose Car dialog (`pc\pc.dlg.client.choosec
 - Lost-suspect radio voice: the chasing player's own channel (VA 0x5261F0: 0 for player one [+0x148C4], 1 for player two [+0x148C8]), taken before the pursuit ends, so the line is in the voice of the unit number the player was given; an AI unit's pursuit uses the police channel [speech+0x44].
 
 - Whole-map ground: the game loads every compartment's visuals (`compNN.o`) with the track, but the drivable surface (`mesh.sim` in `compNN.viv`) only for three compartments around the local player (plus one read ahead), and its ground query (VA 0x43B140) looks only in those. When a track has loaded (VA 0x43943D) the mod reads every compartment's mesh.sim from the game copy, fixes its pointers as VA 0x43C540 does and writes them to its own memory; the query's not-found exit (VA 0x43B2FE) jumps to a loop over all of them with the game's own cell lookup (VA 0x43BA80) and face test (VA 0x43AE10). Where the game found ground, the answer is the same. The streaming, camera and other users of the three compartments (VA 0x4397A0) are unchanged. An unknown track sets the count to 0. Log: `whole_map_ground` (status `loaded`, compartments, bytes).
+
+## Helicopter of the other PC
+
+- The helicopter's constructor (VA 0x4B12A0) leaves vtable VA 0x662918; VA 0x6629D0 is only its base class. The mod looked for the latter, never found a helicopter and never sent one (`helicopter_pool` was empty in every log).
+- It is switched on and off with its own routine VA 0x4B1C60 (no physics, body and rotors shown), not with the general VA 0x4CC920.
+- A copy has no pursuit and no place on the road, so the game's flight step (called at VA 0x4B4391) and thinking steps (VA 0x4B1A60, 0x4B2550) must not run for it: `helicopter_code` skips them for the listed helicopters and only updates the picture and the rotors (VA 0x433870, 0x4B25C0, 0x4B2880).
+- It is sent until it has flown off, not only while it chases. The track has one helicopter, so while the copy is shown it is reserved here too: the whole LAN race shares it. Log: `lan_helicopter_copy`.
+
+## What the breakpoints cost
+
+`lan_frame_cost`, every ten seconds of a race: pictures a second, the middle, worst 1 % and longest time between two, how many took over 50 ms, the share of the time spent in the mod, stops a second and the six costliest probes as [stops a second, ms a second].

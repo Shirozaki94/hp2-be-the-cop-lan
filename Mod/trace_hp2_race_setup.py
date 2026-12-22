@@ -26,7 +26,7 @@ from lan_vehicle_sync import (
     PROJECTILE_LAUNCH, PROJECTILE_OBJECT, PROJECTILE_SLOTS,
     POLICE_RADIO, RADIO_BANK_COUNT, RADIO_LEAD, RADIO_MAX_AGE_MS, SESSION_TIMEOUT,
     COP_ARREST, COP_EVENTS, COP_SIREN_OFF, COP_SIREN_ON,
-    QUOTA_ARREST, QUOTA_BUST, QUOTA_EVENTS, quota_slots, quota_target,
+    NOT_CHASED, QUOTA_ARREST, QUOTA_BUST, QUOTA_EVENTS, quota_slots, quota_target,
     NO_SKID_HEIGHT, WHEEL_FX_MAX_AGE, load_settings, valid_pose,
 )
 
@@ -86,7 +86,7 @@ PLAYER_POLICE_CARS = frozenset(car for cars in POLICE_BY_CLASS.values() for car 
 COP_SLOT = 0
 SUSPECT_SLOT = 1
 COP_SIGNATURE = b"be-the-cop-controls-v1"
-QUOTA_SIGNATURE = b"be-the-cop-race-v2"
+QUOTA_SIGNATURE = b"be-the-cop-race-v3"
 # LAN host "Race Type" toggle (server config dialog, VA 0x484141-0x4842A5). The stock code adds
 # only text 0x13 "Single Race" (value 0) and text 0x16 "Lap Knockout" (value 1). Accept copies the
 # value to the launch config as the race kind (VA 0x484B43). The LAN race factory (VA 0x5026B0)
@@ -288,17 +288,18 @@ QUOTA_LOSE_SECONDS = 5.0
 # ([game+0x54], VA 0x524C40) and ends the pursuit (VA 0x4AC6E0).
 # Arrest bar: the cuffometer (WCuffometer, VA 0x453A40) shows the viewer car's own bust meter
 # (VA 0x414100: controller suspect state +0x34; +0x14 progress / +0x10 needed) and hides itself in
-# Be the Cop (race kind 10 or 4). While the local police driver chases a racer, the probe after the
-# viewer lookup (VA 0x453A55, eax = viewer actor) hands it the racer's actor instead and resumes at
-# the meter read (VA 0x453A8C, ecx = actor, esi = 0, [ebp-0x10] = actor), so the bar shows how close
-# that racer is to being busted. Without a pursuit the widget runs natively (hidden).
-CUFFO_VIEWER = 0x053A55
-CUFFO_NATIVE_NEXT = 0x053A57
-CUFFO_SHOW = 0x053A8C
+# Be the Cop (race kind 10 or 4). While somebody is chased, the code after the viewer lookup
+# (VA 0x453A55) takes that racer's actor instead (cuffo_code). Without a pursuit the widget runs
+# natively (hidden).
 # Stars: the cuffometer lights [state+0] of its five stars ([ebp-8] at VA 0x453B0C). For the chased
 # racer they count the support the police called in this pursuit (backup, helicopter, roadblock or
 # spikes; SUPPORT_STARS, five with all three).
-CUFFO_STARS = 0x053B0C
+# A human racer is busted by damage (see _quota_damage_tick), so his bar, on his own screen and on that of
+# the police driver who chases him, shows the damage: the cave hands the widget a meter of its own.
+CUFFO_CODE = {0x053A55: bytes.fromhex("8bc833f63bce"), 0x053B0C: bytes.fromhex("8b45f48b4dfc")}
+CUFFO_NATIVE, CUFFO_READ, CUFFO_METER, CUFFO_STARS_NEXT = 0x053A5B, 0x053A8C, 0x053AB0, 0x053B12
+CUFFO_FULL = 100
+FRAME_COST_SECONDS = 10.0
 SUPPORT_TYPES = (3, 7, 8)
 SUPPORT_STARS = (1, 2, 2)      # backup, helicopter, roadblock or spikes: once each per pursuit
 SUPPORT_USED = 0x37C           # race record: calls made, per support type
@@ -479,7 +480,14 @@ BODY_VELOCITY = 0x08                      # world axes, metres a second
 ARREST_SCENE = 0x0AC417, b"\x0f\x8f\x07\x01\x00\x00", b"\x90\xe9\x07\x01\x00\x00"
 PLACE_POLICE_RETURN = 0x0A642A
 SPIKE_VTABLE = 0x263638
-HELICOPTER_VTABLE = 0x2629D0
+HELICOPTER_VTABLE = 0x262918              # set last by the constructor; 0x2629D0 is only its base class
+HELICOPTER_ENABLE = 0x0B1C60              # its own +0x18: no physics (body +0x2D8), body and rotors shown (+0x2D9)
+HELICOPTER_ENABLE_INNER = 0x0B1C70        # return address of its call to SET_ACTOR_ENABLED
+# A helicopter of the other PC is only drawn here: the game's flight step (called at VA 0x4B4391) and its
+# two thinking steps would move it, or look for the pursuit it does not have. The cave skips all three for
+# the helicopters listed in its data, and only turns their rotors.
+HELICOPTER_CODE = {0x0B4391: bytes.fromhex("e87adeffff"), 0x0B1A60: bytes.fromhex("568bf18a86d4000000"),
+                   0x0B2550: bytes.fromhex("568bf1e868a60100")}
 POLICE_CAR_VTABLE = 0x2625B0
 START_NATIVE_PATROL = 0x0AB860
 NATIVE_PATROL_POINT_CALL = 0x0AB91D
@@ -599,10 +607,6 @@ VEHICLE_PROBES = {
     QUOTA_BUST_HANDLER: (b"\x55", "quota_bust"),
     QUOTA_BUST_NEXT: (b"\x8b", "quota_bust_rearm"),
     QUOTA_LAP_CALLBACK: (b"\xc2", "quota_lap"),
-    CUFFO_VIEWER: (b"\x8b", "quota_cuffo"),
-    CUFFO_NATIVE_NEXT: (b"\x33", "quota_cuffo_rearm"),
-    CUFFO_SHOW: (b"\xe8", "quota_cuffo_rearm"),
-    CUFFO_STARS: (b"\x8b", "quota_cuffo_stars"),
     CHOOSECAR_END: (b"\x83", "role_dialog_end"),
     CHOOSECAR_END_NEXT: (b"\x89", "role_dialog_rearm"),
     ROLE_TEXT_FIRST: (b"\x8d", "role_text_first"),
@@ -1097,6 +1101,62 @@ def ai_drive_code(cave: int, base: int, table: int) -> bytes:
     return code + b"\xe9" + pack("<i", base + AI_DRIVE_NEXT - (cave + len(code) + 5))
 
 
+def _cave(cave: int, base: int, parts) -> bytes:
+    """Machine code at cave from hex text, 32-bit values, and (hex text, RVA) for a rel32 jump or call."""
+    code = bytearray()
+    for part in parts:
+        if isinstance(part, str):
+            code += bytes.fromhex(part)
+        elif isinstance(part, int):
+            code += pack("<I", part)
+        else:
+            code += bytes.fromhex(part[0])
+            code += pack("<i", base + part[1] - (cave + len(code) + 4))
+    return bytes(code)
+
+
+def cuffo_code(cave: int, base: int, data: int) -> tuple[bytes, dict]:
+    """The arrest bar for a chased racer, and {RVA: jump into it}.
+
+    data: +0 the racer's actor (0: off), +4 stars, +8 1 for the meter at +0x10 instead of the actor's own.
+    """
+    viewer = _cave(cave, base, (
+        "833d", data, "00", "7422",                 # cmp dword [data], 0; je native
+        "8b0d", data, "33f6", "894df0",             # mov ecx, [data]; xor esi, esi; mov [ebp-0x10], ecx
+        "833d", data + 8, "00", ("0f84", CUFFO_READ),
+        "b8", data + 0x10, ("e9", CUFFO_METER),     # mov eax, meter
+        CUFFO_CODE[0x053A55].hex(), ("e9", CUFFO_NATIVE)))
+    place = cave + len(viewer)
+    stars = _cave(place, base, (
+        "833d", data, "00", "7408", "a1", data + 4, "8945f8",      # mov eax, [data+4]; mov [ebp-8], eax
+        CUFFO_CODE[0x053B0C].hex(), ("e9", CUFFO_STARS_NEXT)))
+    return viewer + stars, {
+        0x053A55: b"\xe9" + pack("<i", cave - (base + 0x053A55 + 5)) + b"\x90",
+        0x053B0C: b"\xe9" + pack("<i", place - (base + 0x053B0C + 5)) + b"\x90"}
+
+
+def helicopter_code(cave: int, base: int, data: int) -> tuple[bytes, dict]:
+    """See HELICOPTER_CODE. data: +0 and +4 the helicopters flown by other PCs."""
+    def rotor(field: int):                          # shown: [[esi+field]+0x50]+0x2D9 = 1, where they exist
+        return ("8b86", field, "85c0740e", "8b4050", "85c07407", "c680d902000001")
+    def listed(skip: int):                          # cmp ecx, [data]; je; cmp ecx, [data+4]; je: over skip bytes
+        return "3b0d", data, f"74{skip + 8:02x}", "3b0d", data + 4, f"74{skip:02x}"
+    fly = _cave(cave, base, (
+        *listed(5), ("e9", 0x0B2210),
+        "568bf1", "8b8e", 0x170, ("e8", 0x033870),                 # the picture follows the body
+        "d905", base + 0x29A044, "d886", 0x678,                    # rotor angle, below 360
+        "d815", base + 0x25D8D8, "dfe0f6c4017506", "d825", base + 0x25D8D8, "d99e", 0x678,
+        "8bce", ("e8", 0x0B25C0), "8bce", ("e8", 0x0B2880),
+        *rotor(0x174), *rotor(0x178), "5ec3"))
+    think = cave + len(fly)
+    first = _cave(think, base, (*listed(2), "eb01", "c3", "568bf18a86", 0xD4, ("e9", 0x0B1A69)))
+    second = _cave(think + len(first), base, (*listed(2), "eb03", "c20400", "568bf1", ("e8", 0x0CCBC0), ("e9", 0x0B2558)))
+    return fly + first + second, {
+        0x0B4391: b"\xe8" + pack("<i", cave - (base + 0x0B4391 + 5)),
+        0x0B1A60: b"\xe9" + pack("<i", think - (base + 0x0B1A60 + 5)) + b"\x90" * 4,
+        0x0B2550: b"\xe9" + pack("<i", think + len(first) - (base + 0x0B2550 + 5)) + b"\x90" * 3}
+
+
 def cop_units_code(cave: int, base: int, data: int) -> tuple[bytes, dict]:
     """The per-cop code (see COP_BACKUP) at cave and the jumps into it, {RVA: bytes}.
 
@@ -1265,7 +1325,12 @@ class RaceSetupTrace:
         self.quota_eliminate = deque()
         self.quota_finished = set()
         self.quota_cuffo_actor = 0
-        self.quota_cuffo_armed = False
+        self.cuffo_page, self.cuffo_shown = 0, (0, 0, None)
+        self.helicopter_page, self.helicopters_listed = 0, ()
+        self.chases_at = 0.0
+        self.quota_chases, self.quota_own_stars = {}, None
+        self.frame_costs, self.frame_costs_at, self.last_frame = {}, None, None
+        self.frame_gaps = []
         self.quota_support_mark = None
         self.quota_stars = 0
         self.quota_support_seen = None
@@ -1830,8 +1895,10 @@ class RaceSetupTrace:
                 if read_words(handle, entry + 0x2C, 1) == (strip,):
                     yield slot, (SPIKE_OBJECT, index), body
 
-        for slot, (_, body, _, flags) in self._helicopter_pool(handle, base):
-            if flags & 0x0100:
+        for slot, (heli, body, _, flags) in self._helicopter_pool(handle, base):
+            # Also while it flies off: reserved and shown, but no longer in a pursuit.
+            if flags & 0x0100 or (flags & 0xFF and heli not in self.remote_helicopters.values()
+                                  and (read_words(handle, heli + 0xD4, 1) or (0,))[0] & 0xFF):
                 yield slot, (HELICOPTER_OBJECT, 0), body
         for slot, (_, body, _, reserved, flying) in self._projectile_pool(handle, base):
             if reserved and flying:
@@ -1891,8 +1958,9 @@ class RaceSetupTrace:
             native = helicopters.get(slot)
             if not native or native[0] != heli or native[3] != 1:
                 self.remote_helicopters.pop(slot)
+                self._list_helicopters(handle, self.remote_helicopters.values())
             elif (slot, (HELICOPTER_OBJECT, 0)) not in active_slots:
-                return SET_ACTOR_ENABLED, heli, (0,), None, ("unheli", slot, heli, 0)
+                return HELICOPTER_ENABLE, heli, (0,), None, ("unheli", slot, heli, 0)
 
     def _world_time(self, handle, base: int, now: float) -> tuple[float, bool]:
         """The time of the world's last step on this PC's clock, even from step to step, and whether that step
@@ -2349,8 +2417,13 @@ class RaceSetupTrace:
                         heli, body, visual, flags = helicopters[slot]
                         enabled, = read_words(handle, body + 0x2D8, 1) or (0,)
                         owned_replica = self.remote_helicopters.get(slot) == heli
-                        if action is None and (not flags or owned_replica and not enabled & 0xFF):
-                            action = (SET_ACTOR_ENABLED, heli, (1,), None,
+                        if self.helicopter_page == 0:
+                            self.helicopter_page = self._install_code(
+                                handle, base, HELICOPTER_CODE, helicopter_code) or None
+                        if self.helicopter_page is None:
+                            continue
+                        if action is None and (not flags or owned_replica and not enabled & 0xFF00):
+                            action = (HELICOPTER_ENABLE, heli, (1,), None,
                                       ("heli", slot, heli, 0))
                         elif not (flags & 0x0100 or self.remote_helicopters.get(slot) == heli):
                             continue
@@ -3431,6 +3504,8 @@ class RaceSetupTrace:
                             self.remote_helicopters[slot] = native
                         else:
                             self.remote_helicopters.pop(slot, None)
+                        self._list_helicopters(handle, self.remote_helicopters.values())
+                        self._quota_log({"probe": "lan_helicopter_copy", "shown": bool(reserved)})
                 return original
         if self.observer_call is not None:
             call_tid, original, slot = self.observer_call
@@ -4134,6 +4209,101 @@ class RaceSetupTrace:
                          "drivers": sum(map(bool, drivers)), "channel": self.cop_units["channel"],
                          "own": sorted(slot for slot in self.quota_ai_police if self._owns_unit(slot))})
 
+    def _install_code(self, handle, base: int, original: dict, make) -> int:
+        """Put make(cave, base, data) into the game; data is the start of the new page. 0 if it does not fit."""
+        for rva, stock in original.items():
+            code = C.create_string_buffer(len(stock))
+            if not read_process(handle, base + rva, code, len(stock), None) or code.raw != stock:
+                self._quota_log({"probe": "lan_quota_code", "status": "code differs", "rva": hex(rva)})
+                return 0
+        page = virtual_alloc(handle, None, 0x1000, 0x3000, 0x40)
+        if not page:
+            return 0
+        code, jumps = make(page + 0x100, base, page)
+        _write_data(handle, page + 0x100, code)
+        flush_instruction_cache(handle, page + 0x100, len(code))
+        for rva, patch in jumps.items():
+            _write_data(handle, base + rva, patch)
+            flush_instruction_cache(handle, base + rva, len(patch))
+        return page
+
+    def _show_cuffo(self, handle, actor: int, stars: int, damage: int | None = None) -> None:
+        """The arrest bar of this racer (0: none); damage in % shows that instead of the game's own meter."""
+        shown = actor, stars, damage
+        if not self.cuffo_page or shown == self.cuffo_shown:
+            return
+        _write_data(handle, self.cuffo_page, bytes(4))          # off while it changes
+        if actor:
+            _write_data(handle, self.cuffo_page + 0x10,
+                        pack("<9I", stars, 0, 0, 0, CUFFO_FULL, damage or 0, 0, 0, 0))
+            _write_data(handle, self.cuffo_page + 4, pack("<2I", stars, damage is not None))
+            _write_data(handle, self.cuffo_page, pack("<I", actor))
+        self.cuffo_shown = shown
+
+    def _list_helicopters(self, handle, helicopters) -> None:
+        """The helicopters flown by other PCs (HELICOPTER_CODE)."""
+        wanted = tuple(sorted(helicopters))[:2]
+        if self.helicopter_page and wanted != self.helicopters_listed:
+            _write_data(handle, self.helicopter_page, pack("<2I", *(wanted + (0, 0))[:2]))
+            self.helicopters_listed = wanted
+
+    def _quota_own_chases(self, handle, base: int) -> dict:
+        """Human racers chased by this PC's cops, the driver or an AI cop: {slot: stars}."""
+        chased = {}
+        foreign = set(self.other_units or ()) - {0}
+        for entry in self._suspect_entries(base):
+            words = read_words(handle, entry, SUSPECT_ENTRY // 4)
+            if not words or words[SUSPECT_STATE // 4] not in (1, 2, 3) or not words[0x28 // 4]:
+                continue
+            leader, suspect = words[0x1C // 4], words[0x2C // 4]
+            actor, = (read_words(handle, suspect + 0x170, 1) if suspect else None) or (0,)
+            _, slot = (read_words(handle, actor + 0x6E8, 2) if actor else None) or (0, -1)
+            if slot not in self.quota_speeder_humans or leader in foreign:
+                continue
+            calls = next((calls for calls in self.quota_ai_calls.values() if calls["chase"][0] == entry), None)
+            if calls is None:
+                stars = self.quota_stars if self.quota_cuffo_actor == actor else 0
+            else:
+                stars = sum(count for kind, count in zip(("backup", "helicopter", "roadblock"), SUPPORT_STARS)
+                            if kind in calls["done"])
+            chased[slot] = max(stars, chased.get(slot, 0))
+        return chased
+
+    def _quota_bar(self, handle, base: int, state: int, world: int, chased: int, stars: int, now: float) -> None:
+        """The arrest bar: for a police driver the racer he chases, for a chased human racer himself."""
+        if self.cuffo_page == 0:
+            self.cuffo_page = self._install_code(handle, base, CUFFO_CODE, cuffo_code) or None
+        if self.cuffo_page is None:                     # not the code this mod knows
+            return
+        if not self.quota_speeder_humans:
+            self._show_cuffo(handle, chased, stars)
+            return
+        local = self._local_lan_slot(handle, state)
+        racer = local in self.quota_speeder_humans
+        mine = min(100, int(sum(self.quota_damage.values()))) if racer else 0
+        if now >= self.chases_at:
+            self.chases_at = now + 0.1
+            self.quota_chases = self._quota_own_chases(handle, base)
+            if self.sync is not None:
+                self.sync.own_chases = {slot: (count, 0) for slot, count in self.quota_chases.items()}
+                if racer:
+                    self.sync.own_chases[local] = self.quota_chases.get(local, NOT_CHASED), mine
+        others = self.sync.chases(now) if self.sync is not None else {}
+        if racer:
+            known = [value for value in (self.quota_chases.get(local), others.get(local, (NOT_CHASED,))[0])
+                     if value not in (None, NOT_CHASED)]
+            racing = local not in self.quota_busted | self.quota_finished and mine < 100
+            actor = self._human_actor(handle, world, local)[0] if known and racing else 0
+            level = max(known) if actor else None
+            if level != self.quota_own_stars:
+                self.quota_own_stars = level
+                self._quota_log({"probe": "lan_quota_chased", "slot": local, "stars": level, "damage": mine})
+            self._show_cuffo(handle, actor, level or 0, mine)
+            return
+        human = next((slot for slot in sorted(self.quota_speeder_humans)
+                      if chased and self._human_actor(handle, world, slot)[0] == chased), None)
+        self._show_cuffo(handle, chased, stars, None if human is None else others.get(human, (0, 0))[1])
+
     def _set_cop_units(self, handle, base: int, data: tuple) -> str:
         """Give each cop its own backup car and radio number (cop_units_code)."""
         if not self.cop_units_page:
@@ -4480,9 +4650,7 @@ class RaceSetupTrace:
         if stars != self.quota_stars:
             self._quota_log({"probe": "lan_quota_stars", "stars": stars, "support_left": left})
         self.quota_stars = stars
-        if self.quota_local_police is not None and not self.quota_cuffo_armed:
-            self.quota_cuffo_armed = True
-            self._arm(handle, base, CUFFO_VIEWER)
+        self._quota_bar(handle, base, state, world, chased, stars, now)
         self._quota_other_units(handle, base, world)
         self._quota_tyre_tick(handle, base, state, world, now)
         end = (self._quota_end_action(handle, base) or self._quota_escape_action(handle, base)
@@ -5578,6 +5746,47 @@ class RaceSetupTrace:
             _write_byte(handle, address, original)
 
     def observe(self, event, handle, base: int) -> None:
+        """Handle one stop of the game, and keep count of what the stops cost (see _log_frame_cost)."""
+        armed = (self.armed.get(event.data.exception.record.address)
+                 if self.quota_race and event.code == EXCEPTION else None)
+        if armed is None:
+            self._observe(event, handle, base)
+            return
+        started = monotonic()
+        try:
+            self._observe(event, handle, base)
+        finally:
+            ended = monotonic()
+            cost = self.frame_costs.setdefault(armed[1], [0, 0.0])
+            cost[0] += 1
+            cost[1] += ended - started
+            if armed[1] == "lan_observer_rearm":
+                self._log_frame_cost(ended)
+
+    def _log_frame_cost(self, now: float) -> None:
+        """Every ten seconds of a race: pictures a second, the longest waits and the mod's share of the time."""
+        gap = now - self.last_frame if self.last_frame is not None else None
+        self.last_frame = now
+        if self.frame_costs_at is None or gap is None or gap > 5:          # a new race
+            self.frame_costs_at, self.frame_costs, self.frame_gaps = now, {}, []
+            return
+        self.frame_gaps.append(gap)
+        seconds = now - self.frame_costs_at
+        if seconds < FRAME_COST_SECONDS:
+            return
+        gaps = sorted(self.frame_gaps)
+        top = sorted(self.frame_costs.items(), key=lambda row: -row[1][1])[:6]
+        self._quota_log({
+            "probe": "lan_frame_cost", "frames_per_second": round(len(gaps) / seconds, 1),
+            "middle_ms": round(gaps[len(gaps) // 2] * 1000, 1), "longest_ms": round(gaps[-1] * 1000, 1),
+            "worst_1_percent_ms": round(gaps[-1 - len(gaps) // 100] * 1000, 1),
+            "over_50_ms": sum(gap > 0.05 for gap in gaps),
+            "mod_percent": round(sum(cost for _, cost in self.frame_costs.values()) / seconds * 100, 1),
+            "stops_per_second": round(sum(count for count, _ in self.frame_costs.values()) / seconds),
+            "top": {name: [round(count / seconds), round(cost / seconds * 1000, 1)] for name, (count, cost) in top}})
+        self.frame_costs_at, self.frame_costs, self.frame_gaps = now, {}, []
+
+    def _observe(self, event, handle, base: int) -> None:
         if event.code == EXIT_PROCESS:
             self._close_sync()
             return
@@ -5677,7 +5886,9 @@ class RaceSetupTrace:
                 foreign = context.ecx in self.foreign_patrols
                 replica = (context.ecx in self.remote_patrols.values()
                            or context.ecx in self.remote_helicopters.values())
-                if (arguments and arguments[0] != base + LAN_CLIENT_TICK
+                # The mod's own calls come from the tick, or from inside the helicopter's routine.
+                own = (base + LAN_CLIENT_TICK, base + HELICOPTER_ENABLE_INNER)[:1 + (self.hazard_call is not None)]
+                if (arguments and arguments[0] not in own
                         and (foreign or (replica and (placing or not arguments[1] & 0xFF)))):
                     context.eip = base + end
             elif name == "police_replica_place_return":
@@ -5754,24 +5965,6 @@ class RaceSetupTrace:
                         "patrols": {str(slot): [round(v, 1) for v in pose[:3]]
                                     for slot, pose in self.quota_patrol_targets.items()}})
                 self.quota_grid_pass = 2
-            if name == "quota_cuffo":
-                if self.quota_race and self.quota_cuffo_actor:
-                    # Show the chased racer's bust meter on the police driver's cuffometer.
-                    _write_data(handle, context.ebp - 0x10, pack("<I", self.quota_cuffo_actor))
-                    context.ecx = self.quota_cuffo_actor
-                    context.esi = 0
-                    context.eip = base + CUFFO_SHOW
-                    self._arm(handle, base, CUFFO_SHOW)
-                    self._arm(handle, base, CUFFO_STARS)
-                else:
-                    self._arm(handle, base, CUFFO_NATIVE_NEXT)
-            elif name == "quota_cuffo_stars":
-                _write_data(handle, context.ebp - 8, pack("<I", self.quota_stars))
-            elif name == "quota_cuffo_rearm":
-                if self.quota_race:
-                    self._arm(handle, base, CUFFO_VIEWER)
-                else:
-                    self.quota_cuffo_armed = False
             if name == "quota_lap" and self.quota_race:
                 quota_lap = read_words(handle, context.esp + 4, 2)
                 if quota_lap:
@@ -5796,7 +5989,6 @@ class RaceSetupTrace:
 
         if (netstats_probe or observer_probe or name == "native_patrol_seed_point"
                 or name in ("race_type_item_text", "race_type_item_value", "race_type_items_rearm",
-                            "quota_cuffo", "quota_cuffo_rearm", "quota_cuffo_stars",
                             "quota_start_grid", "quota_start_grid_done")
                 or name.startswith(("police_replica_", "replica_vehicle_render", "cop_", "role_", "hud_", "ground_"))):
             return
@@ -6013,7 +6205,9 @@ class RaceSetupTrace:
             self.quota_eliminate.clear()
             self.quota_finished = set()
             self.quota_cuffo_actor = 0
-            self.quota_cuffo_armed = False
+            self.quota_chases, self.quota_own_stars = {}, None
+            self._show_cuffo(handle, 0, 0)
+            self._list_helicopters(handle, ())
             self._close_sync()
             self._patch(handle, base, ARREST_SCENE, False)
             self.netstats_bots.clear()

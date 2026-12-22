@@ -4,6 +4,7 @@ Runs on any OS. The Windows APIs are stubbed, so nothing here touches a game pro
     python -m unittest discover -s tests -v
 """
 
+import json
 import ctypes
 import sys
 import tempfile
@@ -207,6 +208,19 @@ class SyncLayer(unittest.TestCase):
         host, guest = pair(**kw)
         self.socks += [host, guest]
         return host, guest
+
+    def test_chases_reach_the_other_pc_and_expire(self):
+        host, guest = self.connect()
+        host.own_chases = {1: (3, 0)}
+        guest.own_chases = {1: (lvs.NOT_CHASED, 42)}
+        now = pump(host, guest, 15)
+        self.assertEqual(guest.chases(now), {1: (3, 0)})
+        self.assertEqual(host.chases(now), {1: (lvs.NOT_CHASED, 42)})
+        host._accept_chases(("127.0.0.1", 9), 1, pack("<Q3B", host.stream, 1, 9, 0), now)    # not a star count
+        self.assertEqual(host.remote_chases[("127.0.0.1", 9)][2], {})
+        self.assertEqual(guest.chases(now + 1), {})
+        self.assertEqual(lvs.LanVehicleSync._merge_chases([{1: (2, 10)}, {1: (lvs.NOT_CHASED, 50)}, {1: (5, 0)}]),
+                         {1: (5, 50)})
 
     def test_cop_events_arrive_in_order(self):
         host, guest = self.connect()
@@ -1634,6 +1648,103 @@ class QuotaTick(unittest.TestCase):
         self.t.quota_busted.clear()
         self.game.mem.put(pursuit + 0x2C, 0)       # no pursuit
         self.assertEqual(self.t._quota_chased_actor(None, WORLD), 0)
+
+    def bar_page(self):
+        page = 0x2000_0000
+        self.game.mem.put(page, *([0] * 16))
+        self.t.cuffo_page = page
+        return lambda: self.game.mem.read_words(None, page, 3) + self.game.mem.read_words(None, page + 0x20, 2)
+
+    def test_chased_human_racer_sees_the_bar(self):
+        self.end_setup()
+        shown = self.bar_page()
+        self.t.quota_speeder_humans = frozenset({1})
+        self.t.quota_local_police = None
+        others = {}
+        self.t.sync = mock.Mock(chases=lambda now: others)
+        with mock.patch.object(type(self.t), "_local_lan_slot", lambda *a: 1), \
+                mock.patch.object(type(self.t), "_suspect_entries", lambda *a: ()):
+            tick = lambda now: self.t._quota_bar(None, BASE, STATE, WORLD, 0, 0, now)
+            self.t.quota_damage = {0: 35.4}
+            tick(1.0)
+            self.assertEqual(shown()[0], 0)                        # nobody chases him
+            self.assertEqual(self.t.sync.own_chases, {1: (lvs.NOT_CHASED, 35)})
+            others[1] = (3, 0)                                     # the other PC's driver does
+            tick(2.0)
+            self.assertEqual(shown(), (ACTORS[1], 3, 1, 100, 35))
+            others.clear()
+            tick(3.0)
+            self.assertEqual(shown()[0], 0)
+            others[1] = (5, 0)
+            self.t.quota_damage = {0: 120.0}                       # busted
+            tick(4.0)
+            self.assertEqual(shown()[0], 0)
+        self.t.sync = None
+
+    def test_police_driver_sees_the_damage_of_a_human_racer(self):
+        self.end_setup()
+        shown = self.bar_page()
+        self.t.quota_speeder_humans = frozenset({1})
+        entry, suspect, driver = 0x1E40_0000, 0x1E41_0000, 0x1E42_0000
+        put = self.game.mem.put
+        put(entry, *([0] * (tr.SUSPECT_ENTRY // 4)))
+        put(entry + 0x1C, driver)
+        put(entry + 0x28, 1)
+        put(entry + 0x2C, suspect)
+        put(entry + tr.SUSPECT_STATE, 2)
+        put(suspect + 0x170, ACTORS[1])
+        self.t.quota_cuffo_actor, self.t.quota_stars = ACTORS[1], 2
+        self.t.sync = mock.Mock(chases=lambda now: {1: (lvs.NOT_CHASED, 60)})
+        with mock.patch.object(type(self.t), "_local_lan_slot", lambda *a: 0), \
+                mock.patch.object(type(self.t), "_suspect_entries", lambda *a: (entry,)):
+            self.t._quota_bar(None, BASE, STATE, WORLD, ACTORS[1], 2, 1.0)
+            self.assertEqual(self.t.sync.own_chases, {1: (2, 0)})
+            self.assertEqual(shown(), (ACTORS[1], 2, 1, 100, 60))
+            self.t.other_units = (driver, 0, 0, 0, 0, 0)           # led by the other PC: that one tells it
+            self.assertEqual(self.t._quota_own_chases(None, BASE), {})
+            self.t.other_units = None
+            self.t.quota_ai_calls = {2: {"chase": (entry, suspect, 1), "done": {"helicopter", "backup"}}}
+            self.assertEqual(self.t._quota_own_chases(None, BASE), {1: 3})     # an AI cop's own calls
+            self.t._quota_bar(None, BASE, STATE, WORLD, 0x1234_0000, 1, 1.05)  # a computer racer: his own meter
+            self.assertEqual(shown()[:3], (0x1234_0000, 1, 0))
+        self.t.sync = None
+
+    def test_helicopter_is_found_and_sent_until_it_is_gone(self):
+        heli, body, visual = 0x1E50_0000, 0x1E51_0000, 0x1E52_0000
+        put = self.game.mem.put
+        put(BASE + tr.HELICOPTER_POOL, heli, 0, 1)
+        put(heli, BASE + 0x262918)                                 # what the constructor leaves there
+        put(heli + 0xD4, 0)
+        put(heli + 0x144, body)
+        put(heli + 0x15C, 0)
+        put(heli + 0x170, visual)
+        put(visual + 0x50, body)
+        sent = lambda: [row for row in self.t._capture_hazards(None, BASE, 0, 0)]
+        with mock.patch.object(type(self.t), "_spike_pool", lambda *a: ()), \
+                mock.patch.object(type(self.t), "_projectile_pool", lambda *a: ()):
+            self.assertEqual([slot for slot, _ in self.t._helicopter_pool(None, BASE)], [26])
+            self.assertEqual(sent(), [])
+            put(heli + 0x15C, 0x0101)
+            put(heli + 0xD4, 1)
+            self.assertEqual(sent(), [(26, (lvs.HELICOPTER_OBJECT, 0), body)])
+            put(heli + 0x15C, 0x0001)                              # flying off
+            self.assertEqual(len(sent()), 1)
+            self.t.remote_helicopters = {26: heli}                 # the other PC's: not sent back
+            self.assertEqual(sent(), [])
+            routine, this, args = self.t._release_hazard(None, 26, {}, {26: (heli, body, visual, 1)}, set(), 0, 0)[:3]
+            self.assertEqual((routine, this, args), (tr.HELICOPTER_ENABLE, heli, (0,)))
+            self.t.remote_helicopters = {}
+
+    def test_frame_cost_is_logged(self):
+        self.t.quota_race = True
+        for i in range(700):
+            self.t.frame_costs["lan_observer_tick"] = [i, i / 1000]
+            self.t._log_frame_cost(i / 60 + (0.2 if i > 300 else 0))
+        line = next(json.loads(l) for l in self.t.report.read_text().splitlines() if "lan_frame_cost" in l)
+        self.assertAlmostEqual(line["frames_per_second"], 60, delta=2)
+        self.assertEqual(line["over_50_ms"], 1)
+        self.assertAlmostEqual(line["longest_ms"], 216.7, delta=1)
+        self.t.quota_race = False
 
     def test_ai_racer_reset_is_held(self):
         self.end_setup()

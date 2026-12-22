@@ -76,7 +76,7 @@ Game state: `[0x83C024]`.
 | +0x00, count +0x50 | patrol list, at most 8: also where backup comes from |
 | +0x20, count +0x52 | reserve list, at most 4: roadblock cars |
 | +0x88 | two spike strips |
-| VA 0x7031AC, count +8 | helicopters, at most 2; Parkland has one |
+| VA 0x7031AC, count +8 | helicopters, at most 2; Parkland has one; vtable VA 0x662918, on/off with VA 0x4B1C60 (this, shown) |
 
 | Pursuit entry, 0x74 bytes, VA 0x7030B0 | |
 | --- | --- |
@@ -118,6 +118,8 @@ Clear the bytes at VA 0x70319A and 0x70319B before a second pursuit of racers, o
 | AI cops hunt racers | `_quota_hunt_action` | tick |
 | AI cops call support | `_quota_ai_call_action` | tick |
 | One helicopter, shared, 45 s | `_quota_helicopter_action` | tick |
+| Helicopter of the other PC drawn | `helicopter_code` | VA 0x4B4391, 0x4B1A60, 0x4B2550 |
+| Arrest bar, also for a human racer | `cuffo_code`, `_quota_bar` | VA 0x453A55, 0x453B0C |
 | Damage of AI racers | `_quota_ai_damage_action`, `ai_drive_code` | tick and patch |
 | Damage of human racers | `_quota_damage_tick` | tick |
 | Spikes for everyone, tyres back after 15 s | `_set_spike_rule`, `_quota_tyre_tick` | patch and tick |

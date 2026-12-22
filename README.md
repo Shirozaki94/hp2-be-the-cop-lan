@@ -5,7 +5,7 @@ This project develops a human police role for private LAN races and builds on th
 It adds **Be the Cop** to the LAN race types of PC build 242: up to 2 human police drivers and 2 AI cops against human and AI racers, 16 cars in all. It also runs alone on one PC.
 
 - Pick Racer or Police in the game's own Choose Car dialog; police cars of the host's class.
-- Every cop, human or AI, runs its own pursuit with its own unit number, and calls backup, roadblocks or spikes, and the helicopter. Support lights stars: backup 1, helicopter 2, roadblock or spikes 2.
+- Every cop, human or AI, runs its own pursuit with its own unit number, and calls backup, roadblocks or spikes, and the helicopter. Support lights stars: backup 1, helicopter 2, roadblock or spikes 2. A chased human racer sees the same bar, filling with his damage.
 - Damage as in the PS2 version: hits, spikes and roadblocks slow a racer down, and at 100 % it is arrested. Repaired slowly while nobody chases it.
 - Spikes flatten the tyres of every racer; they are back after 15 seconds without a pursuit.
 - A suspect more than 250 m away for 5 seconds has escaped. A busted racer is out. The race ends when every racer has finished or is busted.

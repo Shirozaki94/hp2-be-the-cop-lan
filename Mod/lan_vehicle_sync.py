@@ -27,6 +27,7 @@ GUEST_RADIO = 8
 GUEST_RADIO_ACK = 9
 GUEST_PURSUIT = 10
 GUEST_COP_EVENT = 11
+CHASES = 12           # who is chased: rows of (human slot, stars or NOT_CHASED, damage in %), both ways
 RADIO_LEAD = 0.085
 PURSUIT = 1
 BUSTED = 2
@@ -121,6 +122,10 @@ SKID_IDLE = 0.30
 WHEEL_FX_MAX_AGE = 0.18
 MAX_WHEEL_EFFECTS = VEHICLE_SLOT_COUNT * 4
 STREAM_ID = Struct("<Q")
+CHASE_ROW = Struct("<3B")
+NOT_CHASED = 255
+CHASE_INTERVAL = 0.1
+CHASE_TIMEOUT = 0.6
 TAG_SIZE = 16
 MAX_PACKET = 1400
 MAX_ACTORS = PROJECTILE_SLOTS.stop
@@ -461,6 +466,10 @@ class LanVehicleSync:
         self.event_duplicates = 0
         self.pending_busted = None
         self.guest_reported = set()
+        self.own_chases = {}             # slot: (stars or NOT_CHASED, damage), from this PC
+        self.remote_chases = {}          # address: (number, received at, rows), from the others
+        self.chases_sent = float("-inf")
+        self.chases_number = 0
         self.pending_cop_events = set()   # guest: (kind, target) not yet seen from the host
         self.cop_events_seen = set()      # host: (kind, target) already announced
         self.socket = socket(AF_INET, SOCK_DGRAM)
@@ -535,6 +544,49 @@ class LanVehicleSync:
             self._send(GUEST_RADIO, self.nonce, number,
                        STREAM_ID.pack(self.stream) + RADIO_SAMPLE.pack(*sample), self.host)
             self.guest_radio_sent = now
+
+    @staticmethod
+    def _merge_chases(tables) -> dict:
+        """One row a slot: the most stars of those who chase it, and the highest damage."""
+        merged = {}
+        for rows in tables:
+            for slot, (stars, damage) in rows.items():
+                before, hurt = merged.get(slot, (NOT_CHASED, 0))
+                known = [value for value in (before, stars) if value != NOT_CHASED]
+                merged[slot] = max(known) if known else NOT_CHASED, max(hurt, damage)
+        return merged
+
+    def chases(self, now: float) -> dict:
+        """The human racers' chases as the other PCs see them: {slot: (stars or NOT_CHASED, damage)}."""
+        return self._merge_chases(rows for _, received, rows in self.remote_chases.values()
+                                  if now - received <= CHASE_TIMEOUT)
+
+    def _send_chases(self, now: float) -> None:
+        if not self.stream or now - self.chases_sent < CHASE_INTERVAL:
+            return
+        self.chases_sent = now
+        self.chases_number += 1
+        targets = (tuple((address, peer[0]) for address, peer in self.peers.items())
+                   if self.hosting else ((self.host, self.nonce),))
+        for address, nonce in targets:
+            # The host passes on what the other guests told it.
+            tables = [self.own_chases, *(rows for sender, (_, received, rows) in self.remote_chases.items()
+                                         if self.hosting and sender != address
+                                         and now - received <= CHASE_TIMEOUT)]
+            rows = self._merge_chases(tables)
+            if rows:
+                self._send(CHASES, nonce, self.chases_number, STREAM_ID.pack(self.stream) + b"".join(
+                    CHASE_ROW.pack(slot, *row) for slot, row in sorted(rows.items())), address)
+
+    def _accept_chases(self, address, number: int, body: bytes, now: float) -> None:
+        size = len(body) - STREAM_ID.size
+        if (not self.stream or size <= 0 or size % CHASE_ROW.size or size > 8 * CHASE_ROW.size
+                or STREAM_ID.unpack_from(body)[0] != self.stream
+                or number <= self.remote_chases.get(address, (0,))[0]):
+            return
+        rows = {slot: (stars, damage) for slot, stars, damage in CHASE_ROW.iter_unpack(body[STREAM_ID.size:])
+                if slot < 8 and (stars <= 5 or stars == NOT_CHASED) and damage <= 100}
+        self.remote_chases[address] = number, now, rows
 
     def note_tires(self, slot: int, wheels: int, now: float | None = None) -> None:
         if not 0 <= slot < VEHICLE_SLOT_COUNT or not 1 <= wheels <= 15:
@@ -818,6 +870,8 @@ class LanVehicleSync:
                                if address in self.peers}
             self.peer_tire_slots = {address: owner for address, owner in self.peer_tire_slots.items()
                                     if address in self.peers}
+            self.remote_chases = {address: row for address, row in self.remote_chases.items()
+                                  if address in self.peers}
             self.skid_previous = {address: mark for address, mark in self.skid_previous.items()
                                   if address in self.peers}
             for key, (last_seen, _) in tuple(self.skid_builders.items()):
@@ -835,6 +889,7 @@ class LanVehicleSync:
                         self.peer_tire_slots.pop(address, None)
                         self.event_sent.pop(address, None)
                         self.guest_radio_seen.pop(address, None)
+                        self.remote_chases.pop(address, None)
                         self.skid_previous.pop(address, None)
                     if stream == self.stream and skid_ack <= self.skid_number:
                         self.skid_previous[address] = max(skid_ack, self.skid_previous.get(address, 0))
@@ -862,6 +917,9 @@ class LanVehicleSync:
                         event = self.report_cop_event(kind, target, now)
                         if event is not None:
                             fresh.append(event)
+                elif opcode == CHASES:
+                    if self.peers.get(address, (None,))[0] == nonce:
+                        self._accept_chases(address, ping, body, now)
                 elif opcode == GUEST_BUSTED and len(body) == STREAM_ID.size + 1:
                     slot = body[-1]
                     peer = self.peers.get(address)
@@ -881,6 +939,7 @@ class LanVehicleSync:
                     self._send_skid_history(address, nonce, self.skid_previous.get(address, 0))
             self._send_race_events(now)
             self._send_wheel_effects(now)
+            self._send_chases(now)
             return latest, fresh
 
         for opcode, nonce, sequence, body, address in self._receive():
@@ -905,6 +964,9 @@ class LanVehicleSync:
                         and body == STREAM_ID.pack(self.stream)):
                     self.guest_radio_pending.popleft()
                     self.guest_radio_sent = float("-inf")
+                continue
+            if opcode == CHASES:
+                self._accept_chases(address, sequence, body, now)
                 continue
             if opcode == RACE_EVENTS:
                 fresh.extend(self._accept_race_events(body, sequence))
@@ -937,6 +999,7 @@ class LanVehicleSync:
                     self.guest_radio_pending.clear()
                 self.stream = stream
                 self.wheel_fx_rx.clear()
+                self.remote_chases.clear()
                 self.skid_seen = 0
                 self.skid_tracks.clear()
                 self.wheel_effects.clear()
@@ -975,4 +1038,5 @@ class LanVehicleSync:
         if guest_pursuit:
             self._send_guest_pursuit(now, read_actors, captured, settled)
         self._send_wheel_effects(now)
+        self._send_chases(now)
         return latest, fresh
