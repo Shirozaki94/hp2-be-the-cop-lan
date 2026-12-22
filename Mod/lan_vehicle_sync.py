@@ -27,7 +27,7 @@ GUEST_RADIO = 8
 GUEST_RADIO_ACK = 9
 GUEST_PURSUIT = 10
 GUEST_COP_EVENT = 11
-CHASES = 12           # sirens and flat tyres (CAR_STATE), then who is chased: rows of (human slot, stars or
+CHASES = 12           # sirens, flat tyres and support calls (CAR_STATE), then who is chased: rows of (human slot, stars or
                       # NOT_CHASED, damage in %), both ways
 RADIO_LEAD = 0.085
 PURSUIT = 1
@@ -124,7 +124,8 @@ WHEEL_FX_MAX_AGE = 0.18
 MAX_WHEEL_EFFECTS = VEHICLE_SLOT_COUNT * 4
 STREAM_ID = Struct("<Q")
 CHASE_ROW = Struct("<3B")
-CAR_STATE = Struct("<IQ")      # sirens on, one bit a slot; flat tyres, four bits a slot
+CAR_STATE = Struct("<IQ3B")    # sirens on, one bit a slot; flat tyres, four bits a slot; backups, helicopters
+                               # and roadblocks called in this race
 NOT_CHASED = 255
 CHASE_INTERVAL = 0.1
 CHASE_TIMEOUT = 0.6
@@ -473,6 +474,8 @@ class LanVehicleSync:
         self.own_sirens = 0              # police cars this PC runs with the siren on, one bit a slot
         self.own_tyres = 0               # flat tyres of the racers this PC runs, four bits a slot
         self.remote_cars = {}            # address: (received at, siren bits, tyre bits)
+        self.own_calls = (0, 0, 0)       # backups, helicopters, roadblocks the cops of this PC called
+        self.remote_calls = {}           # address: the same, from the others; no timeout, a call stays used
         self.chases_sent = float("-inf")
         self.chases_number = 0
         self.pending_cop_events = set()   # guest: (kind, target) not yet seen from the host
@@ -585,6 +588,14 @@ class LanVehicleSync:
                 tyres |= tyre_bits
         return sirens, tyres
 
+    @staticmethod
+    def _add_calls(rows) -> tuple:
+        return tuple(min(255, sum(column)) for column in zip((0, 0, 0), *rows))
+
+    def calls(self) -> tuple:
+        """Backups, helicopters and roadblocks the cops of the other PCs called in this race."""
+        return self._add_calls(self.remote_calls.values())
+
     def _send_chases(self, now: float) -> None:
         if not self.stream or now - self.chases_sent < CHASE_INTERVAL:
             return
@@ -601,7 +612,10 @@ class LanVehicleSync:
             sirens, tyres = self._car_state(
                 ((now, self.own_sirens, self.own_tyres),
                  *(row for sender, row in self.remote_cars.items() if self.hosting and sender != address)), now)
-            self._send(CHASES, nonce, self.chases_number, STREAM_ID.pack(self.stream) + CAR_STATE.pack(sirens, tyres)
+            calls = self._add_calls((self.own_calls, *(row for sender, row in self.remote_calls.items()
+                                                       if self.hosting and sender != address)))
+            self._send(CHASES, nonce, self.chases_number,
+                       STREAM_ID.pack(self.stream) + CAR_STATE.pack(sirens, tyres, *calls)
                        + b"".join(CHASE_ROW.pack(slot, *row) for slot, row in sorted(rows.items())), address)
 
     def _accept_chases(self, address, number: int, body: bytes, now: float) -> None:
@@ -614,7 +628,9 @@ class LanVehicleSync:
         rows = {slot: (stars, damage) for slot, stars, damage in CHASE_ROW.iter_unpack(body[start:])
                 if slot < 8 and (stars <= 5 or stars == NOT_CHASED) and damage <= 100}
         self.remote_chases[address] = number, now, rows
-        self.remote_cars[address] = now, *CAR_STATE.unpack_from(body, STREAM_ID.size)
+        sirens, tyres, *calls = CAR_STATE.unpack_from(body, STREAM_ID.size)
+        self.remote_cars[address] = now, sirens, tyres
+        self.remote_calls[address] = tuple(calls)
 
     def note_tires(self, slot: int, wheels: int, now: float | None = None) -> None:
         if not 0 <= slot < VEHICLE_SLOT_COUNT or not 1 <= wheels <= 15:
@@ -924,6 +940,7 @@ class LanVehicleSync:
                         self.event_sent.pop(address, None)
                         self.guest_radio_seen.pop(address, None)
                         self.remote_chases.pop(address, None)
+                        self.remote_calls.pop(address, None)
                         self.skid_previous.pop(address, None)
                     if stream == self.stream and skid_ack <= self.skid_number:
                         self.skid_previous[address] = max(skid_ack, self.skid_previous.get(address, 0))
@@ -1035,6 +1052,7 @@ class LanVehicleSync:
                 self.wheel_fx_rx.clear()
                 self.remote_chases.clear()
                 self.remote_cars.clear()
+                self.remote_calls.clear()
                 self.skid_seen = 0
                 self.skid_tracks.clear()
                 self.wheel_effects.clear()

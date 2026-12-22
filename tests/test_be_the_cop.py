@@ -219,7 +219,7 @@ class SyncLayer(unittest.TestCase):
         now = pump(host, guest, 15)
         self.assertEqual(guest.chases(now), {1: (3, 0)})
         self.assertEqual(host.chases(now), {1: (lvs.NOT_CHASED, 42)})
-        host._accept_chases(("127.0.0.1", 9), 1, pack("<QIQ3B", host.stream, 0, 0, 1, 9, 0), now)    # not a star count
+        host._accept_chases(("127.0.0.1", 9), 1, pack("<QIQ6B", host.stream, 0, 0, 0, 0, 0, 1, 9, 0), now)    # not a star count
         self.assertEqual(host.remote_chases[("127.0.0.1", 9)][2], {})
         self.assertEqual(guest.chases(now + 1), {})
         self.assertEqual(lvs.LanVehicleSync._merge_chases([{1: (2, 10)}, {1: (lvs.NOT_CHASED, 50)}, {1: (5, 0)}]),
@@ -237,6 +237,15 @@ class SyncLayer(unittest.TestCase):
         now = pump(host, guest, 40)
         self.assertEqual(guest.sirens(now), 0)
         self.assertEqual(host.sirens(now + 1), 0)                 # the other PC is gone
+
+    def test_support_calls_are_told_to_the_other_pc(self):
+        host, guest = self.connect()
+        host.own_calls, guest.own_calls = (2, 1, 0), (1, 0, 3)
+        now = pump(host, guest, 15)
+        self.assertEqual((guest.calls(), host.calls()), ((2, 1, 0), (1, 0, 3)))
+        host.remote_calls["another guest"] = (4, 0, 0)             # the host passes it on
+        pump(host, guest, 40)
+        self.assertEqual(guest.calls(), (6, 1, 0))
 
     def test_cop_events_arrive_in_order(self):
         host, guest = self.connect()
@@ -1728,26 +1737,41 @@ class QuotaTick(unittest.TestCase):
             self.assertEqual(t._load_whole_ground(None, BASE, track)["status"], "no meshes")
             self.assertEqual(g.mem.read_words(None, page, 1), (0,))
 
-    def test_support_left_counts_the_drivers_calls(self):
+    def test_support_is_shared_by_drivers_and_ai_cops(self):
         self.end_setup()
         self.t.quota_local_police = 0
         config, record = 0x1D10_0000, 0x1D20_0000
         self.game.mem.put(STATE + 0x48, config)
         for kind in tr.SUPPORT_TYPES:
             self.game.mem.put(config + tr.RACE_SUPPORT_COUNTS + 4 * kind, 10)
+        self.game.mem.put(record + tr.SUPPORT_USED, *([0] * 10))
         self.game.mem.put(record + tr.SUPPORT_USED + 4 * 3, 2)    # two backups
         self.game.mem.put(record + tr.SUPPORT_USED + 4 * 7, 1)    # one helicopter
         with mock.patch.object(self.t, "_race_record", lambda *a: (RACE, record)):
-            self.assertEqual(self.t._quota_support_left(None, BASE), (8, 9, 10))
+            used = self.t._quota_support_used(None, BASE)
+            self.assertEqual(used, (2, 1, 0))
+            allowed = lambda: tuple(self.game.mem.read_words(None, config + tr.RACE_SUPPORT_COUNTS + 4 * kind, 1)[0]
+                                    for kind in tr.SUPPORT_TYPES)
+            self.t.sync = None
+            self.assertEqual(self.t._quota_share_support(None, BASE, used), (8, 9, 10))
+            self.assertEqual(allowed(), (10, 10, 10))
+            self.t.quota_ai_used = {(2, "backup"): 2, (3, "backup"): 1, (2, "roadblock"): 1}
+            self.t.sync = mock.Mock(calls=lambda: (4, 1, 9))
+            self.assertEqual(self.t._quota_share_support(None, BASE, used), (1, 8, 0))
+            self.assertEqual(allowed(), (3, 9, 0))         # the icons show it less his own calls: 1, 8, 0
+            self.assertEqual(self.t.sync.own_calls, (5, 1, 1))
+            self.t.quota_local_police = None               # a racer's PC with an AI cop
+            self.assertIsNone(self.t._quota_support_used(None, BASE))
+            self.assertEqual(self.t._quota_share_support(None, BASE, None), (3, 9, 0))
 
     def test_stars_count_support_called_in_the_pursuit(self):
-        full = (10, 10, 10)                            # backup, helicopter, roadblock or spikes
+        full = (0, 0, 0)                               # backup, helicopter, roadblock or spikes
         self.assertEqual(tr.quota_stars(full, full), 0)
-        self.assertEqual(tr.quota_stars(full, (9, 10, 10)), 1)
-        self.assertEqual(tr.quota_stars(full, (8, 10, 10)), 1)     # the same kind again adds nothing
-        self.assertEqual(tr.quota_stars(full, (9, 9, 10)), 3)
-        self.assertEqual(tr.quota_stars(full, (10, 10, 9)), 2)
-        self.assertEqual(tr.quota_stars(full, (9, 9, 9)), 5)
+        self.assertEqual(tr.quota_stars(full, (1, 0, 0)), 1)
+        self.assertEqual(tr.quota_stars(full, (2, 0, 0)), 1)     # the same kind again adds nothing
+        self.assertEqual(tr.quota_stars(full, (1, 1, 0)), 3)
+        self.assertEqual(tr.quota_stars(full, (0, 0, 1)), 2)
+        self.assertEqual(tr.quota_stars(full, (1, 1, 1)), 5)
         self.assertEqual(tr.quota_stars(None, full), 0)
 
     def test_cop_units_code_is_installed_only_on_the_known_game(self):
@@ -1924,6 +1948,9 @@ class QuotaTick(unittest.TestCase):
             call = lambda: self.t._quota_ai_call_action(None, BASE, WORLD)
             self.assertIsNone(call())
             now[0] = 109.0
+            self.t.quota_support_left = (0, 5, 5)      # the shared backups are used up
+            self.assertIsNone(call())
+            self.t.quota_support_left = (1, 5, 5)
             routine, this, args, _, done = call()
             self.assertEqual((routine, this, args, done[3]), (tr.PURSUIT_ADD_BACKUP, entry, (), ("backup", controller)))
             routine, this, words, _, _ = self.t._quota_ai_called(None, BASE, 1, entry, "backup", controller)

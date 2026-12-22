@@ -117,6 +117,7 @@ Clear the bytes at VA 0x70319A and 0x70319B before a second pursuit of racers, o
 | Racer or Police in the Choose Car dialog | `role_*` | probe |
 | Police start 300 m ahead, the second driver 800 m | `_quota_police_starts` | probe |
 | Sirens of the other PC's police cars | `_quota_sirens`, `siren_code` | tick, VA 0x51B29F |
+| Support counts shared by all cops | `_quota_share_support` | tick |
 | One roadblock, shared, 60 s | `_quota_roadblock_action`, `_share_roadblock` | tick |
 | A driver's roadblock is always two cars and a strip | `roadblock_call_code` | VA 0x4C24BF |
 | Spikes for AI racers, their paint on every PC | `racer_spikes_code`, `racer_paint_code` | VA 0x4A5075, 0x4C9ED7 |
@@ -141,7 +142,7 @@ All are constants at the top of `Mod/trace_hp2_race_setup.py`.
 
 | Constant | Value | |
 | --- | --- | --- |
-| `QUOTA_SUPPORT` | 10 each | backup, helicopter, roadblock |
+| `QUOTA_SUPPORT` | 10 each | backup, helicopter, roadblock; one stock for all cops |
 | `SUPPORT_STARS` | 1, 2, 2 | backup, helicopter, roadblock |
 | `QUOTA_RACERS` | 6 | racers, human or AI |
 | `QUOTA_POLICE_LEAD`, `QUOTA_SECOND_DRIVER` | 300 m, 500 m | first police driver ahead of the racers, second one beyond him |

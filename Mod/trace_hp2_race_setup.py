@@ -89,7 +89,7 @@ PLAYER_POLICE_CARS = frozenset(car for cars in POLICE_BY_CLASS.values() for car 
 COP_SLOT = 0
 SUSPECT_SLOT = 1
 COP_SIGNATURE = b"be-the-cop-controls-v1"
-QUOTA_SIGNATURE = b"be-the-cop-race-v9"
+QUOTA_SIGNATURE = b"be-the-cop-race-v10"
 # LAN host "Race Type" toggle (server config dialog, VA 0x484141-0x4842A5). The stock code adds
 # only text 0x13 "Single Race" (value 0) and text 0x16 "Lap Knockout" (value 1). Accept copies the
 # value to the launch config as the race kind (VA 0x484B43). The LAN race factory (VA 0x5026B0)
@@ -225,7 +225,6 @@ COP_CHANNELS = 4
 # An AI cop calls its own support while it leads a pursuit: (kind, seconds after the pursuit started).
 QUOTA_AI_CALLS = (("backup", 8.0), ("roadblock", 18.0), ("helicopter", 30.0))
 QUOTA_AI_CALL_RETRY = 2.0
-QUOTA_AI_CALL_LIMIT = 10       # of each kind and race, as the driver
 PURSUIT_ADD_BACKUP = 0x0A8BB0      # thiscall entry
 PURSUIT_ROADBLOCK = 0x0ABED0       # thiscall manager, (entry) ret 4; entry+0x10 = 0 spikes, 1 cars, 2 both
 # Radio events of a call, as the driver's own calls make them (VA 0x4C22F0, 0x4C2440, 0x4C25F0).
@@ -313,6 +312,7 @@ FRAME_COST_SECONDS = 10.0
 QUOTA_SLOW_SECONDS = 0.045     # most of the Be the Cop rules need no more than twenty looks a second
 QUOTA_FINISH_SECONDS = 6.0     # a pursuit of a racer arrested on another PC ends within this
 SUPPORT_TYPES = (3, 7, 8)
+SUPPORT_KINDS = ("backup", "helicopter", "roadblock")
 SUPPORT_STARS = (1, 2, 2)      # backup, helicopter, roadblock or spikes: once each per pursuit
 SUPPORT_USED = 0x37C           # race record: calls made, per support type
 # AI police hunt: the police manager only starts a pursuit when a police controller asks for one,
@@ -1136,11 +1136,11 @@ def plan_police_starts(nodes, racers: dict, count: int, lead: float, gap: float)
     return front, places
 
 
-def quota_stars(mark, left) -> int:
+def quota_stars(mark, used) -> int:
     """Stars for the kinds of support called since the pursuit started (SUPPORT_STARS)."""
-    if mark is None or left is None:
+    if mark is None or used is None:
         return 0
-    return sum(stars for stars, before, now in zip(SUPPORT_STARS, mark, left) if now < before)
+    return sum(stars for stars, before, now in zip(SUPPORT_STARS, mark, used) if now > before)
 
 
 def ai_speed_share(damage: float) -> float:
@@ -1508,6 +1508,7 @@ class RaceSetupTrace:
         self.quota_support_mark = None
         self.quota_stars = 0
         self.quota_support_seen = None
+        self.quota_support_left = (10, 10, 10)
         self.quota_ai_police = frozenset()
         self.quota_hunt_at = 0.0
         self.suspect_entries = None
@@ -4422,8 +4423,8 @@ class RaceSetupTrace:
                         ("quota_ai_pursuit", slot, controller, (racer_slot, round(distance, 1))))
         return None
 
-    def _quota_support_left(self, handle, base: int):
-        """Backup, helicopter and roadblock calls (SUPPORT_TYPES) the local police driver has left.
+    def _quota_support_used(self, handle, base: int):
+        """Backup, helicopter and roadblock calls (SUPPORT_KINDS) the local police driver made.
 
         The race allows config+0x8DC+4*type of each (VA 0x5356A0) and counts each driver's calls
         on the race record, +0x37C+4*type (VA 0x503630 adds one, VA 0x503680 takes a failed one back).
@@ -4431,18 +4432,32 @@ class RaceSetupTrace:
         if self.quota_local_police is None:
             return None
         state, = read_words(handle, base + GAME_STATE_POINTER, 1) or (0,)
-        config, = (read_words(handle, state + 0x48, 1) if state else None) or (0,)
         _, record = self._race_record(handle, base, state, self.quota_local_police) if state else (0, 0)
-        if not config or not record:
-            return None
-        left = []
-        for kind in SUPPORT_TYPES:
-            allowed, = read_words(handle, config + RACE_SUPPORT_COUNTS + 4 * kind, 1) or (0,)
-            used, = read_words(handle, record + SUPPORT_USED + 4 * kind, 1) or (0,)
-            allowed = allowed if allowed < 0x80000000 else 0
-            used = used if used < 0x80000000 else 0
-            left.append(max(0, allowed - used))
-        return tuple(left)
+        words = read_words(handle, record + SUPPORT_USED, 10) if record else None
+        return tuple(min(words[kind], 255) if words[kind] < 0x80000000 else 0 for kind in SUPPORT_TYPES) if words else None
+
+    def _quota_share_support(self, handle, base: int, used) -> tuple:
+        """What is left of the support that all cops share, drivers and AI cops of every PC.
+
+        The game's own check and the icons take the driver's calls from what the race allows him, so he is
+        allowed what is left for everybody and his own calls.
+        """
+        used = used or (0, 0, 0)
+        ai = [sum(count for (_, called), count in self.quota_ai_used.items() if called == kind)
+              for kind in SUPPORT_KINDS]
+        others = self.sync.calls() if self.sync is not None else (0, 0, 0)
+        if self.sync is not None:
+            self.sync.own_calls = tuple(min(255, a + b) for a, b in zip(used, ai))
+        left = tuple(max(0, QUOTA_SUPPORT[kind][1] - sum(calls))
+                     for kind, *calls in zip(SUPPORT_KINDS, used, ai, others))
+        state, = read_words(handle, base + GAME_STATE_POINTER, 1) or (0,)
+        config, = (read_words(handle, state + 0x48, 1) if state else None) or (0,)
+        if config and self.quota_local_police is not None:
+            for kind, own, free in zip(SUPPORT_TYPES, used, left):
+                address = config + RACE_SUPPORT_COUNTS + 4 * kind
+                if read_words(handle, address, 1) not in (None, (own + free,)):
+                    _write_data(handle, address, pack("<I", own + free))
+        return left
 
     @staticmethod
     def _lan_hosting(handle, base: int) -> bool:
@@ -4660,7 +4675,7 @@ class RaceSetupTrace:
             if calls is None:
                 stars = self.quota_stars if self.quota_cuffo_actor == actor else 0
             else:
-                stars = sum(count for kind, count in zip(("backup", "helicopter", "roadblock"), SUPPORT_STARS)
+                stars = sum(count for kind, count in zip(SUPPORT_KINDS, SUPPORT_STARS)
                             if kind in calls["done"])
             chased[slot] = max(stars, chased.get(slot, 0))
         return chased
@@ -4862,7 +4877,7 @@ class RaceSetupTrace:
                 continue
             for kind, delay in QUOTA_AI_CALLS:
                 if (kind in calls["done"] or now - calls["since"] < delay
-                        or self.quota_ai_used.get((slot, kind), 0) >= QUOTA_AI_CALL_LIMIT):
+                        or not self.quota_support_left[SUPPORT_KINDS.index(kind)]):
                     continue
                 calls["next"] = now + QUOTA_AI_CALL_RETRY
                 if kind == "backup":
@@ -5093,18 +5108,20 @@ class RaceSetupTrace:
     def _quota_slow_tick(self, handle, base: int, state: int, world: int, now: float):
         self._quota_hold_resets(handle, base, world)
         chased = self._quota_chased_actor(handle, world)
-        left = self._quota_support_left(handle, base)
-        if left != self.quota_support_seen:
-            if left and self.quota_support_seen and left[0] < self.quota_support_seen[0]:
+        used = self._quota_support_used(handle, base)
+        left = self.quota_support_left = self._quota_share_support(handle, base, used)
+        if (used, left) != self.quota_support_seen:
+            before = (self.quota_support_seen or (None,))[0]
+            if used and before and used[0] > before[0]:
                 self.quota_backup_checks.append((monotonic() + QUOTA_BACKUP_CHECK, 0, 0))
-            self.quota_support_seen = left
-            self._quota_log({"probe": "lan_quota_support", "left": left, "chasing": bool(chased)})
+            self.quota_support_seen = used, left
+            self._quota_log({"probe": "lan_quota_support", "left": left, "driver": used, "chasing": bool(chased)})
         if chased != self.quota_cuffo_actor:
-            self.quota_support_mark = left           # a new pursuit starts with no stars
+            self.quota_support_mark = used           # a new pursuit starts with no stars
         self.quota_cuffo_actor = chased
-        stars = quota_stars(self.quota_support_mark, left) if chased else 0
+        stars = quota_stars(self.quota_support_mark, used) if chased else 0
         if stars != self.quota_stars:
-            self._quota_log({"probe": "lan_quota_stars", "stars": stars, "support_left": left})
+            self._quota_log({"probe": "lan_quota_stars", "stars": stars, "support_used": used})
         self.quota_stars = stars
         self._quota_bar(handle, base, state, world, chased, stars, now)
         self._quota_other_units(handle, base, world)
