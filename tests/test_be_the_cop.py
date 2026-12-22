@@ -1813,6 +1813,55 @@ class QuotaTick(unittest.TestCase):
                 starts = self.t._quota_police_starts(None, BASE, world)
         self.assertAlmostEqual(x_of(starts, 9)[1], 92.0 + tr.QUOTA_CATCH_UP_CLEARANCE, places=1)
 
+    def test_ai_cop_rests_after_an_arrest(self):
+        self.t.quota_ai_police = frozenset({2})
+        self.t.sync = None
+        cop = 0x1D00_0000
+        self.game.mem.put(cop, 0x1D02_0000)
+        self.game.mem.put(0x1D02_0000 + 0xE4, BASE + tr.AI_REQUEST_PURSUIT)
+        now = [100.0]
+        with mock.patch.object(tr, "monotonic", lambda: now[0]), \
+                mock.patch.object(type(self.t), "_free_racers", lambda *a: ([(10, 0x1D01_0000, (0, 0, 0))], 0)), \
+                mock.patch.object(type(self.t), "_pursuit_of", lambda *a: 0), \
+                mock.patch.object(type(self.t), "_controller_of", lambda *a: (cop, (1.0, 0, 0))):
+            self.t.quota_rest = {2: 110.0}
+            self.assertIsNone(self.t._quota_hunt_action(None, BASE, WORLD))
+            now[0] = 110.5
+            self.assertIsNotNone(self.t._quota_hunt_action(None, BASE, WORLD))
+
+    def test_map_is_loaded_around_the_start(self):
+        track = 0x2200_0000
+        self.t.ground_track, self.t.ground_parts = track, [(0, "a"), (2, "c")]
+        self.game.mem.put(track + tr.TRACK_SECTOR, 0)
+        self.game.mem.put(track + 8, 1)
+        self.game.place(0, (227.0, -72.0, -926.5), (0.0, 0.0, 0.0))
+        slot = [None]
+        with mock.patch.object(tr, "ground_heights", lambda data, x, z: [-72.5] if data == "c" else []), \
+                mock.patch.object(type(self.t), "_local_lan_slot", lambda *a: slot[0]):
+            start = lambda: self.t._quota_start_map(None, BASE, STATE, WORLD)
+            self.assertIsNone(start())                                          # not in the race yet: asked again
+            slot[0] = 0
+            self.assertEqual(start(), (tr.TRACK_MOVE_PLAYER, track, (0, 2), None, None))
+            self.assertEqual(self.game.mem.bytes[track + 8], 0)
+            self.assertIsNone(start())                                          # once a race
+            self.t.quota_map_checked = False
+            self.game.mem.put(track + tr.TRACK_SECTOR, 2)
+            self.assertIsNone(start())                                          # it is there already
+
+    def test_ai_racers_have_the_same_paint_on_every_pc(self):
+        tables = []
+        for page in (0x2000_0000, 0x2001_0000):
+            self.game.mem.put(page, *([0] * 20))
+            self.t.racer_paint_page = page
+            self.t.racer_spikes_page = 0x2002_0000
+            self.t._racer_rules(None, BASE, (0, 5))
+            tables.append(self.game.mem.read_words(None, page, 17))
+        self.assertEqual(tables[0], tables[1])
+        self.assertEqual(tables[0][0], 1)
+        self.assertGreater(len(set(tables[0][1:])), 12)
+        self.t._racer_rules(None, BASE, None)
+        self.assertEqual(self.game.mem.read_words(None, 0x2001_0000, 1) + self.game.mem.read_words(None, 0x2002_0000, 1), (0, 0))
+
     def test_two_pcs_each_run_their_own_ai_cop(self):
         self.t.quota_ai_police = frozenset({2, 3})
         self.t.quota_police_slots = frozenset({0, 1})

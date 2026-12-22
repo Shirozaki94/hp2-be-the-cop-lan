@@ -89,7 +89,7 @@ PLAYER_POLICE_CARS = frozenset(car for cars in POLICE_BY_CLASS.values() for car 
 COP_SLOT = 0
 SUSPECT_SLOT = 1
 COP_SIGNATURE = b"be-the-cop-controls-v1"
-QUOTA_SIGNATURE = b"be-the-cop-race-v7"
+QUOTA_SIGNATURE = b"be-the-cop-race-v8"
 # LAN host "Race Type" toggle (server config dialog, VA 0x484141-0x4842A5). The stock code adds
 # only text 0x13 "Single Race" (value 0) and text 0x16 "Lap Knockout" (value 1). Accept copies the
 # value to the launch config as the race kind (VA 0x484B43). The LAN race factory (VA 0x5026B0)
@@ -165,6 +165,7 @@ GROUND_MESH = 0x1C
 # the walls and the drawn map behind. Its own car reset (VA 0x4F0FF7) calls this to load around a new
 # place: thiscall track manager, (local player, compartment index), ret 8.
 TRACK_MOVE_PLAYER = 0x0396A0
+TRACK_SECTOR = 0x30             # track manager: the first local player's compartment index
 GROUND_MESHES = 64
 HUD_MESSAGE_NEXT = 0x076E61     # mov ebp, esp: re-arms the entry once the handler runs
 CHOOSECAR_NOTIFY_NEXT = 0x0DF741
@@ -316,6 +317,7 @@ QUOTA_AI_SIGHT = 80.0           # metres: an idle AI patrol takes a racer this c
 QUOTA_MAX_PURSUITS = 4
 QUOTA_STOCK_AI_PURSUITS = 1    # stock table: the AI patrols hunt only while no racer is chased
 QUOTA_AI_HUNT_SECONDS = 1.0
+QUOTA_AI_REST_SECONDS = 10.0   # after its own arrest: in a pile-up one AI cop arrested four racers in a row
 # Siren assist: the police driver's own target pick (VA 0x4C2090) runs once per key press and takes
 # only a car ahead within a narrow angle. While the siren is on (actor+0x62B) without a pursuit, the
 # mod asks (VA 0x4C1C90, slot 57) for the nearest racer within QUOTA_SIREN_REACH, any direction.
@@ -460,6 +462,16 @@ FLAT_TYRES = 0x1F10            # actor: one bit per flat tyre (VA 0x429050)
 # TYRE_REPAIR_SECONDS gets them back, as the game's car reset does (VA 0x4290A0).
 SPIKE_IMMUNE = 0x0C2FE1
 SPIKE_IMMUNE_CODE, SPIKE_ALL_CODE = b"\x75\x17", b"\xeb\x17"
+# The spike test runs in the think step (vtable +0xA0) of human racers and of single player's speeders (vtable
+# VA 0x663080), not of a stock AI racer (VA 0x662DB8), and those are the racers here: no strip ever burst an
+# AI racer's tyre. At the call of that step (VA 0x4A5075) racer_spikes_code runs the test for them first; the
+# speeders' own step (VA 0x4C0070) does the same: the test, then the racer's step.
+RACER_SPIKES_CODE = {0x0A5075: bytes.fromhex("ff92a0000000")}
+SPIKE_TEST, AI_RACER_VTABLE = 0x0C2FC0, 0x262DB8
+# The AI spawn (VA 0x4C9DB0) picks a paint with the game's own random numbers (VA 0x430650), so each PC saw the
+# same car in another colour. In Be the Cop it takes the slot's number from a table all PCs share.
+RACER_PAINT_CODE = {0x0C9ED7: bytes.fromhex("e87467f6ff")}
+RACER_PAINT = 0x030650
 SPIKE_HIT = 0x244              # controller: drove over spikes (byte)
 TYRE_REPAIR_SECONDS = 15.0
 TYRE_CHECK_SECONDS = 0.25
@@ -1211,6 +1223,25 @@ def radar_code(cave: int, base: int, data: int) -> tuple[bytes, dict]:
         for rva, target in zip(RADAR_CODE, (cave, colour_at, shape_at))}
 
 
+def racer_spikes_code(cave: int, base: int, data: int) -> tuple[bytes, dict]:
+    """See RACER_SPIKES_CODE. data: 1 in Be the Cop."""
+    code = _cave(cave, base, (
+        "833d", data, "00", "7411", "8139", base + AI_RACER_VTABLE, "7509",     # another class: only its own step
+        "51", ("e8", SPIKE_TEST), "59", "8b11", "ffa2", 0xA0))
+    rva, = RACER_SPIKES_CODE
+    return code, {rva: b"\xe8" + pack("<i", cave - (base + rva + 5)) + b"\x90"}
+
+
+def racer_paint_code(cave: int, base: int, data: int) -> tuple[bytes, dict]:
+    """See RACER_PAINT_CODE. data: +0 1 in Be the Cop, +4 a number for each of the 16 slots."""
+    code = _cave(cave, base, (
+        "833d", data, "00", "741f", "8b5508", "83fa10", "7317",                 # edx = [ebp+8], the slot
+        "83793c00", "7e11", "8b0495", data + 4, "33d2", "f7713c", "8bc2", "c20400",
+        ("e9", RACER_PAINT)))
+    rva, = RACER_PAINT_CODE
+    return code, {rva: b"\xe8" + pack("<i", cave - (base + rva + 5))}
+
+
 def siren_code(cave: int, base: int, data: int) -> tuple[bytes, dict]:
     """See SIREN_CODE."""
     code = _cave(cave, base, (
@@ -1487,6 +1518,9 @@ class RaceSetupTrace:
         self.quota_local_racer = None
         self.copy_tyres = {}
         self.radar_page = self.siren_page = 0
+        self.racer_spikes_page = self.racer_paint_page = 0
+        self.quota_rest = {}
+        self.quota_map_checked = False
         self.radar_listed = None
         self.sirens_at = 0.0
         self.sirens_logged = None
@@ -3898,6 +3932,9 @@ class RaceSetupTrace:
         self.quota_local_police = next((d["slot"] for d in drivers if d["role"] == "police" and d["local"]), None)
         self.quota_speeder_humans = frozenset(d["slot"] for d in drivers if d["role"] == "speeder")
         self.quota_all_police = frozenset((*self.quota_police_slots, *police_slots))
+        self.quota_rest = {}
+        self.quota_map_checked = False
+        self._racer_rules(handle, base, tuple(row[15] for row in rows))
         self.quota_local_racer = next((d["slot"] for d in drivers if d["role"] == "speeder" and d["local"]), None)
         self.copy_tyres = {}
         self.quota_damage = {}
@@ -4338,7 +4375,7 @@ class RaceSetupTrace:
         if chased >= (QUOTA_MAX_PURSUITS if moved else QUOTA_STOCK_AI_PURSUITS) or not racers:
             return None
         for slot in sorted(self.quota_ai_police):
-            if not self._owns_unit(slot):
+            if not self._owns_unit(slot) or now < self.quota_rest.get(slot, now):
                 continue
             controller, point = self._controller_of(handle, world, slot)
             if not controller or point is None or self._pursuit_of(handle, controller):
@@ -4522,6 +4559,38 @@ class RaceSetupTrace:
             _write_data(handle, self.radar_page + 4, pack("<I", len(wanted[1])))
             _write_data(handle, self.radar_page, pack("<I", on))
         self.radar_listed = wanted
+
+    def _racer_rules(self, handle, base: int, cars) -> None:
+        """AI racers: the same paint on every PC, and spikes burst their tyres too. cars: None switches both off."""
+        if cars is not None and self.racer_spikes_page == 0:
+            self.racer_spikes_page = self._install_code(handle, base, RACER_SPIKES_CODE, racer_spikes_code) or None
+            self.racer_paint_page = self._install_code(handle, base, RACER_PAINT_CODE, racer_paint_code) or None
+        if self.racer_paint_page:
+            if cars is not None:
+                rng = _lan_lineup_random(cars, b"racer paint")
+                _write_data(handle, self.racer_paint_page + 4, pack("<16I", *(rng.randrange(1 << 30) for _ in range(16))))
+            _write_data(handle, self.racer_paint_page, pack("<I", cars is not None))
+        if self.racer_spikes_page:
+            _write_data(handle, self.racer_spikes_page, pack("<I", cars is not None))
+
+    def _quota_start_map(self, handle, base: int, state: int, world: int):
+        """Load the map around this PC's own start: the game has only the start line's sector and its neighbours."""
+        if self.quota_map_checked or not world or not self.ground_parts:
+            return None
+        slot = self._local_lan_slot(handle, state)
+        point = self._body_point(handle, self._human_actor(handle, world, slot)[1]) if slot is not None else None
+        if point is None:
+            return None
+        self.quota_map_checked = True
+        road = [(abs(y - point[1]), index) for index, data in self.ground_parts
+                for y in ground_heights(data, point[0], point[2])]
+        loaded = read_words(handle, self.ground_track + TRACK_SECTOR, 1)
+        if not road or loaded is None or loaded[0] == min(road)[1]:
+            return None
+        sector = min(road)[1]
+        self._quota_log({"probe": "lan_quota_start_map", "loaded": loaded[0], "start": sector})
+        _write_data(handle, self.ground_track + 8, b"\x00")   # 1 would skip the load (VA 0x43912B)
+        return TRACK_MOVE_PLAYER, self.ground_track, (0, sector), None, None
 
     def _show_cuffo(self, handle, actor: int, stars: int, damage: int | None = None) -> None:
         """The arrest bar of this racer (0: none); damage in % shows that instead of the game's own meter."""
@@ -4944,7 +5013,8 @@ class RaceSetupTrace:
         self._quota_other_units(handle, base, world)
         self._quota_sirens(handle, base, world, now)
         self._quota_tyre_tick(handle, base, state, world, now)
-        return (self._quota_end_action(handle, base) or self._quota_finish_action(handle, base, now)
+        return (self._quota_start_map(handle, base, state, world)
+                or self._quota_end_action(handle, base) or self._quota_finish_action(handle, base, now)
                 or self._quota_escape_action(handle, base)
                 or self._quota_show_action(handle, base) or self._quota_siren_action(handle, base, world)
                 or self._quota_patrol_place_action(handle, base, world)
@@ -6431,6 +6501,7 @@ class RaceSetupTrace:
                         self.quota_eliminate.append((police, suspect))
                 target = quota_target(police, suspect)
                 payload.update(police_slot=police, suspect_slot=suspect, synced=False)
+                self.quota_rest[police] = monotonic() + QUOTA_AI_REST_SECONDS
                 if self.sync is not None and target is not None:
                     self.quota_applied.add((QUOTA_BUST, target))
                     event = self.sync.report_cop_event(QUOTA_BUST, target, monotonic())
@@ -6623,6 +6694,7 @@ class RaceSetupTrace:
             self._show_cuffo(handle, 0, 0)
             self._list_helicopters(handle, ())
             self._list_radar(handle, (), False)
+            self._racer_rules(handle, base, None)
             self.radar_listed = self.sirens_logged = None
             self._close_sync()
             self._patch(handle, base, ARREST_SCENE, False)

@@ -6,7 +6,8 @@
 Stock and patched behaviour of: backup car pick (VA 0x4AB6C0), radio number of an AI cop (VA 0x524BE0,
 0x5261F0), units and drivers of the other PC (VA 0x4ABF14, 0x4ABF74, 0x4AAC3F), wanted speed of a damaged AI racer (VA 0x4A5140), spike test (VA 0x4C2FC0),
 arrest bar (VA 0x453A55, 0x453B0C), helicopter flown by another PC (VA 0x4B4370, 0x4B1A60, 0x4B2550, 0x4B1C60),
-map icons (VA 0x4742EC, 0x4742FC, 0x47430F), siren of a remote police driver (VA 0x51B29F).
+map icons (VA 0x4742EC, 0x4742FC, 0x47430F), siren of a remote police driver (VA 0x51B29F),
+spikes for AI racers (VA 0x4A5075), paint of the AI racers (VA 0x4C9ED7).
 """
 import hashlib
 import struct
@@ -159,7 +160,7 @@ class Emulator:
         return self.get(ACTOR + tr.FLAT_TYRES) & 0x0F
 
 
-    def strip(self, x, z, *, linked=1):
+    def strip(self, x, z, *, linked=1, step=None):
         """Wheels (one bit each) of a car at (x, z) that a spike strip at the origin bursts: the game's own test."""
         actor, body, strip, strip_body, info, table, control = (0x101A0000 + i * 0x4000 for i in range(7))
         level = (1, 0, 0, 0, 1, 0, 0, 0, 1)
@@ -171,7 +172,10 @@ class Emulator:
         self.put(info, 0, 0x20, 0x20, 0x20, 0x20)
         self.put(strip + 0x24, table)
         self.write(table + 0x100, b"\xb8" + struct.pack("<I", strip_body) + b"\xc3")
-        self.put(table, *([table + 0x100] * 3))
+        self.write(table + 0x110, b"\xb8\x08\x00\x00\x00\xc3")            # kind 8: a strip
+        self.write(table + 0x120, b"\x33\xc0\xc3")                         # kind 0: an AI racer
+        self.put(table, *([table + 0x110] + [table + 0x100] * 2))
+        self.put(table + 0x40, table + 0x120)
         self.write(strip + 0xD4, b"\1")
         self.write(strip + 0xE8, b"\1")
         self.put(strip + 0x11C, linked)
@@ -186,7 +190,36 @@ class Emulator:
         for index, (side, along) in enumerate(((-0.8, 1.3), (0.8, 1.3), (-0.8, -1.3), (0.8, -1.3))):
             self.write(actor + 0x89C + 0x128 * index, b"\1")
             floats(actor + 0x8B0 + 0x128 * index, side, -0.3, along)
-        return self.call(0x0C7430, strip, control)
+        if step is None:
+            return self.call(0x0C7430, strip, control)
+        # The think call (VA 0x4A5075) of a controller of this class with the strip in its nearby list.
+        self.put(control, step, info)
+        self.put(control + 8, 1, strip)
+        self.put(control + 0x24, table + 0x40)
+        self.write(0x519020, b"\xc3")                       # sound
+        self.write(0x4C3990, b"\xc2\x04\x00")              # the racer's own step
+        self.put(STACK + 0x8000, 0x1234)
+        for register, value in ((UC_X86_REG_ESP, STACK + 0x8000), (UC_X86_REG_ECX, control), (UC_X86_REG_EDX, step),
+                                (UC_X86_REG_ESI, 0x77)):
+            self.uc.reg_write(register, value)
+        self.uc.emu_start(0x4A5075, 0x4A507B, count=20000)
+        assert self.uc.reg_read(UC_X86_REG_EIP) == 0x4A507B and self.uc.reg_read(UC_X86_REG_ESI) == 0x77
+        assert self.uc.reg_read(UC_X86_REG_ESP) == STACK + 0x8004
+        return self.get(actor + tr.FLAT_TYRES) & 0x0F
+
+    def paint(self, slot, count):
+        """The paint number the AI spawn takes for this slot's car with so many paints; no paint of its own (type 77)."""
+        record, frame = 0x101A0000, STACK + 0x9000
+        self.write(record, bytes(0x500))
+        self.put(record + 0x3C, count)
+        self.put(frame + 8, slot)
+        self.write(0x5FFED0, b"\xb8\x05\x00\x00\x00\xc3")      # the game's random number: 5
+        self.put(STACK + 0x8000, 77)
+        for register, value in ((UC_X86_REG_ESP, STACK + 0x8000), (UC_X86_REG_EBP, frame), (UC_X86_REG_ECX, record)):
+            self.uc.reg_write(register, value)
+        self.uc.emu_start(0x4C9ED7, 0x4C9EDC, count=20000)
+        assert self.uc.reg_read(UC_X86_REG_ESP) == STACK + 0x8004 and self.uc.reg_read(UC_X86_REG_EBP) == frame
+        return self.uc.reg_read(UC_X86_REG_EAX)
 
     def bar(self, actor, stars=0, damage=None, own=(2, 40, 80)):
         """(stars, share of the bar) the widget at VA 0x453A40 draws, None when it hides; own: the racer's own meter."""
@@ -321,7 +354,8 @@ def main() -> int:
     for rva, original in (*tr.COP_UNITS_CODE.items(), (tr.AI_DRIVE, tr.AI_DRIVE_CODE),
                           (tr.SPIKE_IMMUNE, tr.SPIKE_IMMUNE_CODE),
                           *tr.CUFFO_CODE.items(), *tr.HELICOPTER_CODE.items(),
-                          *tr.RADAR_CODE.items(), *tr.SIREN_CODE.items()):
+                          *tr.RADAR_CODE.items(), *tr.SIREN_CODE.items(),
+                          *tr.RACER_SPIKES_CODE.items(), *tr.RACER_PAINT_CODE.items()):
         e.expect(rva, original)
     e.write(0x4AFDF0, b"\x33\xc0\xc3")                       # not needed here: is this unit an AI cop
     e.put(BASE + tr.GAME_STATE_POINTER, GAME)
@@ -363,6 +397,24 @@ def main() -> int:
           [e.wanted_speed(c, 40, table) for c in (0x111, 0x222, 0x333)], [37.2, 30.0, 40.0])
     check("strip under the front axle, the left wheels, beside the car, 3 m ahead",
           [e.strip(0, -1.3), e.strip(3.7, -1.3), e.strip(5, 0), e.strip(0, -4.5)], [0b0011, 0b0001, 0, 0])
+    racer, speeder = BASE + tr.AI_RACER_VTABLE, 0x663080
+    check("stock: an AI racer on a strip", e.strip(0, -1.3, step=racer), 0)
+    check("stock: paint is the game's random number", [e.paint(3, 7), e.paint(4, 4)], [5, 1])
+    rules, paints = 0x101C5000, 0x101C6000
+    for maker, page in ((tr.racer_spikes_code, rules), (tr.racer_paint_code, paints)):
+        code, jumps = maker(page + 0x100, BASE, page)
+        e.write(page + 0x100, code)
+        for rva, patch in jumps.items():
+            e.write(BASE + rva, patch)
+    e.put(rules, 1)
+    e.put(paints, 1, *(100 + slot for slot in range(16)))
+    check("AI racer on a strip, beside it; a speeder bursts them once, in its own step",
+          [e.strip(0, -1.3, step=racer), e.strip(5, 0, step=racer), e.strip(0, -1.3, step=speeder)], [0b0011, 0, 0b0011])
+    check("paint from the table, a slot past the table",
+          [e.paint(3, 7), e.paint(4, 4), e.paint(20, 7)], [103 % 7, 104 % 4, 5])
+    e.put(rules, 0)
+    e.put(paints, 0)
+    check("switched off: stock again", (e.strip(0, -1.3, step=racer), e.paint(3, 7)), (0, 5))
     # A racer (kind 1) with one strip near it and two wheels on it; no sound.
     e.write(STUB + 0x10, b"\xb8\x01\x00\x00\x00\xc3")
     e.put(VTABLE + 0x200, *([STUB + 0x10] * 4))
