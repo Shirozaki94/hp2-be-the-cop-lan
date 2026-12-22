@@ -468,6 +468,11 @@ SPIKE_IMMUNE_CODE, SPIKE_ALL_CODE = b"\x75\x17", b"\xeb\x17"
 # speeders' own step (VA 0x4C0070) does the same: the test, then the racer's step.
 RACER_SPIKES_CODE = {0x0A5075: bytes.fromhex("ff92a0000000")}
 SPIKE_TEST, AI_RACER_VTABLE = 0x0C2FC0, 0x262DB8
+# A driver's roadblock call (VA 0x4C2440) needs two free roadblock cars (`cmp eax, 2` at VA 0x4C2491). With two
+# police drivers each PC runs one, so every call was refused. In Be the Cop one is enough, and then the kind
+# drawn at random (0 a car and a strip, 1 two cars, 2 both) is never 1: one car always comes with its strip.
+ROADBLOCK_CALL_CODE = {0x0C2491: bytes.fromhex("83f8020f8c0b010000"), 0x0C24BF: bytes.fromhex("89974c020000")}
+ROADBLOCK_CALL_NEXT, ROADBLOCK_CALL_REFUSED = 0x0C249A, 0x0C25A5
 # The AI spawn (VA 0x4C9DB0) picks a paint with the game's own random numbers (VA 0x430650), so each PC saw the
 # same car in another colour. In Be the Cop it takes the slot's number from a table all PCs share.
 RACER_PAINT_CODE = {0x0C9ED7: bytes.fromhex("e87467f6ff")}
@@ -1232,6 +1237,22 @@ def racer_spikes_code(cave: int, base: int, data: int) -> tuple[bytes, dict]:
     return code, {rva: b"\xe8" + pack("<i", cave - (base + rva + 5)) + b"\x90"}
 
 
+def roadblock_call_code(cave: int, base: int, data: int) -> tuple[bytes, dict]:
+    """See ROADBLOCK_CALL_CODE. data: +0 1 in Be the Cop, +4 free cars at the last call."""
+    count = _cave(cave, base, (
+        "a3", data + 4, "833d", data, "00", "740e",                              # mov [data+4], eax; other races
+        "83f801", ("0f8c", ROADBLOCK_CALL_REFUSED), ("e9", ROADBLOCK_CALL_NEXT),
+        "83f802", ("0f8c", ROADBLOCK_CALL_REFUSED), ("e9", ROADBLOCK_CALL_NEXT)))
+    place = cave + len(count)
+    kind = _cave(place, base, (
+        "833d", data, "00", "7413", "833d", data + 4, "01", "750a", "83fa01", "7505", "ba", 0,
+        "89974c020000", "c3"))
+    first, second = ROADBLOCK_CALL_CODE
+    return count + kind, {
+        first: b"\xe9" + pack("<i", cave - (base + first + 5)) + b"\x90" * 4,
+        second: b"\xe8" + pack("<i", place - (base + second + 5)) + b"\x90"}
+
+
 def racer_paint_code(cave: int, base: int, data: int) -> tuple[bytes, dict]:
     """See RACER_PAINT_CODE. data: +0 1 in Be the Cop, +4 a number for each of the 16 slots."""
     code = _cave(cave, base, (
@@ -1518,7 +1539,7 @@ class RaceSetupTrace:
         self.quota_local_racer = None
         self.copy_tyres = {}
         self.radar_page = self.siren_page = 0
-        self.racer_spikes_page = self.racer_paint_page = 0
+        self.racer_spikes_page = self.racer_paint_page = self.roadblock_call_page = 0
         self.quota_rest = {}
         self.quota_map_checked = False
         self.radar_listed = None
@@ -4561,17 +4582,20 @@ class RaceSetupTrace:
         self.radar_listed = wanted
 
     def _racer_rules(self, handle, base: int, cars) -> None:
-        """AI racers: the same paint on every PC, and spikes burst their tyres too. cars: None switches both off."""
+        """The same paint of AI racers on every PC, spikes for them too, roadblocks with one car. cars: None: all off."""
         if cars is not None and self.racer_spikes_page == 0:
             self.racer_spikes_page = self._install_code(handle, base, RACER_SPIKES_CODE, racer_spikes_code) or None
             self.racer_paint_page = self._install_code(handle, base, RACER_PAINT_CODE, racer_paint_code) or None
+            self.roadblock_call_page = self._install_code(
+                handle, base, ROADBLOCK_CALL_CODE, roadblock_call_code) or None
         if self.racer_paint_page:
             if cars is not None:
                 rng = _lan_lineup_random(cars, b"racer paint")
                 _write_data(handle, self.racer_paint_page + 4, pack("<16I", *(rng.randrange(1 << 30) for _ in range(16))))
             _write_data(handle, self.racer_paint_page, pack("<I", cars is not None))
-        if self.racer_spikes_page:
-            _write_data(handle, self.racer_spikes_page, pack("<I", cars is not None))
+        for page in (self.racer_spikes_page, self.roadblock_call_page):
+            if page:
+                _write_data(handle, page, pack("<I", cars is not None))
 
     def _quota_start_map(self, handle, base: int, state: int, world: int):
         """Load the map around this PC's own start: the game has only the start line's sector and its neighbours."""

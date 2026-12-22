@@ -7,7 +7,8 @@ Stock and patched behaviour of: backup car pick (VA 0x4AB6C0), radio number of a
 0x5261F0), units and drivers of the other PC (VA 0x4ABF14, 0x4ABF74, 0x4AAC3F), wanted speed of a damaged AI racer (VA 0x4A5140), spike test (VA 0x4C2FC0),
 arrest bar (VA 0x453A55, 0x453B0C), helicopter flown by another PC (VA 0x4B4370, 0x4B1A60, 0x4B2550, 0x4B1C60),
 map icons (VA 0x4742EC, 0x4742FC, 0x47430F), siren of a remote police driver (VA 0x51B29F),
-spikes for AI racers (VA 0x4A5075), paint of the AI racers (VA 0x4C9ED7).
+spikes for AI racers (VA 0x4A5075), paint of the AI racers (VA 0x4C9ED7),
+a driver's roadblock call (VA 0x4C2491, 0x4C24BF).
 """
 import hashlib
 import struct
@@ -207,6 +208,29 @@ class Emulator:
         assert self.uc.reg_read(UC_X86_REG_ESP) == STACK + 0x8004
         return self.get(actor + tr.FLAT_TYRES) & 0x0F
 
+    def roadblock_call(self, free, kind):
+        """The kind of roadblock a driver's call gives with so many free cars, None when refused (VA 0x4C2491)."""
+        cop, ends = 0x101A0000, {0x4C249A: True, 0x4C25A5: False}
+        found = []
+
+        def watch(uc, address, size, user):
+            if address in ends:
+                found.append(ends[address])
+                uc.emu_stop()
+        hook = self.uc.hook_add(UC_HOOK_CODE, watch)
+        self.uc.reg_write(UC_X86_REG_ESP, STACK + 0x8000)
+        self.uc.reg_write(UC_X86_REG_EAX, free)
+        self.uc.emu_start(0x4C2491, END, count=60)
+        self.uc.hook_del(hook)
+        if not found[0]:
+            return None
+        self.uc.reg_write(UC_X86_REG_EDI, cop)
+        self.uc.reg_write(UC_X86_REG_EDX, kind)
+        self.uc.emu_start(0x4C24BF, 0x4C24C5, count=60)
+        assert self.uc.reg_read(UC_X86_REG_ESP) == STACK + 0x8000 and self.uc.reg_read(UC_X86_REG_EIP) == 0x4C24C5
+        assert self.uc.reg_read(UC_X86_REG_EDX) == self.get(cop + 0x24C)          # the radio line follows it
+        return self.get(cop + 0x24C)
+
     def paint(self, slot, count):
         """The paint number the AI spawn takes for this slot's car with so many paints; no paint of its own (type 77)."""
         record, frame = 0x101A0000, STACK + 0x9000
@@ -355,7 +379,8 @@ def main() -> int:
                           (tr.SPIKE_IMMUNE, tr.SPIKE_IMMUNE_CODE),
                           *tr.CUFFO_CODE.items(), *tr.HELICOPTER_CODE.items(),
                           *tr.RADAR_CODE.items(), *tr.SIREN_CODE.items(),
-                          *tr.RACER_SPIKES_CODE.items(), *tr.RACER_PAINT_CODE.items()):
+                          *tr.RACER_SPIKES_CODE.items(), *tr.RACER_PAINT_CODE.items(),
+                          *tr.ROADBLOCK_CALL_CODE.items()):
         e.expect(rva, original)
     e.write(0x4AFDF0, b"\x33\xc0\xc3")                       # not needed here: is this unit an AI cop
     e.put(BASE + tr.GAME_STATE_POINTER, GAME)
@@ -400,8 +425,9 @@ def main() -> int:
     racer, speeder = BASE + tr.AI_RACER_VTABLE, 0x663080
     check("stock: an AI racer on a strip", e.strip(0, -1.3, step=racer), 0)
     check("stock: paint is the game's random number", [e.paint(3, 7), e.paint(4, 4)], [5, 1])
-    rules, paints = 0x101C5000, 0x101C6000
-    for maker, page in ((tr.racer_spikes_code, rules), (tr.racer_paint_code, paints)):
+    check("stock roadblock call: 1 free car, 2, 4", [e.roadblock_call(free, 1) for free in (1, 2, 4)], [None, 1, 1])
+    rules, paints, calls = 0x101C5000, 0x101C6000, 0x101C7000
+    for maker, page in ((tr.racer_spikes_code, rules), (tr.racer_paint_code, paints), (tr.roadblock_call_code, calls)):
         code, jumps = maker(page + 0x100, BASE, page)
         e.write(page + 0x100, code)
         for rva, patch in jumps.items():
@@ -412,6 +438,12 @@ def main() -> int:
           [e.strip(0, -1.3, step=racer), e.strip(5, 0, step=racer), e.strip(0, -1.3, step=speeder)], [0b0011, 0, 0b0011])
     check("paint from the table, a slot past the table",
           [e.paint(3, 7), e.paint(4, 4), e.paint(20, 7)], [103 % 7, 104 % 4, 5])
+    e.put(calls, 1)
+    check("roadblock call: no free car, one (always a car and a strip), two of each kind",
+          [e.roadblock_call(0, 1)] + [e.roadblock_call(1, k) for k in (0, 1, 2)]
+          + [e.roadblock_call(2, k) for k in (0, 1, 2)], [None, 0, 0, 2, 0, 1, 2])
+    e.put(calls, 0)
+    check("roadblock call switched off", [e.roadblock_call(free, 1) for free in (1, 2)], [None, 1])
     e.put(rules, 0)
     e.put(paints, 0)
     check("switched off: stock again", (e.strip(0, -1.3, step=racer), e.paint(3, 7)), (0, 5))

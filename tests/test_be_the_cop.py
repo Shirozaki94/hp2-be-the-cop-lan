@@ -1853,7 +1853,7 @@ class QuotaTick(unittest.TestCase):
         for page in (0x2000_0000, 0x2001_0000):
             self.game.mem.put(page, *([0] * 20))
             self.t.racer_paint_page = page
-            self.t.racer_spikes_page = 0x2002_0000
+            self.t.racer_spikes_page = self.t.roadblock_call_page = 0x2002_0000
             self.t._racer_rules(None, BASE, (0, 5))
             tables.append(self.game.mem.read_words(None, page, 17))
         self.assertEqual(tables[0], tables[1])
