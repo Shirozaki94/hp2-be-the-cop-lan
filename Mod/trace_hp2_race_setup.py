@@ -89,7 +89,7 @@ PLAYER_POLICE_CARS = frozenset(car for cars in POLICE_BY_CLASS.values() for car 
 COP_SLOT = 0
 SUSPECT_SLOT = 1
 COP_SIGNATURE = b"be-the-cop-controls-v1"
-QUOTA_SIGNATURE = b"be-the-cop-race-v6"
+QUOTA_SIGNATURE = b"be-the-cop-race-v7"
 # LAN host "Race Type" toggle (server config dialog, VA 0x484141-0x4842A5). The stock code adds
 # only text 0x13 "Single Race" (value 0) and text 0x16 "Lap Knockout" (value 1). Accept copies the
 # value to the launch config as the race kind (VA 0x484B43). The LAN race factory (VA 0x5026B0)
@@ -437,6 +437,7 @@ QUOTA_CONTACT_END = 6.5
 QUOTA_HIT_FLOOR = 8.0
 QUOTA_TOUCH_RATE = 0.25
 QUOTA_TOUCH_MOST = 10.0
+QUOTA_TOUCH_REACH = 2.0        # metres: cars whose centres would pass farther apart than this do not touch
 QUOTA_PIN_SPEED = 8.0          # m/s, about 29 km/h
 QUOTA_PIN_RATE = 25.0
 COP_ARREST_MAX_GAP = 15
@@ -449,7 +450,7 @@ AI_HIT_FLOOR = 4.0             # km/h of jolt that do nothing
 AI_HIT_RATE = 0.75             # % per km/h of jolt above it
 AI_HIT_MOST = 20.0             # % of one hit
 AI_HIT_BY_AI = 0.5             # hits of AI cops and backup cars count half
-AI_SPIKE_DAMAGE = 20.0         # first flat tyre, and at least this for hitting a roadblock car
+AI_ROADBLOCK_DAMAGE = 20.0     # crashing into a roadblock car; its spikes only burst tyres
 AI_ROADBLOCK_JOLT = 10.0       # km/h of jolt that make it a crash into the roadblock
 AI_REPAIR_RATE = 1.0           # % a second while nobody chases the racer
 AI_DAMAGE_SPEED = ((75.0, 0.75), (50.0, 0.85), (25.0, 0.93))   # from this damage on: share of its speed
@@ -462,6 +463,11 @@ SPIKE_IMMUNE_CODE, SPIKE_ALL_CODE = b"\x75\x17", b"\xeb\x17"
 SPIKE_HIT = 0x244              # controller: drove over spikes (byte)
 TYRE_REPAIR_SECONDS = 15.0
 TYRE_CHECK_SECONDS = 0.25
+# After 600 ticks on flat tyres the game holds the brake of a human racer (VA 0x4C156B): in single player the
+# chase is over then. Here he may still shake the police off and get his tyres back, so the time since the
+# tyres burst (actor+0x1F14; the tyres sink with it) stays below that.
+TYRE_FLAT_TICKS = 540
+COPY_TYRE_SECONDS = 1.0        # a copy's own flat tyres go when their owner has said this long there are none
 # The speed share: every AI car's driving routine (vtable +0x84, VA 0x4A50E0) gets the speed it should
 # drive; at VA 0x4A5140 the mod multiplies it for the controllers (esi) in its table.
 AI_DRIVE = 0x0A5140
@@ -1459,7 +1465,6 @@ class RaceSetupTrace:
         self.quota_damage_logged = 0
         self.quota_damage_done = set()
         self.quota_hurt = self.quota_hit = None
-        self.quota_flat = True
         self.quota_laps = {}
         self.quota_catch_up_held = False
         self.quota_catch_up_at = float("-inf")
@@ -1478,13 +1483,15 @@ class RaceSetupTrace:
         self.quota_patrol_since = None
         self.quota_patrol_spawns = None
         self.quota_host_units = frozenset()
+        self.quota_roadblock_slots = frozenset()
+        self.quota_local_racer = None
+        self.copy_tyres = {}
         self.radar_page = self.siren_page = 0
         self.radar_listed = None
         self.sirens_at = 0.0
         self.sirens_logged = None
         self.quota_hurt = None              # this PC's human racer: (velocity, point) of the last look
         self.quota_hit = None
-        self.quota_flat = True
         self.quota_patrol_basis = None
         self.quota_siren_at = 0.0
         self.quota_grid_config = 0
@@ -3891,13 +3898,14 @@ class RaceSetupTrace:
         self.quota_local_police = next((d["slot"] for d in drivers if d["role"] == "police" and d["local"]), None)
         self.quota_speeder_humans = frozenset(d["slot"] for d in drivers if d["role"] == "speeder")
         self.quota_all_police = frozenset((*self.quota_police_slots, *police_slots))
+        self.quota_local_racer = next((d["slot"] for d in drivers if d["role"] == "speeder" and d["local"]), None)
+        self.copy_tyres = {}
         self.quota_damage = {}
         self.quota_contacts = set()
         self.quota_damage_at = None
         self.quota_damage_logged = 0
         self.quota_damage_done = set()
         self.quota_hurt = self.quota_hit = None
-        self.quota_flat = True
         self.quota_laps = {}
         # The host sends the AI patrol's pose and the others place their copy (physical patrols).
         self.police_rows = tuple(config + 0xF8 + s * 0x54 for s in sorted(police_slots))
@@ -3919,6 +3927,7 @@ class RaceSetupTrace:
         hosting = self._lan_hosting(handle, base)
         host_runs = [True, False] + [(slot == local_slot) == hosting for slot in cop_rows] + [True, False]
         host_runs += [index % 2 == 0 for index in range(len(reserves))]
+        self.quota_roadblock_slots = frozenset(sorted(police_slots)[len(police_slots) - len(reserves):])
         self.quota_host_units = frozenset(slot for slot, host in zip(sorted(police_slots), host_runs) if host)
         units = self._set_cop_units(handle, base, (patrol_cars, *own, max(1, len(cop_rows)), channel))
         self.quota_ai_calls = {}
@@ -4471,6 +4480,39 @@ class RaceSetupTrace:
             self._quota_log({"probe": "lan_quota_sirens", "own": [s for s in range(24) if own >> s & 1],
                              "others": [s for s in range(24) if remote >> s & 1]})
         self._list_radar(handle, foreign)
+        self._quota_copy_tyres(handle, base, world, now)
+
+    def _quota_copy_tyres(self, handle, base: int, world: int, now: float) -> None:
+        """Send the flat tyres of the racers this PC runs; the copies of the others get what their PC says."""
+        if self.sync is None:
+            return
+        remote, own = self.sync.tyres(now), 0
+        for slot in sorted(self.quota_speeder_slots):
+            mine = slot == self.quota_local_racer if slot in self.quota_speeder_humans else self.sync.hosting
+            if not mine and remote is None or slot >= 16:
+                continue
+            actor, body = self._human_actor(handle, world, slot)
+            state = read_words(handle, actor + FLAT_TYRES, 2) if actor and body else None
+            if state is None:
+                continue
+            flat = state[0] & 0x0F
+            if mine:
+                own |= flat << 4 * slot
+                continue
+            wanted = remote >> 4 * slot & 0x0F
+            if wanted & ~flat:
+                stamp = state[1] if flat else (read_words(handle, base + RACE_CLOCK, 1) or (0,))[0]
+                _write_data(handle, actor + FLAT_TYRES, pack("<2I", state[0] | wanted, stamp))
+                self._queue_tire_sound(handle, actor, body, now, wanted & ~flat)
+                self._quota_log({"probe": "lan_quota_tyres", "slot": slot, "status": "flat on the other PC",
+                                 "tyres": wanted})
+            if wanted or not flat:
+                self.copy_tyres.pop(slot, None)
+            elif now - self.copy_tyres.setdefault(slot, now) >= COPY_TYRE_SECONDS:
+                _write_data(handle, actor + FLAT_TYRES, pack("<2I", state[0] & ~0xFF, 0xFFFFFFFF))
+                del self.copy_tyres[slot]
+                self._quota_log({"probe": "lan_quota_tyres", "slot": slot, "status": "repaired on the other PC"})
+        self.sync.own_tyres = own
 
     def _list_radar(self, handle, actors, on: bool = True) -> None:
         wanted = on, tuple(actors)[:RADAR_CARS]
@@ -5179,7 +5221,7 @@ class RaceSetupTrace:
         return slot, blocking, distance
 
     def _quota_ai_damage_action(self, handle, base: int, state: int, world: int, now: float):
-        """Hits, spikes and roadblocks damage an AI racer: it gets slower, and at 100 % it is arrested."""
+        """Hits and roadblock cars damage an AI racer: it gets slower, and at 100 % it is arrested."""
         if not world:
             return None
         if not self.bust_rule_set:
@@ -5193,7 +5235,7 @@ class RaceSetupTrace:
         for entry in self._suspect_entries(base):
             words = read_words(handle, entry, SUSPECT_ENTRY // 4)
             if words and words[0x2C // 4] and words[SUSPECT_STATE // 4] in (1, 2, 3):
-                pursuits[words[0x2C // 4]] = entry, words[SUSPECT_STATE // 4], words[0x1C // 4]
+                pursuits[words[0x2C // 4]] = entry, words[SUSPECT_STATE // 4]
         shares, arrest = {}, None
         for slot in sorted(self.quota_speeder_slots - self.quota_speeder_humans):
             if slot in self.quota_busted or slot in self.quota_finished:
@@ -5206,12 +5248,12 @@ class RaceSetupTrace:
                 continue
             point, velocity = motion
             car = self.ai_damage.setdefault(slot, {"by": {}, "velocity": velocity, "point": point, "at": now,
-                                                   "hit": None, "flat": True, "arrest": 0.0})
+                                                   "hit": None, "arrest": 0.0})
             dt = max(now - car["at"], 1 / 60)
             jolt = sqrt((velocity[0] - car["velocity"][0]) ** 2 + (velocity[2] - car["velocity"][2]) ** 2)
             moved = sum((a - b) ** 2 for a, b in zip(point, car["point"])) ** 0.5
             car.update(velocity=velocity, point=point, at=now)
-            entry, chase_state, leader = pursuits.get(controller, (0, 0, 0))
+            entry, chase_state = pursuits.get(controller, (0, 0))
             excess = (jolt - AI_HIT_GRIP * dt) * 3.6
             if excess > 0 and moved < 30.0 + 100.0 * dt:      # not a reset or a jump across the map
                 beside = self._police_beside(handle, base, world, point)
@@ -5224,23 +5266,12 @@ class RaceSetupTrace:
                 car["hit"] = None
                 amount = min(AI_HIT_MOST, max(0.0, hit["jolt"] - AI_HIT_FLOOR) * AI_HIT_RATE)
                 if amount and hit["blocking"] and hit["jolt"] >= AI_ROADBLOCK_JOLT:
-                    amount = AI_SPIKE_DAMAGE
+                    amount = AI_ROADBLOCK_DAMAGE
                 elif hit["by"] not in self.quota_police_slots:
                     amount *= AI_HIT_BY_AI
                 if amount:
                     self._ai_damage(slot, car, hit["by"], amount, "roadblock" if hit["blocking"] else "hit",
                                     round(hit["jolt"], 1))
-            tyres, = read_words(handle, actor + FLAT_TYRES, 1) or (0,)
-            flat = bool(tyres & 0x0F)
-            if flat and not car["flat"]:
-                chaser, = (read_words(handle, leader + 0x170, 1) if leader else None) or (0,)
-                _, by = (read_words(handle, chaser + 0x6E8, 2) if chaser else None) or (0, UNKNOWN_PLAYER)
-                if by not in self.quota_all_police:       # chased in the other PC's game: his spikes
-                    by = min((cop for cop in self.quota_all_police if self._foreign_cop(cop)),
-                             key=lambda cop: (cop not in self.quota_police_slots, cop),
-                             default=min(self.quota_all_police, default=0))
-                self._ai_damage(slot, car, by, AI_SPIKE_DAMAGE, "spikes", None)
-            car["flat"] = flat
             total = sum(car["by"].values())
             if total and not entry and not car["hit"] and not self._cop_elsewhere_near(handle, world, point):
                 keep = max(0.0, total - AI_REPAIR_RATE * min(dt, 1.0)) / total
@@ -5321,6 +5352,11 @@ class RaceSetupTrace:
             if slot not in self.flat_tyres:
                 self._quota_log({"probe": "lan_quota_tyres", "slot": slot, "status": "flat",
                                  "tyres": tyres & 0x0F, "chased": pursued})
+            if slot == local:
+                burst, = read_words(handle, actor + FLAT_TYRES + 4, 1) or (0,)
+                clock, = read_words(handle, base + RACE_CLOCK, 1) or (0,)
+                if burst < clock - TYRE_FLAT_TICKS:
+                    _write_data(handle, actor + FLAT_TYRES + 4, pack("<I", clock - TYRE_FLAT_TICKS))
             since = now if pursued else self.flat_tyres.get(slot, now)
             self.flat_tyres[slot] = since
             if now - since >= TYRE_REPAIR_SECONDS:
@@ -5377,13 +5413,17 @@ class RaceSetupTrace:
                     continue
             elif distance < QUOTA_CONTACT:
                 self.quota_contacts.add(slot)
-                # How fast the two come together: driving past each other is not a hit.
-                closing = max(closing, sum((a - b) * (p - q) for a, b, p, q in zip(
-                    velocity, police_velocity, place, point)) / max(distance, 0.1) * 3.6)
+                # How fast the two come together: driving past each other, or through the gap of a
+                # roadblock, is not a hit.
+                dx, dz = place[0] - point[0], place[2] - point[2]
+                vx, vz = velocity[0] - police_velocity[0], velocity[2] - police_velocity[2]
+                speed = hypot(vx, vz)
+                if speed and abs(dx * vz - dz * vx) / speed <= QUOTA_TOUCH_REACH:
+                    closing = max(closing, (dx * vx + dz * vz) / max(distance, 0.1) * 3.6)
             else:
                 continue
             standing = sum(v * v for v in police_velocity) < 4.0
-            touching.append((distance, slot, standing and slot not in self.quota_police_slots | self.quota_ai_police))
+            touching.append((distance, slot, standing and slot in self.quota_roadblock_slots))
         hit = self.quota_hit
         if touching:
             _, by, blocking = min(touching)
@@ -5401,20 +5441,13 @@ class RaceSetupTrace:
             amount = max(min(AI_HIT_MOST, (hit["jolt"] - AI_HIT_FLOOR) * AI_HIT_RATE),
                          min(QUOTA_TOUCH_MOST, (hit["closing"] - QUOTA_HIT_FLOOR) * QUOTA_TOUCH_RATE), 0.0)
             if hit["blocking"] and max(hit["jolt"], hit["closing"]) >= AI_ROADBLOCK_JOLT:
-                amount = AI_SPIKE_DAMAGE
+                amount = AI_ROADBLOCK_DAMAGE
             elif hit["by"] not in self.quota_police_slots:
                 amount *= AI_HIT_BY_AI
             self._quota_hurt_by(hit["by"], amount, "roadblock" if hit["blocking"] else "hit", hit)
-        actor, _ = self._human_actor(handle, world, local)
-        tyres, = read_words(handle, actor + FLAT_TYRES, 1) or (0,)
-        flat = bool(tyres & 0x0F)
-        if flat and not self.quota_flat:
-            by = max(self.quota_damage, key=self.quota_damage.get) if self.quota_damage else min(
-                self.quota_police_slots or self.quota_all_police, default=UNKNOWN_PLAYER)
-            self._quota_hurt_by(by, AI_SPIKE_DAMAGE, "spikes", None)
-        self.quota_flat = flat
-        if touching and own_speed < QUOTA_PIN_SPEED and dt:
-            _, nearest, _ = min(touching)
+        holding = [row for row in touching if not row[2]]       # a parked roadblock car holds nobody
+        if holding and own_speed < QUOTA_PIN_SPEED and dt:
+            _, nearest, _ = min(holding)
             self.quota_damage[nearest] = self.quota_damage.get(nearest, 0.0) + QUOTA_PIN_RATE * dt
         elif self.quota_own_stars is None and not touching and not self.quota_hit and self.quota_damage:
             total = sum(self.quota_damage.values())       # nobody chases him: repaired like the AI racers

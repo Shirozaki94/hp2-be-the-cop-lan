@@ -107,6 +107,7 @@ The log should contain `lan_race_type_menu` when the list is built and `race_fac
 - Two police drivers start about 500 m apart, on the road, each with an AI cop ahead. The race has six racers and each cop has a backup car.
 - Damage of a human racer: `lan_quota_hit` never gives more than 20 % for one hit.
 - Damage: ram an AI racer in a pursuit. Each `lan_quota_ai_damage` has the jolt, the amount and the total; from 25, 50 and 75 % on it gets slower (`lan_quota_ai_speed`), at 100 % it is arrested. Driving close past it without touching adds nothing.
+- Roadblock with two cars and spikes: through the gap over the strip the tyres burst and no damage is added; into a car 20 % (`lan_quota_hit` or `lan_quota_ai_damage`, kind `roadblock`). The other PC shows the same flat tyres.
 - Spikes: every racer that drives over a strip gets flat tyres (`lan_quota_tyres` status `flat`), chased or not; after 15 s without a pursuit they are back (`repaired`).
 - Stars: backup 1, helicopter 2, roadblock or spikes 2; all three in one pursuit light five.
 - Lost suspect: more than 250 m away for 5 s ends the pursuit, also when no roadblock was called.

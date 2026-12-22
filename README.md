@@ -6,9 +6,9 @@ It adds **Be the Cop** to the LAN race types of PC build 242: up to 2 human poli
 
 - Pick Racer or Police in the game's own Choose Car dialog; police cars of the host's class.
 - Every cop, human or AI, runs its own pursuit with its own unit number, and calls backup, roadblocks or spikes, and the helicopter. Support lights stars: backup 1, helicopter 2, roadblock or spikes 2. A chased human racer sees the same bar, filling with his damage.
-- Damage as in the PS2 version: hits, spikes and roadblocks slow a racer down, and at 100 % it is arrested. Repaired slowly while nobody chases it.
+- Damage as in the PS2 version: hits and roadblock cars slow a computer racer down, and at 100 % it is arrested. Repaired slowly while nobody chases it.
 - Sirens, roof lights and map icons of the police cars are the same on both PCs. Two police drivers start in different places.
-- Spikes flatten the tyres of every racer; they are back after 15 seconds without a pursuit.
+- Spikes burst the tyres that go over them, for every racer and on both PCs, without damage; they are back after 15 seconds without a pursuit.
 - A suspect more than 250 m away for 5 seconds has escaped. A busted racer is out. The race ends when every racer has finished or is busted.
 - F6 jumps ahead of the leading racer or of your suspect.
 

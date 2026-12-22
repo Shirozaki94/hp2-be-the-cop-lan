@@ -159,6 +159,35 @@ class Emulator:
         return self.get(ACTOR + tr.FLAT_TYRES) & 0x0F
 
 
+    def strip(self, x, z, *, linked=1):
+        """Wheels (one bit each) of a car at (x, z) that a spike strip at the origin bursts: the game's own test."""
+        actor, body, strip, strip_body, info, table, control = (0x101A0000 + i * 0x4000 for i in range(7))
+        level = (1, 0, 0, 0, 1, 0, 0, 0, 1)
+
+        def floats(address, *values):
+            self.write(address, struct.pack(f"<{len(values)}f", *values))
+        self.write(actor, bytes(0x1C000))
+        self.put(strip + 4, info)
+        self.put(info, 0, 0x20, 0x20, 0x20, 0x20)
+        self.put(strip + 0x24, table)
+        self.write(table + 0x100, b"\xb8" + struct.pack("<I", strip_body) + b"\xc3")
+        self.put(table, *([table + 0x100] * 3))
+        self.write(strip + 0xD4, b"\1")
+        self.write(strip + 0xE8, b"\1")
+        self.put(strip + 0x11C, linked)
+        floats(strip_body + 0x78, 3.0, 0.1, 0.4, 3.1)
+        self.write(control + 0xD4, b"\1")
+        self.put(control + 0x170, actor)
+        self.put(actor + 0x6E8, body)
+        floats(body + 0x2A8, x, 0, z)
+        for matrix in (strip_body + 0x48, strip_body + 0x2B4, body + 0x48, body + 0x2B4, actor + 0x178):
+            floats(matrix, *level)
+        floats(actor + 0xC58, 0.25, 0.6, 0.6)
+        for index, (side, along) in enumerate(((-0.8, 1.3), (0.8, 1.3), (-0.8, -1.3), (0.8, -1.3))):
+            self.write(actor + 0x89C + 0x128 * index, b"\1")
+            floats(actor + 0x8B0 + 0x128 * index, side, -0.3, along)
+        return self.call(0x0C7430, strip, control)
+
     def bar(self, actor, stars=0, damage=None, own=(2, 40, 80)):
         """(stars, share of the bar) the widget at VA 0x453A40 draws, None when it hides; own: the racer's own meter."""
         widget, meter, viewer = 0x101A0000, 0x101B0000, 0x101B1000
@@ -332,6 +361,8 @@ def main() -> int:
     table = [(0x111, 0.93), (0x222, 0.75)]
     check("wanted 40 m/s: damaged, badly damaged, healthy",
           [e.wanted_speed(c, 40, table) for c in (0x111, 0x222, 0x333)], [37.2, 30.0, 40.0])
+    check("strip under the front axle, the left wheels, beside the car, 3 m ahead",
+          [e.strip(0, -1.3), e.strip(3.7, -1.3), e.strip(5, 0), e.strip(0, -4.5)], [0b0011, 0b0001, 0, 0])
     # A racer (kind 1) with one strip near it and two wheels on it; no sound.
     e.write(STUB + 0x10, b"\xb8\x01\x00\x00\x00\xc3")
     e.put(VTABLE + 0x200, *([STUB + 0x10] * 4))

@@ -148,7 +148,7 @@ All are constants at the top of `Mod/trace_hp2_race_setup.py`.
 | `QUOTA_BUST_SPEED`, `QUOTA_BUST_TIME` | 18.6 mph, 2 s | the game's arrest; stock 10 mph, 3 s |
 | `AI_HIT_FLOOR`, `AI_HIT_RATE`, `AI_HIT_MOST` | 4 km/h, 0.75 %, 20 % | damage of a hit |
 | `AI_HIT_BY_AI` | 0.5 | hits of AI cops and backup |
-| `AI_SPIKE_DAMAGE` | 20 % | spikes or a roadblock car |
+| `AI_ROADBLOCK_DAMAGE` | 20 % | crashing into a roadblock car; spikes only burst tyres |
 | `AI_REPAIR_RATE` | 1 % a second | without a pursuit |
 | `AI_DAMAGE_SPEED` | 93, 85, 75 % | speed from 25, 50, 75 % damage |
 | `TYRE_REPAIR_SECONDS` | 15 s | without a pursuit |

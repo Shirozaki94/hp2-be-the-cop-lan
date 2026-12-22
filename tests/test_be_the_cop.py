@@ -219,7 +219,7 @@ class SyncLayer(unittest.TestCase):
         now = pump(host, guest, 15)
         self.assertEqual(guest.chases(now), {1: (3, 0)})
         self.assertEqual(host.chases(now), {1: (lvs.NOT_CHASED, 42)})
-        host._accept_chases(("127.0.0.1", 9), 1, pack("<QI3B", host.stream, 0, 1, 9, 0), now)    # not a star count
+        host._accept_chases(("127.0.0.1", 9), 1, pack("<QIQ3B", host.stream, 0, 0, 1, 9, 0), now)    # not a star count
         self.assertEqual(host.remote_chases[("127.0.0.1", 9)][2], {})
         self.assertEqual(guest.chases(now + 1), {})
         self.assertEqual(lvs.LanVehicleSync._merge_chases([{1: (2, 10)}, {1: (lvs.NOT_CHASED, 50)}, {1: (5, 0)}]),
@@ -228,8 +228,11 @@ class SyncLayer(unittest.TestCase):
     def test_sirens_reach_the_other_pc_and_expire(self):
         host, guest = self.connect()
         host.own_sirens, guest.own_sirens = 1 << 1 | 1 << 6, 1 << 3
+        guest.own_tyres = 0xF << 60
         now = pump(host, guest, 15)
         self.assertEqual((guest.sirens(now), host.sirens(now)), (1 << 1 | 1 << 6, 1 << 3))
+        self.assertEqual((guest.tyres(now), host.tyres(now)), (0, 0xF << 60))
+        self.assertIsNone(host.tyres(now + 1))
         host.own_sirens = 0
         now = pump(host, guest, 40)
         self.assertEqual(guest.sirens(now), 0)
@@ -832,6 +835,7 @@ class NativeBeTheCopRoster(unittest.TestCase):
                     self.assertEqual(len(t.quota_speeder_slots), 6, (humans, cops))        # racers, human or AI
                     self.assertEqual(len(t.quota_all_police), cops + 2 + cops + 2 + reserves)
                     self.assertEqual(reserves, 2 if cops == 2 else 4)
+                    self.assertEqual(t.quota_roadblock_slots, {s for s in range(humans, total) if rows[s][3]})
                     self.assertEqual(len({r[5] for r in rows}), total)                     # a grid place each
                     self.assertEqual(units[0][2:4], (2 + cops, 3 + cops))
                     views.append(([r[3:] for r in rows], t.quota_host_units if humans == 2 else None))
@@ -1015,11 +1019,12 @@ class QuotaTick(unittest.TestCase):
             step(22.0)                                  # rammed: 8 m/s in one step
             step(22.0, dt=0.3)
             self.assertAlmostEqual(damage(), ((8 - 35 / 60) * 3.6 - 4) * 0.75, places=3)
-            put(ACTORS[1] + tr.FLAT_TYRES, 1)           # spikes
+            put(ACTORS[1] + tr.FLAT_TYRES, 1)           # spikes: a flat tyre, no damage
             step(22.0)
-            self.assertAlmostEqual(damage(), 37.025, places=3)
-            step(22.0)                                  # the same flat tyre counts once
-            self.assertAlmostEqual(damage(), 37.025, places=3)
+            self.assertAlmostEqual(damage(), 17.025, places=3)
+            step(2.0)                                   # rammed again, as much as one hit can do
+            step(2.0, dt=0.3)
+            self.assertAlmostEqual(damage(), 17.025 + tr.AI_HIT_MOST, places=3)
             self.assertEqual(shares[-1], {controller: 0.93})
             action = None
             for speed in (10.0, 40.0, 10.0, 40.0):
@@ -1171,21 +1176,87 @@ class QuotaTick(unittest.TestCase):
         self.assertEqual(self.t.quota_arrest_pending, (0, 1))               # five full hits
         self.assertIn((tr.QUOTA_ARREST, tr.quota_target(0, 1)), self.t.quota_applied)
 
-    def test_human_racer_spikes_and_repair(self):
-        self.t.quota_all_police, self.t.quota_police_slots = frozenset({0}), frozenset({0})
+    def test_roadblock_with_two_cars_and_spikes(self):
+        """The strip bursts tyres and costs nothing; only hitting a car costs AI_ROADBLOCK_DAMAGE."""
+        self.t.quota_all_police, self.t.quota_police_slots = frozenset({0, 7}), frozenset({7})
+        self.t.quota_roadblock_slots = frozenset({0})
+        self.t.quota_own_stars = 1
+        put = self.game.mem.put
+        put(BODIES[0] + tr.BODY_SHOWN, 1)
+        put(ACTORS[1] + tr.FLAT_TYRES, 0)
+        real = type(self.t)._human_actor
+        def drive(x, now):                                  # the car stands at x = 0, the racer passes at x
+            for step in range(24):
+                self.game.place(0, (0.0, 0.0, 0.0), (0.0, 0.0, 0.0))
+                self.game.place(1, (x, 0.0, -12.0 + step), (0.0, 0.0, 30.0 if x or step < 9 else 5.0))
+                if step == 10:
+                    put(ACTORS[1] + tr.FLAT_TYRES, 0x0F)    # over the spikes
+                self.damage(now + step / 30)
+            self.game.place(0, (90.0, 0.0, 0.0), (0.0, 0.0, 0.0))
+            self.damage(now + 1.2)
+            self.damage(now + 1.6)
+            return round(sum(self.t.quota_damage.values()), 1)
+        with mock.patch.object(type(self.t), "_human_actor",
+                               staticmethod(lambda h, w, slot: (0, 0) if slot == 7 else real(h, w, slot))):
+            self.assertEqual(drive(3.5, 1.0), 0.0)                     # through the gap, over the spikes
+            self.assertEqual(drive(0.0, 5.0), tr.AI_ROADBLOCK_DAMAGE)  # into the car, flat tyres and all
+
+    def test_human_racer_is_repaired(self):
+        self.t.quota_all_police = self.t.quota_police_slots = frozenset({0})
         self.game.place(1, (0.0, 0.0, 0.0), (0.0, 0.0, 30.0))
         self.game.place(0, (90.0, 0.0, 0.0), (0.0, 0.0, 30.0))
-        self.game.mem.put(ACTORS[1] + tr.FLAT_TYRES, 0)
-        self.t.quota_own_stars = 0
+        self.t.quota_damage, self.t.quota_own_stars = {0: 20.0}, 0
         self.damage(1.0)
-        self.game.mem.put(ACTORS[1] + tr.FLAT_TYRES, 3)
-        self.damage(1.1)
-        self.damage(1.2)
-        self.assertEqual(self.t.quota_damage, {0: tr.AI_SPIKE_DAMAGE})      # once
+        self.damage(1.25)
+        self.assertEqual(self.t.quota_damage, {0: 20.0})                    # chased
         self.t.quota_own_stars = None                                       # he got away
         for step in range(40):
-            self.damage(1.3 + step * 0.25)
-        self.assertAlmostEqual(sum(self.t.quota_damage.values()), tr.AI_SPIKE_DAMAGE - 9.85 * tr.AI_REPAIR_RATE, places=1)
+            self.damage(1.5 + step * 0.25)
+        self.assertAlmostEqual(self.t.quota_damage[0], 20.0 - 10.0 * tr.AI_REPAIR_RATE, places=1)
+
+    def test_human_racer_drives_on_with_flat_tyres(self):
+        """The game would hold his brake 600 ticks after the tyres burst."""
+        self.t.quota_speeder_humans = self.t.quota_speeder_slots = frozenset({1})
+        self.t.sync = None
+        clock, state = BASE + tr.RACE_CLOCK, ACTORS[1] + tr.FLAT_TYRES
+        self.game.mem.put(state, 3, 1000)
+        with mock.patch.object(type(self.t), "_local_lan_slot", lambda *a: 1), \
+                mock.patch.object(type(self.t), "_suspect_entries", lambda *a: ()), \
+                mock.patch.object(type(self.t), "_controller_of", lambda *a: (0, None)):
+            for number in range(50):                        # 12.5 seconds, 60 ticks each
+                now = 1000 + number * 15
+                self.game.mem.put(clock, now)
+                self.t._quota_tyre_tick(None, BASE, STATE, WORLD, 50.0 + number / 4)
+                flat, burst = self.game.mem.read_words(None, state, 2)
+                self.assertEqual(flat, 3)
+                self.assertLess(now + 15 - burst, 600)
+            self.assertEqual(burst, now - tr.TYRE_FLAT_TICKS)
+
+    def test_copies_get_the_tyres_their_owner_says(self):
+        put, tyres = self.game.mem.put, lambda slot: self.game.mem.read_words(None, ACTORS[slot] + tr.FLAT_TYRES, 2)
+        put(BASE + tr.RACE_CLOCK, 700)
+        self.t.quota_speeder_slots = self.t.quota_speeder_humans = frozenset({0, 1})
+        self.t.quota_local_racer = 0
+        put(ACTORS[0] + tr.FLAT_TYRES, 5, 100)
+        put(ACTORS[1] + tr.FLAT_TYRES, 0, 0xFFFFFFFF)
+        told = [None]
+        self.t.sync = mock.Mock(tyres=lambda now: told[0], hosting=True)
+        with mock.patch.object(type(self.t), "_queue_tire_sound", lambda *a: popped.append(a[-1])):
+            popped = []
+            copy = lambda now: self.t._quota_copy_tyres(None, BASE, WORLD, now)
+            copy(1.0)
+            self.assertEqual((self.t.sync.own_tyres, tyres(1)), (5, (0, 0xFFFFFFFF)))    # the other PC is silent
+            told[0] = 0b1100 << 4
+            copy(1.1)
+            copy(1.2)
+            self.assertEqual((tyres(1), popped), ((0b1100, 700), [0b1100]))
+            told[0] = 0
+            copy(1.3)
+            self.assertEqual(tyres(1)[0], 0b1100)                   # it may only have burst here first
+            copy(1.4 + tr.COPY_TYRE_SECONDS)
+            self.assertEqual(tyres(1), (0, 0xFFFFFFFF))
+            self.assertEqual(tyres(0), (5, 100))                    # his own are never touched
+        self.t.sync = None
 
     def test_hidden_backup_car_on_the_grid_does_no_damage(self):
         self.t.quota_all_police, self.t.quota_police_slots = frozenset({0}), frozenset()
