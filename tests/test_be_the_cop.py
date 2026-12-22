@@ -823,6 +823,61 @@ class QuotaTick(unittest.TestCase):
             self.t._quota_catch_up(None, BASE, STATE, WORLD, 0, 103.0)
             self.assertAlmostEqual(self.game.mem.read_floats(BODIES[0] + 0x2A8, 1)[0], -400.0, places=3)
 
+    def test_hits_slow_an_ai_racer_and_arrest_it_at_full_damage(self):
+        self.end_setup()
+        controller, entry, chief, tuning = 0x1D00_0000, 0x1D10_0000, 0x1D20_0000, 0x1D30_0000
+        put = self.game.mem.put
+        self.t.sync = None
+        self.t.quota_speeder_humans = frozenset()
+        self.t.quota_all_police = frozenset({0})
+        put(STATE + tr.AI_TUNING, tuning)
+        put(tuning + tr.BUST_SPEED, 0, 0)
+        put(ACTORS[1] + tr.ACTOR_CONTROLLER, controller)
+        put(ACTORS[1] + tr.FLAT_TYRES, 0)
+        put(entry, *([0] * (tr.SUSPECT_ENTRY // 4)))
+        put(entry + 0x1C, chief)
+        put(entry + 0x2C, controller)
+        put(entry + tr.SUSPECT_STATE, 2)
+        put(chief + 0x170, ACTORS[0])
+        shares, logs, now = [], [], [10.0]
+        with mock.patch.object(type(self.t), "_suspect_entries", lambda *a: (entry,)), \
+                mock.patch.object(type(self.t), "_set_ai_speed_shares",
+                                  lambda s, h, b, wanted: shares.append(dict(wanted)) or "set"), \
+                mock.patch.object(type(self.t), "_quota_log", lambda s, payload: logs.append(payload)):
+            def step(speed, cop=3.0, dt=1 / 60):
+                now[0] += dt
+                self.game.place(1, (0.0, 0.0, 0.0), (speed, 0.0, 0.0))
+                self.game.place(0, (cop, 0.0, 0.0), (speed, 0.0, 0.0))
+                return self.t._quota_ai_damage_action(None, BASE, STATE, WORLD, now[0])
+            damage = lambda: sum(self.t.ai_damage[1]["by"].values())
+            step(40.0)
+            self.assertEqual(self.game.mem.read_floats(tuning + tr.BUST_SPEED, 2)[1], tr.QUOTA_BUST_TIME)
+            step(39.8)                                  # braking beside a cop: no hit
+            step(30.0, cop=50.0)                        # a wall, nobody near: no hit
+            step(30.0, dt=0.3)
+            self.assertEqual(damage(), 0.0)
+            step(22.0)                                  # rammed: 8 m/s in one step
+            step(22.0, dt=0.3)
+            self.assertAlmostEqual(damage(), ((8 - 35 / 60) * 3.6 - 4) * 0.75, places=3)
+            put(ACTORS[1] + tr.FLAT_TYRES, 1)           # spikes
+            step(22.0)
+            self.assertAlmostEqual(damage(), 37.025, places=3)
+            step(22.0)                                  # the same flat tyre counts once
+            self.assertAlmostEqual(damage(), 37.025, places=3)
+            self.assertEqual(shares[-1], {controller: 0.93})
+            action = None
+            for speed in (10.0, 40.0, 10.0, 40.0):
+                step(speed)
+                action = step(speed, dt=0.3) or action
+            self.assertEqual(shares[-1], {controller: 0.75})
+            self.assertEqual(action[:3], (tr.SUSPECT_RESULT, entry, (1,)))     # the game's own arrest
+            self.assertEqual(logs[-1]["probe"] if logs[-1]["probe"] != "lan_quota_ai_speed" else
+                             logs[-2]["probe"], "lan_quota_ai_damage_bust")
+            put(entry + tr.SUSPECT_STATE, 0)            # it got away: slowly repaired
+            before = damage()
+            step(40.0, dt=1.0)
+            self.assertAlmostEqual(damage(), before - tr.AI_REPAIR_RATE, places=3)
+
     def test_f6_in_a_pursuit_jumps_ahead_of_the_chased_racer(self):
         nodes = [(10.0 * i, 0.0, 0.0) for i in range(-80, 80)]
         self.game.place(0, (-400.0, 0.0, 0.0), (0.0, 0.0, 0.0))

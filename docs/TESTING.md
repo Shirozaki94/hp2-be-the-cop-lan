@@ -102,6 +102,7 @@ The log should contain `lan_race_type_menu` when the list is built and `race_fac
 - Police catch-up: fall behind the racers and press F6: you land about 300 m ahead of the leading racer, in a pursuit about 150 m ahead of the chased one. Again within 10 s: refused (`lan_quota_catch_up` status `wait`).
 
 - Own units: while both AI cops chase, call backup, helicopter and roadblock in your pursuit: all come, the helicopter only when no other cop has it (at most 45 s each). The AI cops use other unit numbers on the radio than you. `lan_quota_ai_call` lists their own calls (`channel` 1 and 2, yours is 0).
+- Damage: ram an AI racer in a pursuit. Each `lan_quota_ai_damage` has the jolt, the amount and the total; from 25, 50 and 75 % on it gets slower (`lan_quota_ai_speed`), at 100 % it is arrested. Driving close past it without touching adds nothing.
 - Stars: backup 1, helicopter 2, roadblock or spikes 2; all three in one pursuit light five.
 - Lost suspect: more than 250 m away for 5 s ends the pursuit, also when no roadblock was called.
 - Whole-map ground: the log has `whole_map_ground` with status `loaded` for every track load. Fall far behind and press F6: after at most a short pause the car stands on the road with the map drawn around it, and `lan_quota_catch_up` status `moved` gives the `compartment`.

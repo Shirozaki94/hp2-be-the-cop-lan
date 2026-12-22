@@ -395,6 +395,29 @@ QUOTA_HIT_FLOOR = 8.0
 QUOTA_PIN_SPEED = 8.0          # m/s, about 29 km/h
 QUOTA_PIN_RATE = 25.0
 COP_ARREST_MAX_GAP = 15
+# Damage of the AI racers, kept by the PC that owns them. A hit is the jolt itself: how much the racer's
+# horizontal speed changes beyond what driving can do (AI_HIT_GRIP) with a police car within
+# QUOTA_CONTACT_END; so a close pass costs nothing and being pushed into a wall counts.
+AI_HIT_GRIP = 35.0             # m/s2
+AI_HIT_WINDOW = 0.25           # seconds without a jolt that end a hit
+AI_HIT_FLOOR = 4.0             # km/h of jolt that do nothing
+AI_HIT_RATE = 0.75             # % per km/h of jolt above it
+AI_HIT_MOST = 20.0             # % of one hit
+AI_HIT_BY_AI = 0.5             # hits of AI cops and backup cars count half
+AI_SPIKE_DAMAGE = 20.0         # first flat tyre, and at least this for hitting a roadblock car
+AI_REPAIR_RATE = 1.0           # % a second while nobody chases the racer
+AI_DAMAGE_SPEED = ((75.0, 0.75), (50.0, 0.85), (25.0, 0.93))   # from this damage on: share of its speed
+FLAT_TYRES = 0x1F10            # actor: one bit per flat tyre (VA 0x429050)
+# The speed share: every AI car's driving routine (vtable +0x84, VA 0x4A50E0) gets the speed it should
+# drive; at VA 0x4A5140 the mod multiplies it for the controllers (esi) in its table.
+AI_DRIVE = 0x0A5140
+AI_DRIVE_CODE = bytes.fromhex("d945088b5508")
+AI_DRIVE_NEXT = 0x0A5146
+# The game's own arrest (racetune.ini: under 10 mph within 15 m for 3 s) is a little easier.
+AI_TUNING = 0x4C               # game state: AI tunables
+BUST_SPEED, BUST_TIME = 0x14A4C, 0x14A50
+QUOTA_BUST_SPEED = 18.6        # mph, 30 km/h
+QUOTA_BUST_TIME = 2.0
 COP_NOTICE_SECONDS = 4.0
 POLICE_ROSTER_SPAWN = 0x0C8DFD
 POLICE_PATROL_REGISTERED = 0x0ABACD
@@ -1035,6 +1058,19 @@ def quota_stars(mark, left) -> int:
     return sum(stars for stars, before, now in zip(SUPPORT_STARS, mark, left) if now < before)
 
 
+def ai_speed_share(damage: float) -> float:
+    return next((share for least, share in AI_DAMAGE_SPEED if damage >= least), 1.0)
+
+
+def ai_drive_code(cave: int, base: int, table: int) -> bytes:
+    """Scale the wanted speed [ebp+8] of a controller (esi) in the table: +0 count, +0x10 (controller, share)."""
+    code = (b"\x8b\x0d" + pack("<I", table) + b"\xb8" + pack("<I", table + 0x10)   # mov ecx, [count]; mov eax, entries
+            + bytes.fromhex("49" "7812" "3930" "7405" "83c008" "ebf4")   # dec ecx; js end; cmp [eax], esi; je found; next
+            + bytes.fromhex("d94508" "d84804" "d95d08")                  # found: [ebp+8] *= [eax+4]
+            + AI_DRIVE_CODE)
+    return code + b"\xe9" + pack("<i", base + AI_DRIVE_NEXT - (cave + len(code) + 5))
+
+
 def cop_units_code(cave: int, base: int, data: int) -> tuple[bytes, dict]:
     """The per-cop code (see COP_BACKUP) at cave and the jumps into it, {RVA: bytes}.
 
@@ -1135,12 +1171,16 @@ class RaceSetupTrace:
         self.race_type_injecting = False
         self.ground_page = 0
         self.cop_units_page = 0
+        self.ai_drive_page = 0
         self.cop_units = {}
         self.quota_ai_calls = {}
         self.quota_ai_used = {}
         self.quota_backup_checks = []
         self.quota_helicopters = None
         self.quota_helicopter_held = {}
+        self.ai_damage = {}
+        self.ai_speed_shares = {}
+        self.bust_rule_set = False
         self.ground_track = 0
         self.ground_parts = []
         self.ground_data = 0
@@ -3568,6 +3608,9 @@ class RaceSetupTrace:
         self.quota_backup_checks = []
         self.quota_helicopters = None
         self.quota_helicopter_held = {}
+        self.ai_damage = {}
+        self.ai_speed_shares = {}
+        self.bust_rule_set = False
         self.quota_config = config
         self.quota_grid_config = config
         self.quota_grid_pass = 0
@@ -4326,6 +4369,7 @@ class RaceSetupTrace:
                or self._quota_show_action(handle, base) or self._quota_siren_action(handle, base, world)
                or self._quota_patrol_place_action(handle, base, world)
                or self._quota_hunt_action(handle, base, world)
+               or self._quota_ai_damage_action(handle, base, state, world, now)
                or self._quota_helicopter_action(handle, base)
                or self._quota_ai_call_action(handle, base, world))
         if end:
@@ -4491,6 +4535,153 @@ class RaceSetupTrace:
         _write_data(handle, body + BODY_VELOCITY, bytes(24))   # linear and angular, as the car reset
         self._quota_log({"probe": "lan_quota_catch_up", "status": "moved", "leader": leader,
                          "compartment": compartment, "position": [round(v, 1) for v in pose[:3]]})
+
+    def _set_ai_speed_shares(self, handle, base: int, shares: dict) -> str:
+        """Controllers that drive slower than the game wants: {controller: share of the speed}."""
+        if not self.ai_drive_page:
+            code = C.create_string_buffer(len(AI_DRIVE_CODE))
+            if (not read_process(handle, base + AI_DRIVE, code, len(AI_DRIVE_CODE), None)
+                    or code.raw != AI_DRIVE_CODE):
+                return "code differs"
+            page = virtual_alloc(handle, None, 0x1000, 0x3000, 0x40)
+            if not page:
+                return "no memory"
+            cave = page + 0x800
+            code = ai_drive_code(cave, base, page)
+            _write_data(handle, cave, code)
+            flush_instruction_cache(handle, cave, len(code))
+            _write_data(handle, base + AI_DRIVE,
+                        b"\xe9" + pack("<i", cave - (base + AI_DRIVE + 5)) + b"\x90")
+            flush_instruction_cache(handle, base + AI_DRIVE, len(AI_DRIVE_CODE))
+            self.ai_drive_page = page
+        _write_data(handle, self.ai_drive_page, bytes(4))
+        for index, (controller, share) in enumerate(sorted(shares.items())):
+            _write_data(handle, self.ai_drive_page + 0x10 + 8 * index, pack("<If", controller, share))
+        _write_data(handle, self.ai_drive_page, pack("<I", len(shares)))
+        return "set"
+
+    def _police_beside(self, handle, base: int, world: int, point) -> tuple | None:
+        """(slot, is a roadblock car, distance) of the nearest police car in use within QUOTA_CONTACT_END."""
+        reserves = set()
+        counts, = read_words(handle, base + POLICE_MANAGER_OBJECT + 0x50, 1) or (0,)
+        for index in range(min(counts >> 16, 4)):
+            reserves.update(read_words(handle, base + POLICE_MANAGER_OBJECT + 0x20 + 4 * index, 1) or ())
+        found = []
+        for slot in self.quota_all_police:
+            _, body = self._human_actor(handle, world, slot)
+            place = self._body_point(handle, body)
+            if place is None:
+                continue
+            distance = sum((a - b) ** 2 for a, b in zip(place, point)) ** 0.5
+            if distance > QUOTA_CONTACT_END:
+                continue
+            blocking = False
+            if slot not in self.quota_police_slots and slot not in self.quota_ai_police:
+                # An uncalled backup or reserve car stands hidden on the grid: not a contact.
+                controller, _ = self._controller_of(handle, world, slot)
+                if not controller or not (self._pursuit_of(handle, controller)
+                                          or (read_words(handle, controller + 0x23C, 1) or (0,))[0]):
+                    continue
+                blocking = controller in reserves
+            found.append((distance, slot, blocking))
+        if not found:
+            return None
+        distance, slot, blocking = min(found)
+        return slot, blocking, distance
+
+    def _quota_ai_damage_action(self, handle, base: int, state: int, world: int, now: float):
+        """Hits, spikes and roadblocks damage an AI racer: it gets slower, and at 100 % it is arrested."""
+        if not world or (self.sync is not None and not self.sync.hosting):
+            return None
+        if not self.bust_rule_set:
+            tuning, = read_words(handle, state + AI_TUNING, 1) or (0,)
+            if tuning and read_words(handle, tuning + BUST_SPEED, 2) is not None:
+                _write_data(handle, tuning + BUST_SPEED, pack("<2f", QUOTA_BUST_SPEED, QUOTA_BUST_TIME))
+                self.bust_rule_set = True
+        pursuits = {}
+        for entry in self._suspect_entries(base):
+            words = read_words(handle, entry, SUSPECT_ENTRY // 4)
+            if words and words[0x2C // 4] and words[SUSPECT_STATE // 4] in (1, 2, 3):
+                pursuits[words[0x2C // 4]] = entry, words[SUSPECT_STATE // 4], words[0x1C // 4]
+        shares, arrest = {}, None
+        for slot in sorted(self.quota_speeder_slots - self.quota_speeder_humans):
+            if slot in self.quota_busted or slot in self.quota_finished:
+                self.ai_damage.pop(slot, None)
+                continue
+            actor, body = self._human_actor(handle, world, slot)
+            motion = self._body_motion(handle, body)
+            controller, = (read_words(handle, actor + ACTOR_CONTROLLER, 1) if actor else None) or (0,)
+            if motion is None or not controller:
+                continue
+            point, velocity = motion
+            car = self.ai_damage.setdefault(slot, {"by": {}, "velocity": velocity, "point": point, "at": now,
+                                                   "hit": None, "flat": True, "arrest": 0.0})
+            dt = max(now - car["at"], 1 / 60)
+            jolt = sqrt((velocity[0] - car["velocity"][0]) ** 2 + (velocity[2] - car["velocity"][2]) ** 2)
+            moved = sum((a - b) ** 2 for a, b in zip(point, car["point"])) ** 0.5
+            car.update(velocity=velocity, point=point, at=now)
+            entry, chase_state, leader = pursuits.get(controller, (0, 0, 0))
+            excess = (jolt - AI_HIT_GRIP * dt) * 3.6
+            if excess > 0 and moved < 30.0 + 100.0 * dt:      # not a reset or a jump across the map
+                beside = self._police_beside(handle, base, world, point)
+                if beside:
+                    hit = car["hit"] or {"jolt": 0.0, "by": beside[0], "blocking": False}
+                    hit.update(jolt=hit["jolt"] + excess, at=now, blocking=hit["blocking"] or beside[1])
+                    car["hit"] = hit
+            hit = car["hit"]
+            if hit and now - hit["at"] >= AI_HIT_WINDOW:
+                car["hit"] = None
+                amount = min(AI_HIT_MOST, max(0.0, hit["jolt"] - AI_HIT_FLOOR) * AI_HIT_RATE)
+                if amount and hit["blocking"]:
+                    amount = AI_SPIKE_DAMAGE
+                elif hit["by"] not in self.quota_police_slots:
+                    amount *= AI_HIT_BY_AI
+                if amount:
+                    self._ai_damage(slot, car, hit["by"], amount, "roadblock" if hit["blocking"] else "hit",
+                                    round(hit["jolt"], 1))
+            tyres, = read_words(handle, actor + FLAT_TYRES, 1) or (0,)
+            flat = bool(tyres & 0x0F)
+            if flat and not car["flat"] and entry:
+                chaser, = (read_words(handle, leader + 0x170, 1) if leader else None) or (0,)
+                _, by = (read_words(handle, chaser + 0x6E8, 2) if chaser else None) or (0, UNKNOWN_PLAYER)
+                self._ai_damage(slot, car, by, AI_SPIKE_DAMAGE, "spikes", None)
+            car["flat"] = flat
+            total = sum(car["by"].values())
+            if total and not entry and not car["hit"]:
+                keep = max(0.0, total - AI_REPAIR_RATE * min(dt, 1.0)) / total
+                car["by"] = {cop: part * keep for cop, part in car["by"].items()} if keep else {}
+                total *= keep
+            share = ai_speed_share(total)
+            if share < 1.0:
+                shares[controller] = share
+            if total >= 100.0 and arrest is None and now >= car["arrest"]:
+                top = max(car["by"], key=car["by"].get)
+                if entry and chase_state == 2:
+                    car["arrest"] = now + 5.0
+                    self._quota_log({"probe": "lan_quota_ai_damage_bust", "suspect_slot": slot, "most_by": top,
+                                     "damage": {str(k): round(v, 1) for k, v in car["by"].items()}})
+                    arrest = SUSPECT_RESULT, entry, (1,), None, ("quota_damage_arrest", slot, entry, None)
+                elif not entry and self.sync is not None and top in self.quota_police_slots \
+                        and top != self.quota_local_police:
+                    # The other driver's pursuit runs in his own game: bust the racer here and tell him.
+                    car["arrest"] = now + 5.0
+                    self.quota_busted.add(slot)
+                    self.quota_eliminate.append((top, slot))
+                    target = quota_target(top, slot)
+                    self.quota_applied.add((QUOTA_BUST, target))
+                    event = self.sync.report_cop_event(QUOTA_BUST, target, now)
+                    if event is not None:
+                        self._display_sync_event(event, now)
+        if shares != self.ai_speed_shares:
+            status = self._set_ai_speed_shares(handle, base, shares)
+            self.ai_speed_shares = shares
+            self._quota_log({"probe": "lan_quota_ai_speed", "status": status, "shares": sorted(shares.values())})
+        return arrest
+
+    def _ai_damage(self, slot: int, car: dict, by: int, amount: float, kind: str, jolt) -> None:
+        car["by"][by] = car["by"].get(by, 0.0) + amount
+        self._quota_log({"probe": "lan_quota_ai_damage", "suspect_slot": slot, "by": by, "kind": kind, "jolt": jolt,
+                         "amount": round(amount, 1), "damage": round(sum(car["by"].values()), 1)})
 
     def _quota_damage_tick(self, handle, base: int, state: int, world: int, local: int, now: float) -> None:
         """Damage from police contact on this PC's human racer; a bust at 100 %."""
@@ -5620,6 +5811,9 @@ class RaceSetupTrace:
             self.quota_race = False
             if self.cop_units_page:
                 _write_data(handle, self.cop_units_page, bytes(20))   # other races: the game's own rules
+            if self.ai_drive_page:
+                _write_data(handle, self.ai_drive_page, bytes(4))
+            self.ai_damage, self.ai_speed_shares = {}, {}
             self.quota_police_slots = self.quota_speeder_humans = frozenset()
             self.quota_bust_queue.clear()
             self.quota_applied.clear()
