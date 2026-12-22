@@ -6,7 +6,7 @@ from ctypes import wintypes as W
 from datetime import datetime
 import json
 from pathlib import Path
-from struct import unpack
+from struct import unpack, unpack_from
 import subprocess
 
 
@@ -74,9 +74,55 @@ def require(result):
     return result
 
 
+class PageCache:
+    """The game's memory during one stop. Its threads stand still then, so a page has to be read only once."""
+
+    def __init__(self):
+        self.on = False
+        self.pages = {}
+        self.reads = 0
+
+    def start(self) -> None:
+        self.pages.clear()
+        self.on = True
+
+    def stop(self) -> None:
+        self.on = False
+        self.pages.clear()
+
+    def page(self, process_handle: int, start: int):
+        """The page as a bytearray, None where it cannot be read whole."""
+        if start not in self.pages:
+            self.reads += 1
+            data = C.create_string_buffer(PAGE)
+            self.pages[start] = bytearray(data.raw) if read_process(process_handle, start, data, PAGE, None) else None
+        return self.pages[start]
+
+    def wrote(self, address: int, data: bytes) -> None:
+        """Keep the pages true after a write of the mod's own."""
+        start = address & -PAGE
+        if address + len(data) <= start + PAGE:
+            page = self.pages.get(start)
+            if page is not None:
+                page[address - start:address - start + len(data)] = data
+        else:
+            for start in range(start, address + len(data), PAGE):
+                self.pages.pop(start, None)
+
+
+PAGE = 0x1000
+memory = PageCache()
+
+
 def read_words(process_handle: int, address: int, count: int) -> tuple[int, ...] | None:
     if not address:
         return None
+    if memory.on:
+        start = address & -PAGE
+        if address + 4 * count <= start + PAGE:
+            page = memory.page(process_handle, start)
+            if page is not None:
+                return unpack_from(f"<{count}I", page, address - start)
     data = C.create_string_buffer(4 * count)
     if not read_process(process_handle, address, data, len(data), None):
         return None

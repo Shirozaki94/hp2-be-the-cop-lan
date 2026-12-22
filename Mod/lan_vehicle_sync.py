@@ -771,6 +771,12 @@ class LanVehicleSync:
         tires = bytes(masks[i] | masks[i + 1] << 4 for i in range(0, VEHICLE_SLOT_COUNT, 2))
         return STREAM_ID.pack(self.stream) + CLOCK.pack(captured) + tires + actor_payload
 
+    def send_events(self, now: float) -> None:
+        """Send what happened at once, between two ticks (host)."""
+        if self.hosting:
+            self.event_sent.clear()
+            self._send_race_events(now)
+
     def _send_race_events(self, now):
         for address, (nonce, _, acknowledged) in self.peers.items():
             previous = self.event_sent.get(address)

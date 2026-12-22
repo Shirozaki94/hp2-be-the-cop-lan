@@ -43,6 +43,8 @@ if not hasattr(ctypes, "WinDLL"):
 
 import lan_vehicle_sync as lvs  # noqa: E402
 import trace_hp2_race_setup as tr  # noqa: E402
+import capture_hp2_crash as crash  # noqa: E402
+import log_transfer  # noqa: E402
 
 KEY = bytes(range(32))
 BASE = 0x400000
@@ -802,6 +804,75 @@ class NativeBeTheCopRoster(unittest.TestCase):
             self.assertIn("skipped", t._setup_lan_quota(None, BASE, self.CONFIG)["status"])
         self.assertEqual(self.row(g, 0)[2], 0)
 
+
+
+class PageCache(unittest.TestCase):
+    def test_a_page_is_read_once_a_stop_and_follows_the_mods_writes(self):
+        game, reads = bytearray(0x3000), []
+        game[0x1100:0x1108] = pack("<2I", 7, 8)
+
+        def read_process(handle, address, buffer, size, _):
+            reads.append((address, size))
+            if not 0x10000 <= address <= 0x13000 - size:
+                return 0
+            ctypes.memmove(buffer, bytes(game[address - 0x10000:address - 0x10000 + size]), size)
+            return 1
+        with mock.patch.object(crash, "read_process", read_process):
+            crash.memory.start()
+            try:
+                self.assertEqual(crash.read_words(1, 0x11100, 2), (7, 8))
+                self.assertEqual(crash.read_words(1, 0x11104, 1), (8,))
+                self.assertEqual(reads, [(0x11000, 0x1000)])
+                crash.memory.wrote(0x11104, pack("<I", 9))
+                self.assertEqual(crash.read_words(1, 0x11100, 2), (7, 9))
+                self.assertEqual(crash.read_words(1, 0x11FFE, 1), (0,))      # over two pages: straight
+                game[0x1FFE:0x2002] = b"abcd"
+                crash.memory.wrote(0x11FFE, b"abcd")                         # a write over two pages: read again
+                self.assertEqual(crash.read_words(1, 0x12000, 1), (unpack("<I", b"cd\0\0")[0],))
+                self.assertIsNone(crash.read_words(1, 0x50000, 1))
+                self.assertIsNone(crash.read_words(1, 0, 1))
+            finally:
+                crash.memory.stop()
+            game[0x1100] = 1
+            self.assertEqual(crash.read_words(1, 0x11100, 1), (1,))          # the game ran on
+
+
+class LogTransfer(unittest.TestCase):
+    def test_logs_reach_the_other_pc(self):
+        from threading import Thread
+        quiet = mock.patch("builtins.print", lambda *a, **k: None)
+        with tempfile.TemporaryDirectory() as one, tempfile.TemporaryDirectory() as two, quiet:
+            laptop, pc, port = Path(one), Path(two), free_port()
+            (laptop / "logs").mkdir()
+            name = "lan-five-four-20261222-192207-558750.jsonl"
+            (laptop / "logs" / name).write_text('{"a": 1}\n' * 1000)
+            (laptop / "logs" / "HP2 LAN Sync.ini").write_text("key")
+            sent = []
+            first = Thread(target=lambda: sent.append(log_transfer.upload(laptop, ("127.0.0.1", KEY), port, 20)))
+            first.start()                                          # the laptop may start first
+            sleep(0.3)
+            self.assertEqual(log_transfer.download(pc, ("127.0.0.1", KEY), port, 20), 0)
+            first.join()
+            self.assertEqual(sent, [0])
+            self.assertEqual([p.name for p in (pc / "logs" / "laptop").iterdir()], [name])
+            self.assertEqual((pc / "logs" / "laptop" / name).read_text(), '{"a": 1}\n' * 1000)
+            port = free_port()
+            wrong = Thread(target=lambda: sent.append(log_transfer.upload(laptop, ("127.0.0.1", bytes(32)), port, 5)))
+            wrong.start()
+            self.assertEqual(log_transfer.download(pc, ("127.0.0.1", KEY), port, 3), 1)
+            wrong.join()
+            self.assertEqual(sent, [0, 1])
+
+    def test_only_logs_are_unpacked(self):
+        from io import BytesIO
+        from zipfile import ZipFile
+        with tempfile.TemporaryDirectory() as folder:
+            for name in ("../lan-five-four-20261222-1922.jsonl", "start.bat", "/tmp/x"):
+                blob = BytesIO()
+                with ZipFile(blob, "w") as archive:
+                    archive.writestr(name, "x")
+                with self.assertRaises(ValueError):
+                    log_transfer.unpack_logs(blob.getvalue(), Path(folder) / "in")
 
 
 class QuotaTick(unittest.TestCase):
@@ -1734,6 +1805,72 @@ class QuotaTick(unittest.TestCase):
             routine, this, args = self.t._release_hazard(None, 26, {}, {26: (heli, body, visual, 1)}, set(), 0, 0)[:3]
             self.assertEqual((routine, this, args), (tr.HELICOPTER_ENABLE, heli, (0,)))
             self.t.remote_helicopters = {}
+
+    def test_breakpoints_of_every_frame_are_stepped_over(self):
+        client, tick = 0x1E60_0000, BASE + tr.LAN_CLIENT_TICK
+        self.t.armed = {tick: (b"\x0f", "lan_observer_tick")}
+        written = []
+        with mock.patch.object(tr, "_write_byte", lambda h, a, v: written.append((a, v))):
+            for state, eax in ((5, 5), (0xFFFE, 0xFFFFFFFE)):
+                self.game.mem.put(client + 0x17C, 0x1234 << 16 | state)
+                context = tr.Wow64Context()
+                context.ebx, context.eip = client, tick
+                self.t._step_over(None, BASE, tick, context)
+                self.assertEqual((context.eax, context.eip), (eax, BASE + tr.LAN_CLIENT_TICK_NEXT))
+            self.assertEqual(written, [])                          # it stays
+            context.eip = BASE + 0x1000                            # a call of the mod's own goes first
+            self.t._step_over(None, BASE, tick, context)
+            self.assertEqual(context.eip, BASE + 0x1000)
+            (call, after), = tr.VEHICLE_RENDER_CALLS.items()
+            self.t.armed[BASE + call] = (b"\x84", "replica_vehicle_render")
+            for ebx, zero_sign_parity in ((0xFF00, 0x44), (1, 0), (0x83, 0x80), (3, 0x04)):
+                context.ebx, context.eip, context.eflags = ebx, BASE + call, 0x202 | 0x8D5
+                self.t._step_over(None, BASE, BASE + call, context)
+                self.assertEqual((context.eip, context.eflags), (BASE + after, 0x202 | zero_sign_parity))
+            self.assertEqual(written, [(BASE + call, b"\x84")])    # nothing to place: taken out
+            self.assertNotIn(BASE + call, self.t.armed)
+            self.t.quota_race, sync, self.t.sync = False, self.t.sync, None
+            context.ebx, context.eip = client, tick
+            self.t._step_over(None, BASE, tick, context)
+            self.assertEqual(self.t.armed, {})
+            self.t.quota_race, self.t.sync = True, sync
+
+    def test_player_arrested_on_his_pc_is_out_on_the_police_pc(self):
+        self.end_setup()
+        self.t.quota_speeder_humans = frozenset({1})
+        self.t.quota_speeder_slots = frozenset({1, 10})
+        self.t.quota_local_police = 0
+        entry, suspect = 0x1E70_0000, 0x1E71_0000
+        put = self.game.mem.put
+        put(entry, *([0] * (tr.SUSPECT_ENTRY // 4)))
+        put(entry + 0x2C, suspect)
+        put(entry + tr.SUSPECT_STATE, 2)
+        put(suspect + 0x170, ACTORS[1])
+        event = (9, lvs.QUOTA_ARREST, lvs.quota_target(0, 1), 0)
+        with mock.patch.object(type(self.t), "_suspect_entries", lambda *a: (entry,)):
+            self.t._accept_quota_event(None, BASE, STATE, event, 200.0)
+            self.assertIn(1, self.t.quota_busted)                  # nobody starts on him again
+            finish = lambda now: self.t._quota_finish_action(None, BASE, now)
+            self.assertEqual(finish(200.0)[:3], (tr.SUSPECT_RESULT, entry, (1,)))   # the driver's own arrest
+            self.assertIsNone(finish(200.1))                       # once
+            put(entry + tr.SUSPECT_STATE, 3)
+            self.assertIsNone(finish(201.0))
+            put(entry + 0x2C, 0)                                   # the pursuit is over
+            self.assertIsNone(finish(202.0))
+            self.assertEqual(list(self.t.quota_eliminate), [(0, 1)])
+            self.assertEqual(self.t.quota_finish, {})
+            # The other kind of message for the same racer changes nothing any more.
+            self.t._accept_quota_event(None, BASE, STATE, (10, lvs.QUOTA_BUST, lvs.quota_target(0, 1), 0), 203.0)
+            self.assertFalse(self.t.quota_bust_queue)
+            # Arrested by another cop: this pursuit ends without an arrest.
+            self.t.quota_busted.clear()
+            self.t.quota_applied.clear()
+            put(entry + 0x2C, suspect)
+            put(entry + tr.SUSPECT_STATE, 2)
+            self.t._accept_quota_event(None, BASE, STATE, (11, lvs.QUOTA_ARREST, lvs.quota_target(3, 1), 0), 210.0)
+            action = finish(210.0)
+            self.assertEqual((action[2], action[4][0]), ((tr.SUSPECT_GOT_AWAY,), "quota_drop"))
+            self.t.quota_eliminate.clear()
 
     def test_frame_cost_is_logged(self):
         self.t.quota_race = True

@@ -165,3 +165,20 @@ Each player picks a role in the LAN Choose Car dialog (`pc\pc.dlg.client.choosec
 ## What the breakpoints cost
 
 `lan_frame_cost`, every ten seconds of a race: pictures a second, the middle, worst 1 % and longest time between two, how many took over 50 ms, the share of the time spent in the mod, stops a second and the six costliest probes as [stops a second, ms a second].
+
+On the first measured race the mod held the game for 10 ms of every 16.7 ms frame. What brought that down:
+
+- The game's threads stand still during a stop, so `PageCache` (capture_hp2_crash.py) reads each memory page once a stop instead of one call per value; the mod's own writes go into it too.
+- The breakpoints met in every frame (VA 0x4DBEBB, 0x4D021C) stay in place: `_step_over` does the instruction below them itself (`movsx eax, word [ebx+0x17C]`, `test bl, bl`). Before, each cost a second stop to set it again.
+- `_quota_slow_tick` runs twenty times a second; only damage, arrests and keys are looked at in every frame.
+- A radio line sends its event alone, not a whole extra tick.
+
+`lan_frame_cost` also gives `mod_in_longest` (what the mod did in the longest frame), `tick_parts` (ms a second for each part of the tick) and `pages_per_frame`.
+
+## A player arrested on his own PC
+
+A human racer is busted by damage on his own PC, which tells the others (`QUOTA_ARREST`). They take him out as well: nobody starts on him again, a pursuit of the credited driver ends with the usual arrest (VA 0x4A8C20, result 1), any other pursuit of him ends silently (`quota_drop`), then the race records him as busted. Log: `lan_quota_finished_elsewhere`. Before, only his own PC acted on it, and the police driver went on chasing the parked car.
+
+## Logs of the second PC
+
+`upload-log.bat` on the laptop sends the logs of the last two weeks (at most 40) to `download-log.bat` on the host, over TCP port 47852, into `logs\laptop`. Both sides prove that they have the key of `HP2 LAN Sync.ini` (HMAC over fresh numbers); only files named like a log are accepted (Mod/log_transfer.py).

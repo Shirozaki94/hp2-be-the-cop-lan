@@ -16,7 +16,7 @@ from zlib import crc32
 
 from capture_hp2_crash import (
     BREAKPOINTS, CREATE_PROCESS, EXCEPTION, EXIT_PROCESS, Wow64Context, _api, capture,
-    close, get_context, open_thread, read_process, read_words, require,
+    close, get_context, memory, open_thread, read_process, read_words, require,
 )
 from lan_vehicle_sync import (
     BACKUP, BUSTED, EVENT_LABELS, HELICOPTER, POLICE, PURSUIT, RACER, ROADBLOCK,
@@ -86,7 +86,7 @@ PLAYER_POLICE_CARS = frozenset(car for cars in POLICE_BY_CLASS.values() for car 
 COP_SLOT = 0
 SUSPECT_SLOT = 1
 COP_SIGNATURE = b"be-the-cop-controls-v1"
-QUOTA_SIGNATURE = b"be-the-cop-race-v3"
+QUOTA_SIGNATURE = b"be-the-cop-race-v4"
 # LAN host "Race Type" toggle (server config dialog, VA 0x484141-0x4842A5). The stock code adds
 # only text 0x13 "Single Race" (value 0) and text 0x16 "Lap Knockout" (value 1). Accept copies the
 # value to the launch config as the race kind (VA 0x484B43). The LAN race factory (VA 0x5026B0)
@@ -300,6 +300,8 @@ CUFFO_CODE = {0x053A55: bytes.fromhex("8bc833f63bce"), 0x053B0C: bytes.fromhex("
 CUFFO_NATIVE, CUFFO_READ, CUFFO_METER, CUFFO_STARS_NEXT = 0x053A5B, 0x053A8C, 0x053AB0, 0x053B12
 CUFFO_FULL = 100
 FRAME_COST_SECONDS = 10.0
+QUOTA_SLOW_SECONDS = 0.045     # most of the Be the Cop rules need no more than twenty looks a second
+QUOTA_FINISH_SECONDS = 6.0     # a pursuit of a racer arrested on another PC ends within this
 SUPPORT_TYPES = (3, 7, 8)
 SUPPORT_STARS = (1, 2, 2)      # backup, helicopter, roadblock or spikes: once each per pursuit
 SUPPORT_USED = 0x37C           # race record: calls made, per support type
@@ -572,7 +574,6 @@ LAN_OBSERVER_CAMERA = 0x0DB9B0
 LAN_OBSERVER_MAX_TICKS = 240
 LAN_OBSERVER_PROBES = {
     LAN_CLIENT_TICK: (b"\x0f", "lan_observer_tick"),
-    LAN_CLIENT_TICK_NEXT: (b"\x83", "lan_observer_rearm"),
 }
 NETSTATS_INITIAL_LIST = 0x0ED6C3
 NETSTATS_REFRESH_LIST = 0x0EDAC3
@@ -654,10 +655,8 @@ for offset, (_, after) in PROJECTILE_AUDIO_PROBES.items():
     VEHICLE_PROBES[offset] = (b"\xe8", "native_projectile_effect")
     VEHICLE_PROBES[after] = (b"\x83", "native_projectile_rearm")
 PROJECTILE_REARM = {after: offset for offset, (_, after) in PROJECTILE_AUDIO_PROBES.items()}
-VEHICLE_RENDER_REARMS = {after: call for call, after in VEHICLE_RENDER_CALLS.items()}
-for call, after in VEHICLE_RENDER_CALLS.items():
+for call in VEHICLE_RENDER_CALLS:
     VEHICLE_PROBES[call] = (b"\x84", "replica_vehicle_render")
-    VEHICLE_PROBES[after] = (b"\x74", "replica_vehicle_render_next")
 POLICE_SELECTOR_REARMS = {end: entry for entry, (end, _, _) in POLICE_POOL_SELECTORS.items()}
 for entry, (end, opcode, _) in POLICE_POOL_SELECTORS.items():
     VEHICLE_PROBES[entry] = (opcode, "police_replica_pool")
@@ -711,12 +710,14 @@ get_key_state.restype = C.c_short
 def _write_byte(handle, address: int, value: bytes) -> None:
     raw = C.create_string_buffer(value)
     require(write_process(handle, address, raw, 1, None))
+    memory.wrote(address, value[:1])
     require(flush_instruction_cache(handle, address, 1))
 
 
 def _write_data(handle, address: int, data: bytes) -> None:
     raw = C.create_string_buffer(data)
     require(write_process(handle, address, raw, len(data), None))
+    memory.wrote(address, data)
 
 
 def _native_bot_row(car_selection: int, number: int, grid_index: int = 0) -> bytes:
@@ -1331,6 +1332,10 @@ class RaceSetupTrace:
         self.quota_chases, self.quota_own_stars = {}, None
         self.frame_costs, self.frame_costs_at, self.last_frame = {}, None, None
         self.frame_gaps = []
+        self.this_frame, self.longest_frame, self.tick_parts, self.frame_passed = {}, (0.0, {}), {}, False
+        self.checked_probes = set()
+        self.quota_slow_at = float("-inf")
+        self.quota_finish = {}
         self.quota_support_mark = None
         self.quota_stars = 0
         self.quota_support_seen = None
@@ -2195,13 +2200,10 @@ class RaceSetupTrace:
                 table, count = self._roadblock_table(handle, base)
                 captured = self._capture_hazards(handle, base, table, count)
                 if self.paired_pursuit:
-                    used_kinds = set()
                     for slot, identity, body in captured:
-                        kind, _ = identity
-                        if (kind not in (SPIKE_OBJECT, HELICOPTER_OBJECT) or kind in used_kinds
+                        if (identity[0] not in (SPIKE_OBJECT, HELICOPTER_OBJECT)
                                 or slot in self.remote_spikes or slot in self.remote_helicopters):
                             continue
-                        used_kinds.add(kind)
                         sources.append((slot, identity, body))
                 else:
                     sources.extend(captured)
@@ -2240,7 +2242,7 @@ class RaceSetupTrace:
                     actors.append(row)
             if self.paired_pursuit:
                 hazards = tuple((slot, kind) for slot, kind, _, _ in actors
-                                if kind in (POLICE, ROADBLOCK_POLICE, HELICOPTER_OBJECT))
+                                if kind in (POLICE, ROADBLOCK_POLICE, SPIKE_OBJECT, HELICOPTER_OBJECT))
                 if hazards != self.last_hazard_capture:
                     self.last_hazard_capture = hazards
                     with self.report.open("a", encoding="utf-8") as file:
@@ -2276,9 +2278,11 @@ class RaceSetupTrace:
             self.foreign_patrols = {wrapper for slot, wrapper in wrappers.items()
                                     if slot in self.sync_actors and self.sync_actors[slot][0] == POLICE
                                     and slot not in self.local_patrol_slots}
+        clock = self._part("start", now)
         _, notices = self.sync.tick(now, capture_actors, validate_slot,
                                     guest_pursuit=self.paired_pursuit and playing,
                                     captured=world_time, settled=settled)
+        clock = self._part("network", clock)
         if not self.shared_police:
             notices = [event for event in notices if event[1] in (BUSTED, POLICE_RADIO, *COP_EVENTS, *QUOTA_EVENTS)]
         if previous_stream != self.sync.stream:
@@ -2355,7 +2359,7 @@ class RaceSetupTrace:
                 projectiles = dict(self._projectile_pool(handle, base))
                 if self.paired_pursuit:
                     incoming = tuple((slot, kind) for slot, kind, _, _ in frames
-                                     if kind in (POLICE, ROADBLOCK_POLICE, HELICOPTER_OBJECT))
+                                     if kind in (POLICE, ROADBLOCK_POLICE, SPIKE_OBJECT, HELICOPTER_OBJECT))
                     diagnosis = incoming, tuple((slot, data[3]) for slot, data in helicopters.items()) if incoming else ()
                     if diagnosis != self.last_hazard_replication:
                         self.last_hazard_replication = diagnosis
@@ -2502,6 +2506,7 @@ class RaceSetupTrace:
                     except OSError:
                         continue
                     applied += 1
+        clock = self._part("playback", clock)
         for event in notices:
             if event[1] in QUOTA_EVENTS:
                 self._accept_quota_event(handle, base, state, event, now)
@@ -2541,9 +2546,8 @@ class RaceSetupTrace:
             if now <= deadline:
                 self._apply_projectile_impulse(handle, base, world, target, delta)
         if self.vehicle_render_poses:
-            for call, after in VEHICLE_RENDER_CALLS.items():
-                if base + after not in self.armed:
-                    self._arm(handle, base, call)
+            for call in VEHICLE_RENDER_CALLS:
+                self._arm(handle, base, call)
         if self.paired_pursuit:
             replicas = tuple(sorted((*self.remote_patrols, *self.remote_spikes, *self.remote_helicopters)))
             if replicas != self.last_pursuit_replicas:
@@ -2593,8 +2597,10 @@ class RaceSetupTrace:
                                        "peer_count": len(self.sync.peers)}) + "\n")
         cop_action = (self._cop_tick(handle, base, state, world, phase, now)
                       if self.cop_controls and on_game_tick else None)
+        clock = self._part("events", clock)
         if cop_action is None and self.quota_race and on_game_tick and playing:
             cop_action = self._quota_tick(handle, base, state, world, now)
+            self._part("quota", clock)
         arrest = self._next_remote_arrest(handle, base, state) if playing and action is None else None
         return cop_action or action or arrest or seed_action
 
@@ -3086,7 +3092,7 @@ class RaceSetupTrace:
         if context.eax >= 0x80000000:
             return
         self.sync.note_timed(POLICE_RADIO, UNKNOWN_PLAYER, sample, start)
-        self._sync_tick(handle, base)
+        self.sync.send_events(now)              # at once; the rest waits for the next frame
         self._log_radio("scheduled" if planned and start > now else "sent", *sample)
 
     def _hold_radio_channel(self, handle, base: int, speech: int, release: float):
@@ -3330,6 +3336,40 @@ class RaceSetupTrace:
             return effect_context
         return context
 
+    def _step_over(self, handle, base: int, address: int, context: Wow64Context) -> None:
+        """Do the instruction under a breakpoint that is met in every frame here, and leave the breakpoint.
+
+        Putting the instruction back and stopping again behind it doubled the stops of every frame.
+        """
+        offset = address - base
+        if offset == LAN_CLIENT_TICK:
+            wanted = bool(self.sync is not None or self.observer_ticks or self.quota_patrol_slots or self.quota_race
+                          or self.hazard_call is not None or self.observer_call is not None)
+        else:
+            wanted = bool(self.vehicle_render_poses)
+        if not wanted and address in self.armed:
+            original, _ = self.armed.pop(address)
+            _write_byte(handle, address, original)
+        if context.eip != address:                      # a call of the mod's own comes first; it returns here
+            return
+        if offset == LAN_CLIENT_TICK:                   # movsx eax, word [ebx+0x17C]
+            state, = read_words(handle, context.ebx + 0x17C, 1) or (None,)
+            if state is None:
+                if wanted:
+                    original, _ = self.armed.pop(address)
+                    _write_byte(handle, address, original)
+                return
+            state &= 0xFFFF
+            context.eax = state | 0xFFFF0000 if state & 0x8000 else state
+            context.eip = base + LAN_CLIENT_TICK_NEXT
+            self.frame_passed = True
+        else:                                           # test bl, bl
+            value = context.ebx & 0xFF
+            flags = context.eflags & ~0x8D5             # carry, parity, adjust, zero, sign, overflow
+            flags |= (not value) << 6 | value & 0x80 | (not value.bit_count() & 1) << 2
+            context.eflags = flags
+            context.eip = base + VEHICLE_RENDER_CALLS[offset]
+
     def _lan_observer_context(self, handle, base: int, address: int, tid: int,
                               context: Wow64Context) -> Wow64Context:
         if address == base + LAN_CLIENT_TICK and self.hazard_call is not None:
@@ -3411,7 +3451,9 @@ class RaceSetupTrace:
                         self._quota_log({"probe": "lan_quota_bust_applied", "police_slot": police,
                                          "suspect_slot": slot, "suspect_before": before,
                                          "suspect_after": after})
-                        if (self.sync is None or self.sync.hosting) and after == "racing":
+                        state, = read_words(handle, base + GAME_STATE_POINTER, 1) or (0,)
+                        if after == "racing" and (self.sync is None or self.sync.hosting
+                                                  or slot == self._local_lan_slot(handle, state)):
                             # This PC owns the AI speeders: the LAN race's own busted routine takes the
                             # car out of the race (DNF, as in Lap Knockout) so it cannot reset and go on.
                             action = (LAN_PLAYER_BUSTED, native, (police & 0xFFFFFFFF, slot, 0), None,
@@ -3437,6 +3479,11 @@ class RaceSetupTrace:
                                          "entries": [[hex(v) for v in e] if e else None for e in entries],
                                          "flags": list(flags) if flags else None,
                                          "police_pursuit": hex(self._pursuit_of(handle, native))})
+                    elif kind == "quota_drop":
+                        # Without a word on the radio: he did not get away, somebody else arrested him.
+                        action = (PURSUIT_ESCAPED, base + POLICE_MANAGER_OBJECT, (native,), None,
+                                  ("quota_dropped", slot, native, None))
+                        return self._invoke_hazard(handle, base, address, tid, original, action)
                     elif kind == "quota_escape":
                         state_after, result = read_words(handle, native + SUSPECT_STATE, 2) or (None, None)
                         distance, voice = detail
@@ -3516,11 +3563,6 @@ class RaceSetupTrace:
                     file.write(json.dumps({"probe": "lan_observer_camera", "player_slot": slot,
                                            "camera_switched": context.eax == 1}) + "\n")
                 return original
-        if address == base + LAN_CLIENT_TICK_NEXT:
-            if self.sync is not None or self.observer_ticks or self.quota_patrol_slots or self.quota_race:
-                self._arm(handle, base, LAN_CLIENT_TICK)
-            return context
-
         if self.quota_patrol_slots and self.sync is not None and (not self.sync.hosting or self.paired_pursuit):
             self.quota_patrol_slots = set()  # the host owns the AI patrol; paired pursuit seeds its own
         if self.quota_race and self.sync is None:
@@ -3531,18 +3573,15 @@ class RaceSetupTrace:
             action = self._quota_tick(handle, base, state, world, monotonic()) if state else None
             if action is None and self.quota_patrol_slots:
                 action = self._quota_patrol_action(handle, base)
-            self._arm(handle, base, LAN_CLIENT_TICK_NEXT)
             if action and self.hazard_call is None and not self.observer_ticks:
                 return self._invoke_hazard(handle, base, address, tid, context, action)
         elif self.quota_patrol_slots:
             action = self._quota_patrol_action(handle, base)
-            self._arm(handle, base, LAN_CLIENT_TICK_NEXT)
             if action and self.hazard_call is None and not self.observer_ticks:
                 return self._invoke_hazard(handle, base, address, tid, context, action)
 
         if self.sync is not None:
             action = self._sync_tick(handle, base, on_game_tick=True)
-            self._arm(handle, base, LAN_CLIENT_TICK_NEXT)
             if action and not self.observer_ticks and self.hazard_call is None:
                 return self._invoke_hazard(handle, base, address, tid, context, action)
             if not self.observer_ticks and self.hazard_call is None:
@@ -3582,9 +3621,7 @@ class RaceSetupTrace:
             observer.ecx = client
             observer.eip = base + LAN_OBSERVER_CAMERA
             return observer
-        if self.observer_ticks:
-            self._arm(handle, base, LAN_CLIENT_TICK_NEXT)
-        else:
+        if not self.observer_ticks:
             with self.report.open("a", encoding="utf-8") as file:
                 file.write(json.dumps({"probe": "lan_observer_camera", "player_slot": slot,
                                        "status": "no native DNF state observed"}) + "\n")
@@ -3811,11 +3848,18 @@ class RaceSetupTrace:
             return
         self.quota_applied.add((kind, target))
         police, suspect = quota_slots(target)
-        if kind == QUOTA_BUST:
-            self.quota_busted.add(suspect)
-            self.quota_bust_queue.append((police, suspect))
-        elif kind == QUOTA_ARREST and suspect == self._local_lan_slot(handle, state):
+        mine = suspect == self._local_lan_slot(handle, state)
+        if kind == QUOTA_ARREST and mine:
             self.quota_arrest_pending = police, suspect
+            return
+        if suspect in self.quota_busted:                # known already, by the other kind of message
+            return
+        self.quota_busted.add(suspect)
+        if kind == QUOTA_BUST:
+            self.quota_bust_queue.append((police, suspect))
+        if not mine:
+            human = suspect in self.quota_speeder_humans
+            self.quota_finish[suspect] = police, human, now + QUOTA_FINISH_SECONDS, False
 
     @staticmethod
     def _quota_lap_finishes(handle, base: int, lap: int) -> bool:
@@ -4626,15 +4670,7 @@ class RaceSetupTrace:
         self.quota_end_allowed = True
         return QUOTA_END_ROUTINE, race, (QUOTA_END_SECONDS,), None, ("quota_end", UNKNOWN_PLAYER, race, 0)
 
-    def _quota_tick(self, handle, base: int, state: int, world: int, now: float):
-        """Apply busts from other PCs and run the held-F8 arrest of a human speeder."""
-        race, _ = self._race_record(handle, base, state, 0)
-        if not race or read_words(handle, race, 1) != (base + QUOTA_RACE_VTABLE,):
-            return None
-        if self.hazard_call is not None:
-            return None
-        self.quota_replaying = False
-        self._arm(handle, base, QUOTA_LAP_CALLBACK)
+    def _quota_slow_tick(self, handle, base: int, state: int, world: int, now: float):
         self._quota_hold_resets(handle, base, world)
         chased = self._quota_chased_actor(handle, world)
         left = self._quota_support_left(handle, base)
@@ -4653,15 +4689,65 @@ class RaceSetupTrace:
         self._quota_bar(handle, base, state, world, chased, stars, now)
         self._quota_other_units(handle, base, world)
         self._quota_tyre_tick(handle, base, state, world, now)
-        end = (self._quota_end_action(handle, base) or self._quota_escape_action(handle, base)
-               or self._quota_show_action(handle, base) or self._quota_siren_action(handle, base, world)
-               or self._quota_patrol_place_action(handle, base, world)
-               or self._quota_hunt_action(handle, base, world)
-               or self._quota_ai_damage_action(handle, base, state, world, now)
-               or self._quota_helicopter_action(handle, base)
-               or self._quota_ai_call_action(handle, base, world))
-        if end:
-            return end
+        return (self._quota_end_action(handle, base) or self._quota_finish_action(handle, base, now)
+                or self._quota_escape_action(handle, base)
+                or self._quota_show_action(handle, base) or self._quota_siren_action(handle, base, world)
+                or self._quota_patrol_place_action(handle, base, world)
+                or self._quota_hunt_action(handle, base, world)
+                or self._quota_helicopter_action(handle, base)
+                or self._quota_ai_call_action(handle, base, world))
+
+    def _quota_finish_action(self, handle, base: int, now: float):
+        """A racer was arrested on another PC: end the pursuits he still has in this game, then take him out here.
+
+        Without this the driver went on chasing the parked car of a player who was already out, and arrested
+        him a second time.
+        """
+        for suspect, row in tuple(self.quota_finish.items()):
+            police, human, deadline, told = row
+            found = None
+            for entry in self._suspect_entries(base):
+                controller, = read_words(handle, entry + 0x2C, 1) or (0,)
+                actor, = (read_words(handle, controller + 0x170, 1) if controller else None) or (0,)
+                _, slot = (read_words(handle, actor + 0x6E8, 2) if actor else None) or (0, -1)
+                chase, = read_words(handle, entry + SUSPECT_STATE, 1) or (0,)
+                if slot == suspect and chase in (1, 2, 3):
+                    found = entry, chase
+            if found is None or now >= deadline:
+                del self.quota_finish[suspect]
+                if human:
+                    self.quota_eliminate.append((police, suspect))
+                self._quota_log({"probe": "lan_quota_finished_elsewhere", "suspect_slot": suspect, "by": police,
+                                 "pursuit_left": found is not None})
+                continue
+            entry, chase = found
+            if chase == 3 or told:                       # the arrest scene is running
+                continue
+            if police == self.quota_local_police and human:
+                if chase == 2:                           # his arrest: radio, bar and count as usual
+                    self.quota_finish[suspect] = police, human, deadline, True
+                    return SUSPECT_RESULT, entry, (1,), None, ("quota_damage_arrest", suspect, entry, None)
+                continue
+            self.quota_finish[suspect] = police, human, deadline, True
+            return SUSPECT_RESULT, entry, (SUSPECT_GOT_AWAY,), None, ("quota_drop", suspect, entry, None)
+        return None
+
+    def _quota_tick(self, handle, base: int, state: int, world: int, now: float):
+        """Apply busts from other PCs and run the held-F8 arrest of a human speeder."""
+        race, _ = self._race_record(handle, base, state, 0)
+        if not race or read_words(handle, race, 1) != (base + QUOTA_RACE_VTABLE,):
+            return None
+        if self.hazard_call is not None:
+            return None
+        self.quota_replaying = False
+        self._arm(handle, base, QUOTA_LAP_CALLBACK)
+        action = None
+        if not 0 <= now - self.quota_slow_at < QUOTA_SLOW_SECONDS:      # not needed in every frame
+            self.quota_slow_at = now
+            action = self._quota_slow_tick(handle, base, state, world, now)
+        action = action or self._quota_ai_damage_action(handle, base, state, world, now)
+        if action:
+            return action
         if self.quota_bust_queue:
             police, suspect = self.quota_bust_queue.popleft()
             _, record = self._race_record(handle, base, state, suspect)
@@ -5087,6 +5173,7 @@ class RaceSetupTrace:
         self.quota_damage_done.add((QUOTA_ARREST, local))
         self.quota_applied.add((QUOTA_ARREST, target))
         self.quota_arrest_pending = (police if police <= 8 else -1), local
+        self.quota_busted.add(local)
         if self.sync is not None:
             event = self.sync.report_cop_event(QUOTA_ARREST, target, now)
             if event is not None:
@@ -5662,10 +5749,12 @@ class RaceSetupTrace:
         address = base + offset
         if address in self.armed:
             return
-        actual = C.create_string_buffer(1)
-        require(read_process(handle, address, actual, 1, None))
-        if actual.raw != probe[0]:
-            raise ValueError(f"runtime opcode mismatch at RVA 0x{offset:X}")
+        if address not in self.checked_probes:
+            actual = C.create_string_buffer(1)
+            require(read_process(handle, address, actual, 1, None))
+            if actual.raw != probe[0]:
+                raise ValueError(f"runtime opcode mismatch at RVA 0x{offset:X}")
+            self.checked_probes.add(address)
         self.armed[address] = probe
         _write_byte(handle, address, b"\xcc")
 
@@ -5749,28 +5838,40 @@ class RaceSetupTrace:
         """Handle one stop of the game, and keep count of what the stops cost (see _log_frame_cost)."""
         armed = (self.armed.get(event.data.exception.record.address)
                  if self.quota_race and event.code == EXCEPTION else None)
-        if armed is None:
-            self._observe(event, handle, base)
-            return
         started = monotonic()
+        memory.start()
         try:
             self._observe(event, handle, base)
         finally:
-            ended = monotonic()
-            cost = self.frame_costs.setdefault(armed[1], [0, 0.0])
-            cost[0] += 1
-            cost[1] += ended - started
-            if armed[1] == "lan_observer_rearm":
-                self._log_frame_cost(ended)
+            memory.stop()
+            if armed is not None:
+                ended = monotonic()
+                cost = self.frame_costs.setdefault(armed[1], [0, 0.0])
+                cost[0] += 1
+                cost[1] += ended - started
+                self.this_frame[armed[1]] = self.this_frame.get(armed[1], 0.0) + ended - started
+                if self.frame_passed:
+                    self._log_frame_cost(ended)
+            self.frame_passed = False
+
+    def _part(self, name: str, started: float) -> float:
+        """Book the time since started under a part of the tick; the time now."""
+        now = monotonic()
+        self.tick_parts[name] = self.tick_parts.get(name, 0.0) + now - started
+        return now
 
     def _log_frame_cost(self, now: float) -> None:
         """Every ten seconds of a race: pictures a second, the longest waits and the mod's share of the time."""
         gap = now - self.last_frame if self.last_frame is not None else None
         self.last_frame = now
+        inside, self.this_frame = self.this_frame, {}
         if self.frame_costs_at is None or gap is None or gap > 5:          # a new race
-            self.frame_costs_at, self.frame_costs, self.frame_gaps = now, {}, []
+            self.frame_costs_at, self.frame_costs, self.frame_gaps, self.tick_parts = now, {}, [], {}
+            self.longest_frame, memory.reads = (0.0, {}), 0
             return
         self.frame_gaps.append(gap)
+        if gap > self.longest_frame[0]:
+            self.longest_frame = gap, inside
         seconds = now - self.frame_costs_at
         if seconds < FRAME_COST_SECONDS:
             return
@@ -5779,12 +5880,17 @@ class RaceSetupTrace:
         self._quota_log({
             "probe": "lan_frame_cost", "frames_per_second": round(len(gaps) / seconds, 1),
             "middle_ms": round(gaps[len(gaps) // 2] * 1000, 1), "longest_ms": round(gaps[-1] * 1000, 1),
+            "mod_in_longest": {name: round(cost * 1000, 1) for name, cost in self.longest_frame[1].items()
+                               if cost >= 0.0005},
             "worst_1_percent_ms": round(gaps[-1 - len(gaps) // 100] * 1000, 1),
             "over_50_ms": sum(gap > 0.05 for gap in gaps),
             "mod_percent": round(sum(cost for _, cost in self.frame_costs.values()) / seconds * 100, 1),
             "stops_per_second": round(sum(count for count, _ in self.frame_costs.values()) / seconds),
-            "top": {name: [round(count / seconds), round(cost / seconds * 1000, 1)] for name, (count, cost) in top}})
-        self.frame_costs_at, self.frame_costs, self.frame_gaps = now, {}, []
+            "top": {name: [round(count / seconds), round(cost / seconds * 1000, 1)] for name, (count, cost) in top},
+            "tick_parts": {name: round(cost / seconds * 1000, 1) for name, cost in self.tick_parts.items()},
+            "pages_per_frame": round(memory.reads / len(gaps), 1)})
+        self.frame_costs_at, self.frame_costs, self.frame_gaps, self.tick_parts = now, {}, [], {}
+        self.longest_frame, memory.reads = (0.0, {}), 0
 
     def _observe(self, event, handle, base: int) -> None:
         if event.code == EXIT_PROCESS:
@@ -5830,8 +5936,10 @@ class RaceSetupTrace:
         context.flags = X86_REGISTERS_WITH_FPU if netstats_probe or observer_probe else X86_REGISTERS
         try:
             require(get_context(thread, C.byref(context)))
-            _write_byte(handle, address, original)
-            del self.armed[address]
+            every_frame = address - base == LAN_CLIENT_TICK or address - base in VEHICLE_RENDER_CALLS
+            if not every_frame:                         # those stay: see _step_over
+                _write_byte(handle, address, original)
+                del self.armed[address]
             context.eip = address
             if name == "cop_busted_hud" and monotonic() < self.cop_notice_until:
                 # Supply the widget's display condition for this callback only.
@@ -5858,13 +5966,8 @@ class RaceSetupTrace:
             native_ai_branch = name == "ai_grid_entry" and context.esi in self.bot_rows
             if native_ai_branch:
                 context.eip = base + 0x0C8E57
-            if name == "replica_vehicle_render":
-                self._arm(handle, base, VEHICLE_RENDER_CALLS[address - base])
-                if self.vehicle_render_poses:
-                    self._after_vehicle_step(handle, base)
-            elif name == "replica_vehicle_render_next":
-                if self.vehicle_render_poses:
-                    self._arm(handle, base, VEHICLE_RENDER_REARMS[address - base])
+            if name == "replica_vehicle_render" and self.vehicle_render_poses:
+                self._after_vehicle_step(handle, base)
             if name == "native_patrol_seed_point":
                 self._use_patrol_seed(handle, base, event.tid, context)
             if name == "police_replica_pool":
@@ -5983,6 +6086,8 @@ class RaceSetupTrace:
                 context = self._netstats_context(handle, base, address, event.tid, context)
             elif observer_probe:
                 context = self._lan_observer_context(handle, base, address, event.tid, context)
+            if every_frame:
+                self._step_over(handle, base, address, context)
             require(set_context(thread, C.byref(context)))
         finally:
             close(thread)
@@ -6206,6 +6311,8 @@ class RaceSetupTrace:
             self.quota_finished = set()
             self.quota_cuffo_actor = 0
             self.quota_chases, self.quota_own_stars = {}, None
+            self.quota_finish = {}
+            self.quota_slow_at = float("-inf")
             self._show_cuffo(handle, 0, 0)
             self._list_helicopters(handle, ())
             self._close_sync()
