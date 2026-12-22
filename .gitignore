@@ -11,3 +11,4 @@
 *.lnk
 __pycache__/
 /logs/
+/arhiva/

@@ -37,6 +37,8 @@ The mod runs on Windows against the identified 32-bit PC 242 build. It uses Pyth
 - `start-be-the-cop.bat`: the one start script, alone or over LAN. With a set-up `HP2 LAN Sync.ini` (from `setup-lan-host.bat` on the host, same file on the other PC) the LAN sync runs; without it, or alone in the lobby, the game runs without sync.
 - `curata-folder.bat`: moves old session logs into `logs\` and removes the old start scripts and shortcuts.
 - `setup-lan-host.bat`: on the host, writes `HP2 LAN Sync.ini` with this PC's LAN IPv4 and a key (keeps an existing key). Copy that file to the other PC.
+- `fa-arhiva-laptop.bat`: on the host, writes the LAN settings and packs the mod and your own game copy into `arhiva\HP2-Be-the-Cop-laptop.zip` for your second PC. The archive holds your game and LAN key: do not share it.
+- `verifica-laptop.bat`: on the second PC, checks Python, the game version, the normal game install and the LAN settings.
 
 The game must be started with the start script; started directly, the mod is not loaded and writes no log.
 
