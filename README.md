@@ -10,14 +10,17 @@ It adds **Be the Cop** to the LAN race types of PC build 242: up to 2 human poli
 - Sirens, roof lights and map icons of the police cars are the same on both PCs. Two police drivers start in different places.
 - Spikes burst the tyres that go over them, for every racer and on both PCs, without damage; they are back after 15 seconds without a pursuit.
 - A suspect more than 250 m away for 5 seconds has escaped. A busted racer is out. The race ends when every racer has finished or is busted.
+- An arrested player sees the game's "Busted!" on his own screen.
 - F6 jumps ahead of the leading racer or of your suspect.
 
-Several races on two PCs ran to the end, with two police drivers and with police against a human racer. The fixes made after the last one are not tested yet; see [Porting guide](docs/PORTING.md#not-tested).
+**Status, 22 December 2026, version 57FF4060:** races on two PCs run to the end at 60 fps, with two police drivers and with police against a human racer. What changed and which bugs were fixed is in the [Changelog](CHANGELOG.md); what is still open is in the [Handover](docs/HANDOVER.md#open-points).
 
 The mod runs on Windows against the identified 32-bit PC 242 build. It uses Python 3.10 or later and its standard library, changes the running game and a private copy of it, and never the installed game. The game itself is not included.
 
 | Document | For |
 | --- | --- |
+| [Handover](docs/HANDOVER.md) | Taking the project over: setup, rules of a race, code map, open points |
+| [Changelog](CHANGELOG.md) | Every update, and each bug with its cause and fix |
 | [Porting guide](docs/PORTING.md) | Addresses, structures, patches and values, for use in another mod |
 | [Implementation](docs/IMPLEMENTATION.md) | How each part works and why |
 | [Testing](docs/TESTING.md) | Setup, what to check and what the logs should show |

@@ -1,7 +1,8 @@
 # Porting guide
 
 What another Hot Pursuit 2 mod needs to rebuild these features. The full story of each one is in
-[Implementation](IMPLEMENTATION.md); this page is the map.
+[Implementation](IMPLEMENTATION.md); this page is the map. To run or change the mod itself, start with the
+[Handover](HANDOVER.md).
 
 **Build.** All addresses are for the PC 242 executable, SHA-256
 `3a08f1051319dc83341a63e61e7184496d3b92f7843712b195456d86b7f262c8`, image base `0x400000`. The text uses
@@ -32,9 +33,17 @@ A probe must never re-arm the instruction it stands on; re-arm it from a second 
 | Radio channel of the local driver | VA 0x526215 | `33 C0 5D C2 04 00` | jump, `cop_units_code` |
 | Speed share of each AI car | VA 0x4A5140 | `D9 45 08 8B 55 08` | jump, `ai_drive_code` |
 | Ground under the whole map | VA 0x43B2FE | `5F 66 C7 46 50 00 00` | jump, `ground_cave` |
+| Spikes for AI racers | VA 0x4A5075 | `FF 92 A0 00 00 00` | call, `racer_spikes_code` |
+| Same paint of AI racers on every PC | VA 0x4C9ED7 | `E8 74 67 F6 FF` | call, `racer_paint_code` |
+| A driver's roadblock: always two cars and a strip | VA 0x4C24BF | `89 97 4C 02 00 00` | call, `roadblock_call_code` |
+| Siren of remote police cars | VA 0x51B29F | `83 7F 18 03 8B 5F 0C` | jump, `siren_code` |
+| Police cars of the other PC on the map | VA 0x4742EC, 0x4742FC, 0x47430F | `E8 EF FE FF FF`, `E8 1F FA FF FF`, `E8 1C FB FF FF` | call, `radar_code` |
+| Arrest bar of the chased racer, its stars | VA 0x453A55, 0x453B0C | `8B C8 33 F6 3B CE`, `8B 45 F4 8B 4D FC` | `cuffo_code` |
+| Helicopter of the other PC | VA 0x4B4391, 0x4B1A60, 0x4B2550 | `E8 7A DE FF FF`, `56 8B F1 8A 86 D4 00 00 00`, `56 8B F1 E8 68 A6 01 00` | `helicopter_code` |
+| No single-player arrest scene on LAN | VA 0x4AC417 | `0F 8F 07 01 00 00` | `90 E9 07 01 00 00` |
 | Four pursuits instead of two | 37 references, `SUSPECT_REFS` | table VA 0x7030B0, limits `cmp ax, 2` | new table, limits 4 |
 
-`python tools/emulate_patches.py <exe>` runs the backup, radio, speed and spike patches on the real code in an
+`python tools/emulate_patches.py <exe>` runs the patches on the real code in an
 emulator and compares stock with patched.
 
 ## Structures
@@ -68,13 +77,15 @@ Game state: `[0x83C024]`.
 | +0x170 | actor |
 | [c + [[c+4]+0x10] + 0xC] | its pursuit, 0 when none |
 | +0x234 | police: place in the patrol list |
-| +0x23C | police: state, 0 idle |
+| +0x238 | police driver: when the roadblock he called is built, 0 none |
+| +0x23C | police: state, 0 idle, 3 in a roadblock, 5 chasing, 7 leaving |
 | +0x25C | AI racer: last reset (keep it at the race clock and it never resets) |
 
 | Police manager, VA 0x703348 | |
 | --- | --- |
 | +0x00, count +0x50 | patrol list, at most 8: also where backup comes from |
 | +0x20, count +0x52 | reserve list, at most 4: roadblock cars |
+| +0x80, +0x84 | number of roadblock places, their table |
 | +0x88 | two spike strips |
 | VA 0x7031AC, count +8 | helicopters, at most 2; Parkland has one; vtable VA 0x662918, on/off with VA 0x4B1C60 (this, shown) |
 
@@ -88,6 +99,22 @@ Game state: `[0x83C024]`.
 | +0x40 | pursuit number |
 | +0x58 | state: 0 none, 1 starting, 2 chased, 3 being arrested |
 | +0x60 | its roadblock (-1 none). Not the pursuit's own index |
+
+| Roadblock, 0x40 bytes, in the manager's table | |
+| --- | --- |
+| +0x10 | place |
+| +0x20, +0x24 | number of cars, up to two cars |
+| +0x2C | its spike strip |
+
+| Spike strip | |
+| --- | --- |
+| +0xE8 | in use |
+| +0x11C | its roadblock |
+
+| Race record | |
+| --- | --- |
+| +0x20, +0x374 | busts, time of leaving the race |
+| +0x37C + 4 * type | support calls made: 3 backup, 7 helicopter, 8 roadblock |
 
 ## Game functions worth calling
 
@@ -132,6 +159,7 @@ Clear the bytes at VA 0x70319A and 0x70319B before a second pursuit of racers, o
 | Damage of human racers | `_quota_damage_tick` | tick |
 | Spikes for everyone, tyres back after 15 s | `_set_spike_rule`, `_quota_tyre_tick` | patch and tick |
 | Losing a suspect by distance | `_quota_escape_action` | tick |
+| "Busted!" for an arrested human racer | `_quota_busted_text`, VA 0x477711 | probe |
 | Stars for support | `quota_stars`, VA 0x453B0C | probe |
 | F6 catch-up | `_quota_catch_up` | tick |
 | Ground of the whole map | `_load_whole_ground`, `ground_cave` | patch |
@@ -171,9 +199,4 @@ so far (Parkland, class 2).
 - One roadblock at a time, on both PCs together: two cars are left for it.
 - The damage of AI racers is not shown on screen, only in the log.
 
-## Not tested
-
-- The fixes made after the first race on two PCs (22 December 2026): own backup car, two-car roadblocks, each PC running its own AI cop.
-- Three or more PCs. The roster fits, but backup and roadblocks are exchanged between two PCs.
-- In the game: the shared roadblock (two cars and a strip) and its end after 60 s, burst tyres of AI racers, their paint on both PCs, the map around the second police driver's start, and an AI cop's rest after an arrest. The code patches ran on the game's own code in the emulator only.
-- In the game: spikes for racers nobody chases, tyre repair, and F6 during a pursuit.
+What has not been seen in a race yet is in the [Handover](HANDOVER.md#open-points).

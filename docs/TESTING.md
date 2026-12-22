@@ -38,7 +38,7 @@ Each PC writes `lan-five-four-*.jsonl` and, when an exception is captured, a cor
 
 r38 logs confirmed seeded patrols and cross-PC replication. Sustained movement and the reports of wheel spin during a pursuit need a matching r39 capture from both PCs.
 
-## Be the Cop
+## Be the Cop (first version, F7 and F8 in a Single Race)
 
 Configure LAN Sync on both PCs and launch the same checkout with the mode enabled.
 
@@ -67,7 +67,7 @@ py -3 Mod/trace_hp2_race_setup.py Joc/HP2RampTest.exe --lan-be-the-cop-menu
 2. Check that the guest's server list shows the race type as Be the Cop.
 3. Start with the host alone, then with both PCs. Record which car each player drives, whether each player is a police car, whether AI speeders appear, and whether tickets, the timer and the results screen work on both screens.
 
-The mod rebuilds the roster the way single-player Be the Cop does. The first two players who chose Police, in join order, drive police cars; everybody else races. Police cars are random police models of the class set by the host. A class without a police model, or a race without a class, uses the Lamborghini Diablo or Murcielago. Two AI police patrols, two AI police reserves and up to six AI speeders join. The speeders are random racers of the same class, or class 2 without one. As in Hot Pursuit on PS2, all speeders race from the start; a police driver switches on the siren near one to start a pursuit and busts it. The player gets three backup units, roadblocks and helicopters. After the start, the host sends the AI patrols out from a track spawn point at least 70 m from every car.
+The mod rebuilds the roster the way single-player Be the Cop does. The first two players who chose Police, in join order, drive police cars; everybody else races. Police cars are random police models of the class set by the host. A class without a police model, or a race without a class, uses the Lamborghini Diablo or Murcielago. Two AI cops, a backup car for every cop, two roadblock cars and AI racers up to six racers join. The speeders are random racers of the same class, or class 2 without one. As in Hot Pursuit on PS2, all speeders race from the start; a police driver switches on the siren near one to start a pursuit and busts it. All cops share ten backups, ten roadblocks and ten helicopters. After the start, the host sends the AI patrols out from a track spawn point at least 70 m from every car.
 
 For two PCs, configure `HP2 LAN Sync.ini` on both and launch without `--lan-sync-settings`, so that the host sends the AI speeders' positions:
 

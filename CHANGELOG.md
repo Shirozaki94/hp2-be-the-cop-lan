@@ -1,0 +1,142 @@
+# Changelog
+
+What was added and which bugs were fixed, newest first. The **version** is the first 8 characters of the
+SHA-256 of `Mod/trace_hp2_race_setup.py`; `actualizeaza-mod.bat` prints it, and both PCs need the same one.
+"Confirmed" means seen in a race on two PCs, on screen or in the logs of both.
+
+## 57FF4060 (22 December 2026), latest
+
+Commits `87313f7`, `1317358`, `7ae48a1`.
+
+**New**
+
+- One roadblock for everybody, like the helicopter: two cars and a spike strip, for whoever calls first, a
+  driver or an AI cop on either PC. It goes after 60 s (up to 75 s while a racer is within 150 m) or with its
+  pursuit. Confirmed: six in one race, never two at once, complete on both screens.
+- The 10 backups, 10 helicopters and 10 roadblocks are one stock for all cops of both PCs. The numbers at the
+  top left are the same on both. Confirmed.
+- An arrested human racer sees the game's own flashing "Busted!" for 5 s. Not seen in a race yet.
+
+**Fixed**
+
+- A roadblock stayed until its pursuit ended, sometimes for minutes, and kept its cars and strip busy.
+
+The last race on this version (two police drivers, 6.5 minutes, Parkland): 60 fps on both PCs, no lost
+messages, all six racers arrested, normal end.
+
+## 298A33E4 (`59c7a7b`)
+
+| Bug | Cause | Fix |
+| --- | --- | --- |
+| With two police drivers nobody could call a roadblock | The game wants two free cars (VA 0x4C2491), each PC owned one | One car was enough; replaced in 57FF4060 by two cars for the one roadblock |
+
+## 640AB1DD (`fad7022`)
+
+| Bug | Cause | Fix |
+| --- | --- | --- |
+| Spikes did nothing to AI racers | Their class (vtable VA 0x662DB8) never runs the spike test | The test runs before their think step (VA 0x4A5075). Confirmed |
+| An AI racer was yellow on one PC and black on the other | The paint is drawn with each PC's own random numbers (VA 0x430650) | The same table of numbers on both PCs |
+| The map was missing around the second police driver at the start; an AI cop stuck there arrested four racers in a row | Only the start line's sector and its neighbours are loaded | The map around each driver's own start is loaded (VA 0x4396A0). Confirmed |
+
+New: an AI cop waits 10 s after an arrest before it hunts again.
+
+## 657911D6 (`187a520`)
+
+- Spikes burst only the tyres that go over them, on both PCs, and cost no damage. After 10 s on the rims there
+  is no extra braking. Tyres come back after 15 s without a pursuit. Confirmed for AI racers.
+- Fixed: passing close to a parked roadblock car counted as a hit. It now costs 20 % only when the car is hit.
+
+## 35EA4B54 (`3cf2df8`)
+
+- New line-up: six racers, human or AI in any mix, up to two police drivers, two AI cops, a backup car for each.
+- The second police driver starts 500 m further on than the first.
+
+| Bug | Cause | Fix |
+| --- | --- | --- |
+| Police cars of the other PC had no siren or roof lights and no icon on the map | The game never sends the siren flag (actor+0x62B); its map skips them | Each PC sends its sirens ten times a second; `siren_code`, `radar_code`. Confirmed |
+| One hit took 84.6 % from a human racer | 1 % for each km/h, without a limit | The rules of the AI racers: at most 20 % a hit, half from AI cops, slow repair |
+
+## 75114CB0 (`0830b56`)
+
+- Fixed: short hitches when the radio spoke. The log was opened and closed for every line on the game's
+  thread; it now has its own thread, and the speech bank is read ahead.
+
+## 25CB1AE9 (`da25408`)
+
+| Bug | Cause | Fix |
+| --- | --- | --- |
+| On the other PC the cars of a roadblock came only after its spikes had gone | The game lays the strip on the road, so its place never matched and it was placed again in every frame, in the cars' turn | The place is compared with the one asked for last. Confirmed |
+| Copies of the other PC's police cars could arrest a racer a second time | They start pursuits of their own in this game | Their arrests are skipped; the PC that runs the car decides |
+
+## 4D6E016F (`9831125`)
+
+- Fixed: a player arrested on his own PC was still chased on the other. He is now out on every PC.
+- Fewer debugger stops and memory reads in every frame.
+- New: `upload-log.bat` and `download-log.bat` bring the second PC's logs over the LAN.
+
+## FFBE41E6 (`4fac6fa`)
+
+- Fixed: the helicopter of the other PC was not drawn, or acted on its own (`helicopter_code`). Confirmed.
+- New: a chased human racer sees the arrest bar with stars. The bar is code in the game now; as breakpoints it
+  cost several stops for every picture.
+- The log shows the frame times and what the mod costs (`lan_frame_cost`).
+
+## 6B19D56B and 46E4A35F (`c870ed3`, `bb25224`): first races on two PCs
+
+| Bug | Cause | Fix |
+| --- | --- | --- |
+| Each player saw the other's police car as a normal car | The row carried skin 0x10; remote cars need 0x0F | Skin 0x0F for every police driver. Confirmed |
+| A driver's backup or roadblock used cars that belong to the other PC | The game takes the first idle car, copies included | Each PC runs its own units; the game's picks skip the others (`cop_units_code`) |
+| A cop could start a pursuit of the other police driver | The game allows it | Refused at VA 0x4AAC3F |
+
+## 6FD405DD and 11A1D195 (`5ca3d8c`, `18cde23`)
+
+- Damage as in the PS2 version: hits and roadblocks slow AI racers down (93, 85, 75 % of their speed from 25,
+  50 and 75 % damage), at 100 % they are arrested. Repair 1 % a second without a pursuit. Easier arrest.
+
+## C4055EA3 and 33F6F9F1 (`1f56484`, `e943b7c`)
+
+- One helicopter, first caller, at most 45 s. Confirmed.
+- Every cop has its own pursuit, backup car, radio number and support calls. Stars: backup 1, helicopter 2,
+  roadblock 2.
+- F6 also works in a pursuit: about 150 m ahead of the suspect.
+- Fixed: stars did not grow; a driver's backup was one of the two AI cops, and none was left while both chased;
+  a pursuit could not be lost when no roadblock had been called.
+
+## 11F45921 and 9BA3CF24 (`425f968`, `0c7f23b`)
+
+- Fixed: police cars fell from the sky, or through the ground, away from the player. The game knows the ground
+  of three map parts only; the mod keeps the whole map's ground in memory and reads heights with the game's own
+  test. F6 loads the map around the new place.
+
+## 17 to 20 December 2026: the race type
+
+**New**
+
+- Be the Cop in the LAN Race Type list, alone or with other players; cars of the host's class.
+- Racer or Police in the Choose Car dialog, with the list of police cars.
+- All racers race at once and can finish. The race ends when each has finished or is busted.
+- AI cops hunt racers; the arrest bar shows the chased racer; four pursuits instead of two.
+- F6 for a police driver who fell behind. Setup, start, update and check scripts.
+
+**Fixed**
+
+| Bug | Fix |
+| --- | --- |
+| Busted AI racers were put back on the road and raced on | They are taken out of the race (VA 0x503EE0) and do not reset |
+| Racers started in random places | Normal start grid; police 300 m ahead along the racing line |
+| The race did not end for the police driver after every racer had finished | Finished racers count for the end |
+| The radio said "busted" for a suspect who got away | Result 2, not 1, at VA 0x4A8C20, then the got-away call in the driver's own voice |
+| "I stopped him" although he had escaped, stars did not match | Stars count the calls of the current pursuit |
+| AI cops could not start a second pursuit | The manager's lock is cleared (VA 0x70319A, 0x70319B), four entries instead of two |
+| Support icons were missing on LAN | VA 0x476755 |
+| "Busted!" stood behind the Choose Car dialog | The line is hidden until the race runs |
+| The game crashed while loading | A probe re-armed the instruction it stood on; it is re-armed from the next one |
+| AI cops started a pursuit at once | They take a racer within 80 m, was 150 m |
+
+## 11 to 16 December 2026: the LAN mod it is built on
+
+- AI racers, traffic and police in LAN races, positions, tyres, radio and arrests sent between the PCs.
+- Smoother cars on the other screen, setup countdown, and an arrest that ends the race properly (`b407470`,
+  `ea8d09c`, `da92d2e`, merged from vitorinii's branch).
+- First human police role: F7 siren, F8 arrest.

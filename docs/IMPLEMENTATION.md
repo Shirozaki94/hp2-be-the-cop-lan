@@ -1,6 +1,6 @@
 # Implementation and open questions
 
-For another mod, start with the [Porting guide](PORTING.md). Older sections describe how a part began; where two disagree, the later section and the source are current.
+To take the project over, start with the [Handover](HANDOVER.md); for another mod, with the [Porting guide](PORTING.md). Older sections describe how a part began; where two disagree, the later section and the source are current.
 
 ## What the mod does
 
@@ -16,7 +16,7 @@ The mod sends authenticated, race-scoped UDP messages on port 47852. The host su
 
 The host distributes radio events in order. A client submits its own native radio samples, and the host schedules their replay. Event retransmission avoids replaying duplicate packets. Position snapshots use a separate stream.
 
-## What we still need to identify
+## Open points of the plain LAN race (without Be the Cop)
 
 - **Patrols that appear to spin their wheels in place.** r38 logs confirmed two native patrol starts on each PC and replica activation in both directions. They did not record movement per slot through the transition to pursuit. Compare r39 motion samples for the same owner and replica. A stationary owner points to native AI or a physical obstruction. A moving owner and stationary replica point to replication or rendering.
 - **Two-car roadblocks and helicopters.** Some earlier tests showed only one replicated roadblock car. Record whether both native reserve units were created, transmitted and activated. Check the helicopter pool and verify visual results from both seats.
