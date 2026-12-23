@@ -84,7 +84,8 @@ POLICE_BY_CLASS = {2: (8, 16), 3: (0, 5, 6, 13, 20), 4: (14, 18), 5: (7,)}
 CAR_CLASSES = {car: car_class for car_class, cars in RACERS_BY_CLASS.items() for car in cars}
 PLAYER_POLICE_SKIN = 0x10      # in the lobby's roster row: this player chose Police
 POLICE_LIVERY = 0x0F           # the police appearance (VA 0x430610: car record +0x438); 0x10 is the Hot Pursuit car
-# Crown Victoria is a dedicated police model and has failed in LAN racer slots.
+# Crown Victoria is a dedicated police model: it has the police livery only, so it fails as a racer.
+CROWN_VICTORIA = 7
 PLAYER_POLICE_CARS = frozenset(car for cars in POLICE_BY_CLASS.values() for car in cars if car != 7)
 COP_SLOT = 0
 SUSPECT_SLOT = 1
@@ -6360,10 +6361,17 @@ class RaceSetupTrace:
             _write_data(handle, context.esp, pack("<I", ROLE_POLICE))
         elif name == "role_select":
             if returned == "value":
+                car, = read_words(handle, context.ebp - 0x54, 1) or (None,)
+                sent = car
                 if result == ROLE_POLICE:
+                    if car == CROWN_VICTORIA:
+                        # The host refuses this car (VA 0x4F4ADD) and class 5 has no other police car: ask for a
+                        # racer's. The race setup makes the class's police car of it (quota_police_version).
+                        sent = next(iter(self.role_racer_ids or ()), RACERS_BY_CLASS[5][1])
+                        _write_data(handle, context.ebp - 0x54, pack("<I", sent))
                     _write_data(handle, context.ebp - 0x50, pack("<I", PLAYER_POLICE_SKIN))
                 self._quota_log({"probe": "role_choice", "role": "police" if result == ROLE_POLICE else "racer",
-                                 "value": result, **self._role_items(handle)})
+                                 "value": result, "car": car, "sent": sent, **self._role_items(handle)})
                 self._arm(handle, base, CHOOSECAR_SELECT_NEXT)
                 return context
             if not self.role_control:

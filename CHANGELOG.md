@@ -4,7 +4,15 @@ What was added and which bugs were fixed, newest first. The **version** is the f
 SHA-256 of `Mod/trace_hp2_race_setup.py`; `actualizeaza-mod.bat` prints it, and both PCs need the same one.
 "Confirmed" means seen in a race on two PCs, on screen or in the logs of both.
 
-## 7F0499F4 (24 December 2026), latest
+## A99A19C2 (24 December 2026), latest
+
+| Bug | Cause | Fix |
+| --- | --- | --- |
+| Class 5 (Lotus Elise, Opel Speedster, Vauxhall VX220): Police could be picked, but the player stayed out of the race or raced in a racer's car | The only police car of that class is the Crown Victoria, and the host refuses it from every player (VA 0x4F4ADD). Seen in the logs of 24 December, 01:11 and 01:46 | The request carries a racer's car of the class with the Police mark; the race setup makes the Crown Victoria of it on every PC |
+
+Not played yet. On two PCs look at the other player's Crown Victoria: until now only the game's own cops drove one there.
+
+## 7F0499F4 (24 December 2026)
 
 All 12 tracks in both directions checked against the game's own files, with the mod's own planners
 (`tools/check_tracks.py`): starts of the police, starts of the AI cops, and F6 from every 30 m of the route. Not

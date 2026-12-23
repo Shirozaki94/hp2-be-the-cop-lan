@@ -1727,6 +1727,17 @@ class QuotaTick(unittest.TestCase):
             back = t._role_dialog(None, BASE, "role_select", 7, call)
             self.assertEqual(back.eip, BASE + tr.CHOOSECAR_SELECT)
             self.assertEqual(g.mem.read_words(None, stack + 0x100 - 0x50, 1), (tr.PLAYER_POLICE_SKIN,))
+            # The host refuses car 7, class 5's only police car: it gets a racer's car with the Police mark.
+            for chosen, sent in ((7, 9), (14, 14)):
+                t.role_racer_ids = [9, 21, 17]
+                g.mem.put(stack + 0x100 - 0x54, chosen, 0)
+                call = t._role_dialog(None, BASE, "role_select", 7, select)
+                call.eax = tr.ROLE_POLICE
+                t._role_dialog(None, BASE, "role_select", 7, call)
+                self.assertEqual(g.mem.read_words(None, stack + 0x100 - 0x54, 2), (sent, tr.PLAYER_POLICE_SKIN))
+        # And the race setup of every PC makes the police car of it.
+        police, _ = tr._quota_cars((9, 17), 42, 4, 4)
+        self.assertEqual(tr.quota_police_version(9, police[0], 42), 7)
 
     def test_police_list_follows_the_racers_class(self):
         self.assertEqual(tr.role_police_cars([5, 6, 20, 15, 0, 13]), [13, 5, 6, 20, 0])   # class 3
