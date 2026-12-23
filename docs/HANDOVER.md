@@ -49,6 +49,7 @@ The script messages are in Romanian; the game text, log and documentation are in
 | `Mod/lan_vehicle_sync.py` | The network: UDP, HMAC with the key, one stream for each race |
 | `tests/test_be_the_cop.py` | The rules against a fake game memory |
 | `tools/emulate_patches.py` | The code patches on the real executable, in an emulator |
+| `tools/check_tracks.py` | Police starts, AI cop starts and F6 on all 24 layouts, from the game's track files |
 
 An action is `(routine RVA, this, arguments, pose or None, (name, slot, object, detail))`.
 
@@ -59,8 +60,9 @@ them. A human racer's damage and arrest are decided on his own PC.
 ## Change something
 
 1. Change the code. Values to tune are in the [Porting guide](PORTING.md#values-to-tune).
-2. `py -3 -m unittest discover -s tests` (114 tests, 1 skipped away from Windows).
+2. `py -3 -m unittest discover -s tests` (117 tests, 1 skipped away from Windows).
 3. For a code patch also `python tools/emulate_patches.py <exe>` (needs `unicorn` and `pefile`; 35 checks).
+   After a change to starts, F6 or the racing line `python tools/check_tracks.py <game folder>` (24 layouts).
 4. If two different versions must not play together, raise `QUOTA_SIGNATURE`.
 5. Play, bring the second PC's log with `upload-log.bat` and `download-log.bat`, and compare both files in
    `logs\`. [Testing](TESTING.md) says what each line should show.
@@ -71,6 +73,7 @@ Things that cost us time:
 - Every breakpoint in a frame costs time. What runs in each frame should be a code patch.
 - Leave the single-player arrest scene off (VA 0x4AC417), also alone on one PC: it switches every computer car
   off, and its end crashed the game.
+- Both directions of a circuit have racing lines with the same length, ends and number of nodes: compare every node.
 - With one player the game takes single-player branches (config+0xB0 = 1). Test every change alone as well.
 - Copies of the other PC's cars look idle to the game. Its own picks must skip them.
 - An address found by the disassembler can lie inside an instruction. Check the original bytes first.
@@ -80,10 +83,9 @@ Things that cost us time:
 Not seen in a race yet:
 
 - The damage values of 24 December for a human racer in a longer pursuit; those of AI racers are confirmed.
-- Medit and Tropics: races ran in Parkland and Alpine only. Nothing in the mod is made for one track,
-  and the ground files of Medit and Tropics load with its own reader. The point-to-point
-  tracks (Scenic Drive, Tropical Sunset, Autumn Crossing, Mediterranean Paradise) end after one run, not by laps:
-  look at the finish there.
+- Medit and Tropics, and any point-to-point track (Scenic Drive, Tropical Sunset, Autumn Crossing, Mediterranean
+  Paradise). All 24 layouts pass `tools/check_tracks.py`, but races ran in Parkland and Alpine only. Point to point the
+  game reports one lap, at the finish (VA 0x4C2E24), and that ends the race for the racer.
 - Alone as a racer, from C24909B4 on: an arrest by being held still ends his race with "Busted!", and the AI cops start
   ahead of the grid. Out by damage works.
 - A second roadblock call refused while one is out, and two calls in the same moment.

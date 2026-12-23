@@ -354,12 +354,17 @@ START_GRID_RETURNS = (0x01AFFF, 0x01B14E)
 # turned by the change of road direction.
 GRID_MATRIX_OFFSET = 0x3DC
 TRACK_SPLINE = 0x322F88
+LINE_CLOSED = 150.0            # metres between the ends: 0 to 6 on the circuits, 540 and more point to point
+LINE_LEVEL = 4.0               # metres between the line and a car on its road
+LINE_WRONG_WAY = 40.0          # the other carriageway or a hairpin's other leg is that much further away
+LEVEL_TABLES = (0x24, 0x14, 0x78, 0x38, 0x44, 0x74, 0x10, 0x24, 0xC)
+LEVEL_FINISH = 5
 QUOTA_POLICE_LEAD = 300.0
 QUOTA_POLICE_GAP = 25.0
 # Each police driver has a place of his own: the second one waits QUOTA_SECOND_DRIVER metres further on,
 # at most a third of the lap, and each driver has one AI cop ahead of him.
 QUOTA_SECOND_DRIVER = 500.0
-QUOTA_ROAD_STEP = 50.0         # metres between two looks at the road's height on the way there
+QUOTA_ROAD_STEP = 25.0         # metres between two looks at the road's height on the way there
 # The AI patrols start QUOTA_PATROL_LEAD beyond the last police driver (QUOTA_POLICE_GAP apart), so no
 # patrol starts among the racers and takes one at the line; placed once by the native police placement
 # (VA 0x4A6380, position and rotation arrays) when the race runs. The hunt waits for it.
@@ -370,6 +375,8 @@ QUOTA_PATROL_CLEARANCE = 0.5   # metres above the road (spawn point or police dr
 # the first ones ahead of the police driver on the racing line, at least QUOTA_PATROL_MIN_GAP from
 # the driver and from each other. Without them, the planned points at the driver's height.
 QUOTA_PATROL_MIN_GAP = 35.0
+QUOTA_PATROL_FAR = 1200.0
+QUOTA_PATROL_BESIDE = 50.0     # metres from the racing line: further away is a shortcut nobody may take
 QUOTA_POLICE_DROP = 25.0
 QUOTA_END_SECONDS = 4
 QUOTA_SPEEDERS = ((40, 17), (37, 17), (9, 21), (11, 21), (10, 9), (39, 9))  # single player: (AI profile, car)
@@ -425,8 +432,8 @@ COP_SIREN_KEY = 0x76  # F7
 COP_ARREST_KEY = 0x77  # F8
 # Catch-up for a police driver left behind: F6 (not while in a pursuit, once every
 # QUOTA_CATCH_UP_SECONDS) puts the car QUOTA_POLICE_LEAD ahead of the leading racer still racing,
-# turned along the road and QUOTA_CATCH_UP_LIFT above that racer (the spline has no road height),
-# at rest. The leader is the racer furthest along the racing line, laps counted.
+# turned along the road, on the road (without ground data QUOTA_CATCH_UP_LIFT above that racer),
+# at rest. The leader is the racer furthest along the racing line, laps counted from the finish line.
 QUOTA_CATCH_UP_KEY = 0x75  # F6
 QUOTA_CATCH_UP_SECONDS = 10.0
 QUOTA_CATCH_UP_LIFT = 12.0     # without ground data
@@ -434,6 +441,10 @@ QUOTA_CATCH_UP_CLEARANCE = 1.0 # above the road
 QUOTA_CATCH_UP_LEADS = (QUOTA_POLICE_LEAD, 280.0, 320.0, 260.0, 340.0)
 # In a pursuit: ahead of the chased racer, inside QUOTA_LOSE_DISTANCE so the pursuit goes on.
 QUOTA_CATCH_UP_CHASE_LEADS = (150.0, 130.0, 170.0, 110.0, 190.0)
+# Point to point: never beyond QUOTA_CATCH_UP_FINISH metres before the finish, and not at all when that leaves
+# less than QUOTA_CATCH_UP_LEAST ahead of the racer.
+QUOTA_CATCH_UP_FINISH = 50.0
+QUOTA_CATCH_UP_LEAST = 60.0
 COP_ARREST_DISTANCE = 15.0
 COP_ARREST_SPEED = 10.0
 COP_ARREST_STEPS = 180  # 3 seconds of game simulation
@@ -1098,52 +1109,120 @@ def _flat(a, b):
     return (dx / length, dz / length) if length > 1e-3 else None
 
 
+class RacingLine:
+    """The track's racing line as metres from its first node, in the race direction.
+
+    nodes: (x, y, z). A circuit's line ends where it starts; a point-to-point one has two far ends. Roads cross,
+    and run side by side both ways, so a place on it is looked for by height and direction too.
+    """
+
+    def __init__(self, nodes):
+        self.nodes = list(nodes)
+        ends = dist(self.nodes[0], self.nodes[-1]) if self.nodes else 0.0
+        self.closed = ends < LINE_CLOSED
+        after = self.nodes[1:] + (self.nodes[:1] if self.closed else [])
+        self.parts, self.length = [], 0.0            # (metres at a, length, a, b, direction)
+        for a, b in zip(self.nodes, after):
+            direction, length = _flat(a, b), dist(a, b)
+            if direction:
+                self.parts.append((self.length, length, a, b, direction))
+                self.length += length
+
+    def position(self, point, heading=None) -> tuple[float, float]:
+        """(metres, metres beside the line) of the place on the line that belongs to point."""
+        best = float("inf"), 0.0, 0.0
+        for start, length, a, b, direction in self.parts:
+            flat = hypot(b[0] - a[0], b[2] - a[2])
+            t = ((point[0] - a[0]) * direction[0] + (point[2] - a[2]) * direction[1]) / flat
+            t = min(1.0, max(0.0, t))
+            beside = hypot(point[0] - a[0] - t * (b[0] - a[0]), point[2] - a[2] - t * (b[2] - a[2]))
+            cost = beside
+            if a[1] and b[1]:                         # some nodes of Coastal Parklands have no height
+                cost += max(0.0, abs(a[1] + t * (b[1] - a[1]) - point[1]) - LINE_LEVEL)
+            if heading:                               # nothing the same way, half at a crossroads, all the other way
+                along = heading[0] * direction[0] + heading[1] * direction[1]
+                cost += LINE_WRONG_WAY * (1.0 - along / hypot(*heading)) / 2.0
+            if cost < best[0]:
+                best = cost, start + t * length, beside
+        return best[1], best[2]
+
+    def _part(self, metres: float) -> tuple:
+        metres = metres % self.length if self.closed else min(self.length, max(0.0, metres))
+        start, length, a, b, direction = next(
+            (part for part in reversed(self.parts) if part[0] <= metres), self.parts[0])
+        return min(1.0, (metres - start) / length), a, b, direction
+
+    def height(self, metres: float) -> float | None:
+        t, a, b, _ = self._part(metres)
+        return a[1] + (b[1] - a[1]) * t if a[1] and b[1] else None
+
+    def at(self, metres: float) -> tuple[tuple, tuple]:
+        """(point, direction) at metres: round again on a circuit, its end on a point-to-point track."""
+        t, a, b, direction = self._part(metres)
+        return tuple(p + (q - p) * t for p, q in zip(a, b)), direction
+
+    def ahead(self, place: float, other: float) -> float:
+        """Metres from place on to other; on a point-to-point track negative when other is behind."""
+        return (other - place) % self.length if self.closed else other - place
+
+
+def level_finish(data: bytes, nodes) -> tuple | None:
+    """The finish line's middle (x, y, z) in a level.dat, None when nodes is not its racing line.
+
+    File: nine tables, each a count and its records (the last holds the racing line's nodes, z negated), then
+    six point counts and six offsets from there; the sixth kind is the finish (records of 0x24 bytes).
+    """
+    try:
+        offset = 0
+        for size in LEVEL_TABLES:
+            count, = unpack_from("<I", data, offset)
+            table, offset = offset + 4, offset + 4 + count * size
+        # All of them: both directions of a circuit have as many nodes and the same first and last one.
+        if count < len(nodes) or any(hypot(x - node[0], z + node[2]) > 0.1 for node, (x, _, z) in zip(
+                nodes, struct_iter_unpack("<3f", data[table:table + 12 * len(nodes)]))):
+            return None
+        if not unpack_from("<I", data, offset + 4 * LEVEL_FINISH)[0]:
+            return None
+        place, = unpack_from("<I", data, offset + 0x18 + 4 * LEVEL_FINISH)
+        x, y, z = unpack_from("<3f", data, offset + place)
+        return x, y, -z
+    except StructError:
+        return None
+
+
+def leading_racer(line: RacingLine, racers: dict) -> tuple:
+    """(grid index, metres) of the racer furthest along the line on the start grid."""
+    centre = tuple(sum(p[k] for p in racers.values()) / len(racers) for k in range(3))
+    _, forward = line.at(line.position(centre)[0])
+    front = max(racers, key=lambda g: (racers[g][0] - centre[0]) * forward[0]
+                + (racers[g][2] - centre[2]) * forward[1])
+    return front, line.position(racers[front], forward)[0]
+
+
 def plan_police_starts(nodes, racers: dict, count: int, lead: float, gap: float):
     """Police start points along the racing line, `lead` metres ahead of the leading racer.
 
-    nodes: spline points (x, y, z); racers: grid index -> start position. Returns
+    nodes: spline points (x, y, z) or their RacingLine; racers: grid index -> start position. Returns
     (front grid, [((x, y, z), (cos, sin)), ...]) where (cos, sin) turns the leading racer's
     heading onto the road direction at that point, or None.
     """
-    n = len(nodes)
-    def nearest(point):
-        return min(range(n), key=lambda i: sum((a - b) ** 2 for a, b in zip(nodes[i], point)))
-    # The AI racing line runs in the race direction: the leading racer is the one furthest along it.
-    centre = tuple(sum(p[k] for p in racers.values()) / len(racers) for k in range(3))
-    i = nearest(centre)
-    forward = _flat(nodes[i], nodes[(i + 1) % n])
-    if forward is None:
+    line = nodes if isinstance(nodes, RacingLine) else RacingLine(nodes)
+    if not line.parts:
         return None
-    front = max(racers, key=lambda g: (racers[g][0] - centre[0]) * forward[0]
-                + (racers[g][2] - centre[2]) * forward[1])
-    j = nearest(racers[front])
-    start_dir = _flat(nodes[j], nodes[(j + 1) % n])
-    places = []
-    travelled, k = 0.0, j
-    target = lead
+    front, metres = leading_racer(line, racers)
+    _, start_dir = line.at(metres)
     gaps = list(gap) if isinstance(gap, (list, tuple)) else [gap] * max(0, count - 1)
-    # travelled: distance from the leading racer's node to node k; points between nodes are
-    # interpolated, so places a few metres apart stay apart on a coarse spline.
+    places = []
     for step in range(count):
-        steps = 0
-        while steps < n:
-            nxt = (k + 1) % n
-            length = sum((a - b) ** 2 for a, b in zip(nodes[k], nodes[nxt])) ** 0.5
-            if travelled + length >= target or length == 0 and steps == n - 1:
-                break
-            travelled += length
-            k, steps = nxt, steps + 1
-        nxt = (k + 1) % n
-        length = sum((a - b) ** 2 for a, b in zip(nodes[k], nodes[nxt])) ** 0.5
-        t = min(1.0, max(0.0, (target - travelled) / length)) if length else 0.0
-        point = tuple(a + (b - a) * t for a, b in zip(nodes[k], nodes[nxt]))
-        direction = _flat(nodes[k], nodes[nxt]) or start_dir
-        cos = start_dir[0] * direction[0] + start_dir[1] * direction[1]
-        sin = start_dir[0] * direction[1] - start_dir[1] * direction[0]
-        places.append((point, (cos, sin, start_dir)))
-        if step < len(gaps):
-            target += gaps[step]
+        point, direction = line.at(metres + lead + sum(gaps[:step]))
+        places.append((point, line_turn(start_dir, direction)))
     return front, places
+
+
+def line_turn(start_dir, direction) -> tuple:
+    """turn_matrix's arguments from one road direction to another."""
+    return (start_dir[0] * direction[0] + start_dir[1] * direction[1],
+            start_dir[0] * direction[1] - start_dir[1] * direction[0], start_dir)
 
 
 def quota_stars(mark, used) -> int:
@@ -1480,6 +1559,7 @@ class RaceSetupTrace:
         self.tyre_check_at = 0.0
         self.ground_track = 0
         self.ground_parts = []
+        self.ground_folder, self.finish_seen = None, (None, None)
         self.ground_data = 0
         self.ground_size = 0
         self.quota_config = 0
@@ -4197,11 +4277,11 @@ class RaceSetupTrace:
         if any(p is None for p in points.values()):
             return {}
         patrols = sorted(self.quota_ai_police)
-        lap = sum(dist(a, b) for a, b in zip(nodes, nodes[1:] + nodes[:1]))
-        leads = [QUOTA_POLICE_LEAD + index * min(QUOTA_SECOND_DRIVER, lap / 3) for index in range(drivers)]
+        line = RacingLine(nodes)
+        leads = [QUOTA_POLICE_LEAD + index * min(QUOTA_SECOND_DRIVER, line.length / 3) for index in range(drivers)]
         leads += [leads[index % drivers] + QUOTA_PATROL_LEAD + index // drivers * QUOTA_POLICE_GAP
                   for index in range(len(patrols))]
-        plans = [plan_police_starts(nodes, points, 1, lead, 0) for lead in leads]
+        plans = [plan_police_starts(line, points, 1, lead, 0) for lead in leads]
         if None in plans:
             return {}
         front, places = plans[0][0], [place for _, (place,) in plans]
@@ -4210,11 +4290,12 @@ class RaceSetupTrace:
             return {}
         base_matrix = unpack("<9f", pack("<9I", *matrix))
         starts = {}
-        # The racing line is flat (its nodes have y = 0): start from above the road and drop onto it.
+        _, metres = leading_racer(line, points)
+        # Without ground data: start from above the road and drop onto it.
         lift = max(p[1] for p in points.values()) + QUOTA_POLICE_DROP
         for grid, lead, (position, turn) in zip(police, leads, places):
             x, _, z = position
-            road = self._road_height_ahead(nodes, points, front, lead)
+            road = self._road_height_ahead(line, metres, points[front][1], lead)
             height = lift if road is None else road + QUOTA_CATCH_UP_CLEARANCE
             starts[grid] = (pack("<3f", x, height, z), pack("<9f", *turn_matrix(base_matrix, *turn)))
         self.quota_patrol_targets = {
@@ -4222,28 +4303,50 @@ class RaceSetupTrace:
             for slot, (position, turn) in zip(patrols, places[drivers:])}
         if not police:
             (x, _, z), _ = places[0]
-            road = self._road_height_ahead(nodes, points, front, leads[0])
+            road = self._road_height_ahead(line, metres, points[front][1], leads[0])
             self.quota_patrol_from = ((x, lift if road is None else road + QUOTA_CATCH_UP_CLEARANCE, z),
                                       road is not None)
-        self.quota_patrol_basis = nodes, base_matrix, places[0][1][2]
+        self.quota_patrol_basis = line, base_matrix, places[0][1][2]
         return starts
 
-    def _road_height_ahead(self, nodes, racers: dict, front: int, lead: float) -> float | None:
-        """Height of the road `lead` metres ahead of the leading racer, followed from his own height.
+    def _road_height_ahead(self, line, metres: float, height: float, lead: float) -> float | None:
+        """Height of the road `lead` metres beyond a car, followed from the car's own height.
 
-        Where roads cross above each other the one nearest to the height just before is taken.
+        Where roads cross above each other the one nearest to the racing line's height is taken, or to the height
+        just before where the line has none.
         """
         if not self.ground_parts:
             return None
-        height, there = racers[front][1], False
+        there = False
         steps = max(1, round(lead / QUOTA_ROAD_STEP))
         for step in range(1, steps + 1):
-            _, [((x, _, z), _)] = plan_police_starts(nodes, racers, 1, lead * step / steps, 0)
+            place = metres + lead * step / steps
+            (x, _, z), _ = line.at(place)
+            known = line.height(place)
+            height = height if known is None else known
             road = [y for _, data in self.ground_parts for y in ground_heights(data, x, z)]
             there = bool(road)
             if road:
                 height = min(road, key=lambda y: abs(y - height))
         return height if there else None
+
+    def _finish_metres(self, line) -> float | None:
+        """Where the finish is on the line, from the track's own level.dat (level00 to level05)."""
+        key = self.ground_folder, line.nodes
+        if self.finish_seen[0] != key:
+            found = None
+            for path in sorted(self.ground_folder.glob("level0?/level.dat")) if self.ground_folder else ():
+                try:
+                    found = level_finish(path.read_bytes(), line.nodes)
+                except OSError:
+                    continue
+                if found:
+                    break
+            metres, beside = line.position(found) if found else (None, 0.0)
+            if beside > QUOTA_PATROL_BESIDE:          # Tropical Sunset backwards: 97 m after the line's end
+                metres = None if line.closed else line.length
+            self.finish_seen = key, metres
+        return self.finish_seen[1]
 
     def _police_spawn_points(self, handle, base: int) -> list:
         """Single player's police spawn points on this track (the manager's pool, VA 0x703348+0x5C)."""
@@ -4286,30 +4389,27 @@ class RaceSetupTrace:
         """
         if not self.quota_patrol_basis or count <= 0:
             return []
-        nodes, base_matrix, start_dir = self.quota_patrol_basis
-        n = len(nodes)
-        def node_of(point):
-            return min(range(n), key=lambda i: (nodes[i][0] - point[0]) ** 2 + (nodes[i][2] - point[2]) ** 2)
-        start = node_of(cop)
+        line, base_matrix, start_dir = self.quota_patrol_basis
+        start, _ = line.position(cop)
         ahead = []
         for point in self._police_spawn_points(handle, base):
-            steps = (node_of(point) - start) % n
-            if 0 < steps <= n // 2 and dist(point, cop) >= QUOTA_PATROL_MIN_GAP:
-                ahead.append((steps, dist(point, cop), point))
+            if dist(point, cop) > QUOTA_PATROL_FAR:           # the game waits meanwhile: look at the near ones only
+                continue
+            metres, beside = line.position(point)
+            if (beside <= QUOTA_PATROL_BESIDE and 0 < line.ahead(start, metres) <= line.length / 2
+                    and dist(point, cop) >= QUOTA_PATROL_MIN_GAP):
+                ahead.append((line.ahead(start, metres), point))
         chosen = []
-        for _, _, point in sorted(ahead):
+        for _, point in sorted(ahead):
             if all(dist(point, other) >= QUOTA_PATROL_MIN_GAP for other in (*chosen, *others)):
                 chosen.append(point)
             if len(chosen) == count:
                 break
         poses = []
         for point in chosen:
-            k = node_of(point)
-            direction = _flat(nodes[k], nodes[(k + 1) % n]) or start_dir
-            cos = start_dir[0] * direction[0] + start_dir[1] * direction[1]
-            sin = start_dir[0] * direction[1] - start_dir[1] * direction[0]
+            _, direction = line.at(line.position(point)[0])
             poses.append((point[0], point[1] + QUOTA_PATROL_CLEARANCE, point[2],
-                          *turn_matrix(base_matrix, cos, sin, start_dir)))
+                          *turn_matrix(base_matrix, *line_turn(start_dir, direction))))
         return poses
 
     def _pursuit_of(self, handle, controller: int) -> int:
@@ -5331,10 +5431,10 @@ class RaceSetupTrace:
                              "seconds": round(QUOTA_CATCH_UP_SECONDS - (now - self.quota_catch_up_at), 1)})
             return
         chased = self._quota_chased_actor(handle, world)
-        nodes = self._spline_nodes(handle, base)
-        if len(nodes) < 2:
+        line = RacingLine(self._spline_nodes(handle, base))
+        if not line.parts:
             return
-        n = len(nodes)
+        finish = self._finish_metres(line)
         racers = {}
         for slot in sorted(self.quota_speeder_slots):
             if slot in self.quota_finished or slot in self.quota_busted:
@@ -5346,14 +5446,19 @@ class RaceSetupTrace:
             motion = self._body_motion(handle, body)
             if motion is None or chased and actor != chased:
                 continue
-            point, _ = motion
-            node = min(range(n), key=lambda i: (nodes[i][0] - point[0]) ** 2 + (nodes[i][2] - point[2]) ** 2)
-            racers[slot] = (self.quota_laps.get(slot, 0) * n + node, point, body)
+            point, velocity = motion
+            metres, _ = line.position(point, (velocity[0], velocity[2]) if hypot(velocity[0], velocity[2]) > 5.0
+                                      else None)
+            progress = metres
+            if line.closed:                          # a lap ends at the finish line, not at the line's first node
+                progress = (self.quota_laps.get(slot, 0 if finish is None else -1) * line.length
+                            + (metres if finish is None else line.ahead(finish, metres)))
+            racers[slot] = progress, metres, point, body
         if not racers:
             self._quota_log({"probe": "lan_quota_catch_up", "status": "no racer"})
             return
         leader = max(racers, key=lambda slot: racers[slot][0])
-        _, point, leader_body = racers[leader]
+        _, metres, point, leader_body = racers[leader]
         rotation = read_words(handle, leader_body + 0x2B4, 9)
         _, cop_body = self._human_actor(handle, world, local)
         if rotation is None or not cop_body:
@@ -5362,19 +5467,24 @@ class RaceSetupTrace:
         leads = QUOTA_CATCH_UP_CHASE_LEADS if chased else QUOTA_CATCH_UP_LEADS
         if local != min(self.quota_police_slots, default=local):
             leads = leads[3:] + leads[:3]                 # the second driver never lands on the first
-        for lead in leads if self.ground_parts else leads[:1]:
-            plan = plan_police_starts(nodes, {leader: point}, 1, lead, QUOTA_POLICE_GAP)
-            if plan is None:
+        if not line.closed:
+            room = (line.length if finish is None else finish) - QUOTA_CATCH_UP_FINISH - metres
+            if room < QUOTA_CATCH_UP_LEAST:
+                self._quota_log({"probe": "lan_quota_catch_up", "status": "near the finish", "leader": leader})
                 return
-            (_, [(target, turn)]) = plan
+            leads = tuple(min(lead, room) for lead in leads)
+        _, start_dir = line.at(metres)
+        for lead in leads if self.ground_parts else leads[:1]:
+            target, direction = line.at(metres + lead)
+            turn = line_turn(start_dir, direction)
             if not self.ground_parts:
                 place = target, turn, point[1] + QUOTA_CATCH_UP_LIFT, None
                 break
-            road = [(abs(y - target[1]), y, index) for index, data in self.ground_parts
-                    for y in ground_heights(data, target[0], target[2])]
-            if road:
-                _, y, index = min(road)
-                place = target, turn, y + QUOTA_CATCH_UP_CLEARANCE, index
+            height = self._road_height_ahead(line, metres, point[1], lead)
+            if height is not None:
+                index = min((abs(y - height), index) for index, data in self.ground_parts
+                            for y in ground_heights(data, target[0], target[2]))[1]
+                place = target, turn, height + QUOTA_CATCH_UP_CLEARANCE, index
                 break
         if place is None:
             self._quota_log({"probe": "lan_quota_catch_up", "status": "no road"})
@@ -6060,7 +6170,7 @@ class RaceSetupTrace:
             self.ground_page = page
         _write_data(handle, self.ground_page + 0x10, bytes(table))
         _write_data(handle, self.ground_page, pack("<I", len(meshes)))
-        self.ground_track, self.ground_parts = track, parts
+        self.ground_track, self.ground_parts, self.ground_folder = track, parts, folder
         return {"status": "loaded", "track": folder.name, "compartments": len(meshes), "missing": missing, "bytes": size}
 
     def _hud_message_setup(self, handle, base: int, context):

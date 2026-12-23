@@ -4,7 +4,23 @@ What was added and which bugs were fixed, newest first. The **version** is the f
 SHA-256 of `Mod/trace_hp2_race_setup.py`; `actualizeaza-mod.bat` prints it, and both PCs need the same one.
 "Confirmed" means seen in a race on two PCs, on screen or in the logs of both.
 
-## C24909B4 (24 December 2026), latest
+## 7F0499F4 (24 December 2026), latest
+
+All 12 tracks in both directions checked against the game's own files, with the mod's own planners
+(`tools/check_tracks.py`): starts of the police, starts of the AI cops, and F6 from every 30 m of the route. Not
+played yet.
+
+The police drivers' starts and the ground files were right everywhere. What was wrong:
+
+| Bug | Where | Fix |
+| --- | --- | --- |
+| F6 in the last 300 m put the police car behind the finish, where no racer comes; on one track at the very start of the map | Scenic Drive, Autumn Crossing, Mediterranean Paradise, Tropical Sunset, both directions; the start of the map on Tropical Sunset backwards | The mod reads the finish line from the track's `level.dat` and stays 50 m before it. With less than 60 m left F6 does nothing (`near the finish`) |
+| F6 landed on another stretch of road, up to 500 m off, where roads run side by side or cross | Short stretches of Coastal Parklands, Scenic Drive, Tropical Sunset, Calypso Coast, Mediterranean Paradise | The place on the racing line is found by distance, height and direction of travel |
+| F6 took a racer behind for the leader | Circuits whose racing line does not begin at the finish, most of all Alpine Trail (1 to 3 km) | Laps are counted from the finish line |
+| An AI cop could start on a shortcut | Island Outskirts backwards, Autumn Crossing | Points more than 50 m from the racing line are left out |
+| The police waited up to 75 m more or less than 300 m ahead | Coastal Parklands, whose racing line has few points | Measured from the car, not from the nearest point |
+
+## C24909B4 (24 December 2026)
 
 Two bugs of a race alone on one PC as a racer. Not played yet.
 

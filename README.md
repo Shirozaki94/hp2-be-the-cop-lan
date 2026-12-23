@@ -33,6 +33,7 @@ The mod runs on Windows against the identified 32-bit PC 242 build. It uses Pyth
 | `Mod/log_transfer.py` | Brings the second PC's logs to the host over the LAN |
 | `Mod/lan_tools.py` | Configuration, UDP connectivity test and race reports |
 | `tools/emulate_patches.py` | Checks the engine patches on the game's code in an emulator (needs `unicorn` and `pefile`) |
+| `tools/check_tracks.py` | Checks police starts, AI cop starts and F6 on every track, from the game's files |
 | `tests/test_be_the_cop.py` | Unit tests, without the game |
 | `HP2LanLauncher.cs` | Source of the optional Windows launcher for a portable install |
 

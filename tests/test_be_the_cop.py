@@ -1122,11 +1122,12 @@ class QuotaTick(unittest.TestCase):
     def test_ai_patrols_use_single_player_spawns_ahead(self):
         nodes = [(10.0 * i, 0.0, 0.0) for i in range(-80, 80)]
         identity = (1.0, 0, 0, 0, 1.0, 0, 0, 0, 1.0)
-        self.t.quota_patrol_basis = nodes, identity, (1.0, 0.0)
+        self.t.quota_patrol_basis = tr.RacingLine(nodes), identity, (1.0, 0.0)
         spawns = [(-50.0, 2.0, 3.0),     # behind the driver
                   (20.0, 5.0, 4.0),      # too close
                   (90.0, 6.0, -3.0),     # first ahead
                   (100.0, 6.5, 2.0),     # too close to the first
+                  (140.0, 6.5, 80.0),    # on a shortcut
                   (160.0, 7.0, 1.0)]     # second ahead
         with mock.patch.object(type(self.t), "_police_spawn_points", lambda s, h, b: spawns):
             poses = self.t._quota_patrol_spawns(None, BASE, (0.0, 1.0, 0.0), 2)
@@ -1542,12 +1543,74 @@ class QuotaTick(unittest.TestCase):
         self.assertEqual(front, 7)
         self.assertEqual(places[0][0][0], -300.0)
 
+    def test_place_on_the_line_where_roads_meet(self):
+        # Out along z = 0 and back along z = 12, then over the first leg on a bridge.
+        out = [(10.0 * i, 5.0, 0.0) for i in range(41)]
+        back = [(400.0 - 10.0 * i, 5.0, 12.0) for i in range(21)]
+        bridge = [(200.0, 20.0, 12.0 - 10.0 * i) for i in range(1, 60)]
+        line = tr.RacingLine(out + back + bridge)
+        self.assertFalse(line.closed)
+        self.assertAlmostEqual(line.position((250.0, 5.5, 7.0), (1.0, 0.0))[0], 250.0)      # nearer to the way back
+        self.assertGreater(line.position((250.0, 5.5, 5.0), (-1.0, 0.0))[0], 500.0)
+        self.assertAlmostEqual(line.position((200.0, 5.5, 0.0))[0], 200.0)                  # under the bridge
+        self.assertGreater(line.position((200.0, 21.0, 0.0))[0], 600.0)                     # on it
+        self.assertEqual(line.at(1e6)[0], line.nodes[-1])                                   # never round again
+        ring = tr.RacingLine([(0.0, 1.0, 0.0), (100.0, 1.0, 0.0), (100.0, 1.0, 100.0), (0.0, 1.0, 100.0), (0.0, 1.0, 0.0)])
+        self.assertTrue(ring.closed)
+        self.assertEqual((ring.length, ring.at(450.0)[0], ring.ahead(390.0, 10.0)), (400.0, (50.0, 1.0, 0.0), 20.0))
+
+    def test_finish_line_comes_from_the_layout_that_runs(self):
+        nodes = [(0.0, 1.0, 0.0), (100.0, 1.0, 0.0), (100.0, 1.0, 100.0), (0.0, 1.0, 100.0), (0.0, 1.0, 0.0)]
+        def level(nodes, finish):
+            line = pack("<I", len(nodes)) + b"".join(pack("<3f", x, y, -z) for x, y, z in nodes)
+            points = pack("<6I", 0, 0, 0, 0, 0, 1) + pack("<6I", *[0x30] * 6) + pack("<3f", finish[0], finish[1], -finish[2])
+            return bytes(4 * 8) + line + points + bytes(24)
+        folder = Path(self.dir.name)
+        for name, data in (("level00", level(nodes, (60.0, 1.0, 0.0))), ("level03", level(nodes[::-1], (0.0, 1.0, 30.0)))):
+            (folder / name).mkdir()
+            (folder / name / "level.dat").write_bytes(data)
+        self.t.ground_folder = folder
+        self.assertAlmostEqual(self.t._finish_metres(tr.RacingLine(nodes)), 60.0)
+        self.assertAlmostEqual(self.t._finish_metres(tr.RacingLine(nodes[::-1])), 30.0)      # same ends, same count
+        self.assertIsNone(self.t._finish_metres(tr.RacingLine([(x + 5.0, y, z) for x, y, z in nodes])))
+
+    def test_f6_stops_before_the_finish_and_counts_laps_from_it(self):
+        self.game.place(0, (-900.0, 0.0, 0.0), (0.0, 0.0, 0.0))
+        bodies = {0: BODIES[0], 1: BODIES[1], 2: 0x2300_0000}
+        for slot in (1, 2):
+            self.game.mem.put_floats(bodies[slot] + 0x2B4, 1, 0, 0, 0, 1, 0, 0, 0, 1)
+        self.game.keys.add(tr.QUOTA_CATCH_UP_KEY)
+        def press(nodes, finish, places, laps):
+            motion = {bodies[slot]: (place, (30.0, 0.0, 0.0)) for slot, place in places.items()}
+            self.t.quota_speeder_slots, self.t.quota_laps = frozenset(places), laps
+            self.t.quota_catch_up_at, self.t.quota_catch_up_held = float("-inf"), False
+            with mock.patch.object(type(self.t), "_spline_nodes", lambda s, h, b: nodes), \
+                    mock.patch.object(type(self.t), "_finish_metres", lambda s, line: finish), \
+                    mock.patch.object(type(self.t), "_human_actor", lambda s, h, w, slot: (slot + 1, bodies[slot])), \
+                    mock.patch.object(type(self.t), "_body_motion", lambda s, h, body: motion[body]), \
+                    mock.patch.object(type(self.t), "_cop_slot_state", lambda s, h, record: "racing"), \
+                    mock.patch.object(type(self.t), "_quota_chased_actor", lambda s, h, w: 0):
+                self.t._quota_catch_up(None, BASE, STATE, WORLD, 0, 100.0)
+            return self.game.mem.read_floats(BODIES[0] + 0x2A8, 1)[0]
+        road = [(10.0 * i, 0.0, 0.0) for i in range(101)]                        # point to point, 1000 m
+        self.assertAlmostEqual(press(road, 900.0, {1: (300.0, 3.0, 0.0)}, {}), 600.0, places=3)
+        self.assertAlmostEqual(press(road, 900.0, {1: (700.0, 3.0, 0.0)}, {}), 850.0, places=3)   # 50 m before it
+        before = press(road, 900.0, {1: (300.0, 3.0, 0.0)}, {})
+        self.assertEqual(press(road, 900.0, {1: (820.0, 3.0, 0.0)}, {}), before)                  # too near: stays
+        # A circuit whose finish is at 1500 m: the car past the line's first node leads one still before it.
+        ring = [(10.0 * i, 0.0, 0.0) for i in range(101)] + [(1000.0 - 10.0 * i, 0.0, 400.0) for i in range(101)] \
+            + [(0.0, 0.0, 0.0)]
+        length = tr.RacingLine(ring).length
+        x = press(ring, 1500.0, {1: (100.0, 3.0, 0.0), 2: (300.0, 3.0, 400.0)}, {1: 1, 2: 1})
+        self.assertGreater(length, 2000.0)
+        self.assertAlmostEqual(x, 400.0, places=3)
+
     def test_start_points_stay_apart_on_a_coarse_spline(self):
         # Nodes 120 m apart (as on the logged track): two patrols 25 m apart are not one point.
         nodes = [(120.0 * i, 0.0, 0.0) for i in range(-10, 10)]
         racers = {7: (0.0, 0.0, 0.0), 2: (10.0, 0.0, 0.0)}
         _, places = tr.plan_police_starts(nodes, racers, 3, 300.0, [50.0, 25.0])
-        self.assertEqual([round(p[0][0], 1) for p in places], [300.0, 350.0, 375.0])
+        self.assertEqual([round(p[0][0], 1) for p in places], [310.0, 360.0, 385.0])   # from the car at x = 10
 
     def test_ai_patrols_start_fifty_metres_beyond_the_police_driver(self):
         nodes = [(10.0 * i, 0.0, 0.0) for i in range(-60, 60)]
