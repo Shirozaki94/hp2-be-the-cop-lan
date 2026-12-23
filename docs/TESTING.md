@@ -85,6 +85,7 @@ Bust: a busted AI racer stops and leaves the race (log `lan_quota_bust_applied`,
 
 - Bust an AI speeder on each PC. The other PC should show `Busted #N by #M` and the speeder should stop on both screens. Logs: `quota_bust` on the PC that busted, `lan_quota_bust_applied` on the others.
 - Check that the AI patrols start about 50 m ahead of the police driver and that nobody is chased at the start line (log `lan_quota_patrol_start`).
+- Alone as a racer: the AI cops wait about 350 m ahead of the grid, nobody is chased on it. Let them hold you still: "Busted!" shows and your race is over (`lan_quota_arrest_applied` with slot 0, `suspect_after` `busted`).
 - Check that the AI patrols move on both screens.
 - Check that both police drivers and both AI patrols can each chase a different racer at the same time (roster log: `suspects` status `moved`). The host sends its pose and the guest places its copy.
 - With a third player as a human speeder, a police driver holds **F8** for three seconds within 15 m while both cars are at or below 36 km/h. The speeder's PC should show Busted. Logs: `lan_quota_arrest` on the police PC, `lan_quota_arrest_applied` on the speeder's PC.

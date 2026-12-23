@@ -4,9 +4,20 @@ What was added and which bugs were fixed, newest first. The **version** is the f
 SHA-256 of `Mod/trace_hp2_race_setup.py`; `actualizeaza-mod.bat` prints it, and both PCs need the same one.
 "Confirmed" means seen in a race on two PCs, on screen or in the logs of both.
 
-## 98F8D902 (24 December 2026), latest
+## C24909B4 (24 December 2026), latest
 
-New damage values, a balance of the two sides. Not played yet.
+Two bugs of a race alone on one PC as a racer. Not played yet.
+
+| Bug | Cause | Fix |
+| --- | --- | --- |
+| Held still by the police you are busted, but the race goes on for you, without "Busted!" | With one player in the race the game marks him busted for 300 ticks and then takes the mark back (VA 0x4ABDF2, 0x4ABE56), as in Hot Pursuit. The mod saw him as out already and did not take him out | Both branches are off in every Be the Cop race; the arrest ends his race as on two PCs |
+| The AI cops stand on the grid and arrest a racer in the first seconds | With no police driver nothing planned their start: they were placed ahead of a driver only | They wait where they would with a driver: about 350 m ahead, at spawn points of the track or on the road |
+
+## 98F8D902 (24 December 2026)
+
+New damage values, a balance of the two sides. Played the same day: three Alpine races on two PCs and two alone as
+the police driver, on two Alpine tracks. The most a hit cost an AI racer was 15 %, 7.5 % and 20 %, as in the table.
+A human racer over a longer pursuit is still to be seen.
 
 | | Before, all racers | Human racer | AI racer |
 | --- | --- | --- | --- |

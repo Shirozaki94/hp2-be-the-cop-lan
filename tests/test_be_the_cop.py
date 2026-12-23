@@ -1866,6 +1866,36 @@ class QuotaTick(unittest.TestCase):
                 starts = self.t._quota_police_starts(None, BASE, world)
         self.assertAlmostEqual(x_of(starts, 9)[1], 92.0 + tr.QUOTA_CATCH_UP_CLEARANCE, places=1)
 
+    def test_ai_cops_wait_ahead_when_nobody_drives_police(self):
+        nodes = [(10.0 * i, 0.0, 0.0) for i in range(-100, 200)]
+        self.t.quota_grid_config, world = 0x1E60_0000, 0x1E70_0000
+        put = self.game.mem.put
+        for slot in range(24):
+            put(self.t.quota_grid_config + 0xF8 + slot * 0x54, *([0] * 6))
+        put(self.t.quota_grid_config + 0xF8 + 4 * 0x54, 1, 0, 0, 0, 0, 0)
+        self.game.mem.put_floats(world + tr.GRID_POSITION_OFFSET, 0.0, 12.0, 0.0)
+        self.game.mem.put_floats(world + tr.GRID_MATRIX_OFFSET, 1, 0, 0, 0, 1, 0, 0, 0, 1)
+        self.t.quota_police_slots, self.t.quota_speeder_slots = frozenset(), frozenset({4})
+        self.t.quota_ai_police = frozenset({1, 2})
+        self.t.ground_parts = [(1, "road")]
+        patrol = 0x1C10_0000
+        put(patrol, BASE + tr.POLICE_CAR_VTABLE)
+        placed = []
+        with mock.patch.object(type(self.t), "_spline_nodes", lambda s, h, b: nodes), \
+                mock.patch.object(tr, "ground_heights", lambda data, x, z: [12.0 + x / 10]), \
+                mock.patch.object(type(self.t), "_police_spawn_points", lambda *a: [(420.0, 54.0, 0.0)]), \
+                mock.patch.object(type(self.t), "_owns_unit", lambda *a: True), \
+                mock.patch.object(type(self.t), "_controller_of", lambda *a: (patrol, (16.0, 12.0, 0.0))):
+            self.assertEqual(self.t._quota_police_starts(None, BASE, world), {})       # no driver to move
+            self.assertEqual([round(self.t.quota_patrol_targets[s][0]) for s in (1, 2)], [350, 375])
+            self.assertIsNone(self.t._quota_hunt_action(None, BASE, WORLD))            # not from the grid
+            for _ in range(2):
+                placed.append(self.t._quota_patrol_place_action(None, BASE, WORLD)[3][:3])
+        # The first at the next spawn point of the track, the other on the road, not dropped from the air.
+        self.assertEqual(placed[0], (420.0, 54.0 + tr.QUOTA_PATROL_CLEARANCE, 0.0))
+        self.assertEqual(round(placed[1][0]), 375)
+        self.assertAlmostEqual(placed[1][1], 42.0 + tr.QUOTA_CATCH_UP_CLEARANCE + tr.QUOTA_PATROL_CLEARANCE, places=1)
+
     def test_ai_cop_rests_after_an_arrest(self):
         self.t.quota_ai_police = frozenset({2})
         self.t.sync = None
@@ -1922,7 +1952,9 @@ class QuotaTick(unittest.TestCase):
         with mock.patch.object(type(self.t), "_patch", lambda s, h, b, patch, on: patches.append((patch, on))):
             self.t._racer_rules(None, BASE, (0, 5))
             self.t._racer_rules(None, BASE, None)
-        self.assertEqual(patches, [(tr.ARREST_SCENE, True), (tr.ARREST_SCENE, False)])
+        # Nor the 5 seconds of "busted" that put a lone player back in the race.
+        rules = (tr.ARREST_SCENE, tr.ALONE_BUSTED_ON, tr.ALONE_BUSTED_OFF)
+        self.assertEqual(patches, [(rule, on) for on in (True, False) for rule in rules])
 
     def test_an_arrest_without_a_cop_names_one(self):
         stack = 0x2003_0000

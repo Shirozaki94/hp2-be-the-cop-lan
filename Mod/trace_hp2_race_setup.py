@@ -541,6 +541,10 @@ BODY_VELOCITY = 0x08                      # world axes, metres a second
 # every computer car for good (the race is over there). A network race goes on for the others, so it takes
 # the branch of the split-screen game: jg -> jmp.
 ARREST_SCENE = 0x0AC417, b"\x0f\x8f\x07\x01\x00\x00", b"\x90\xe9\x07\x01\x00\x00"
+# With one player in the race (config+0xB0 = 1) the game marks his record busted (+0x3AC) as the arrest begins
+# and takes the mark back after 300 ticks: he drives on, as in Hot Pursuit. Both branches: jne -> jmp.
+ALONE_BUSTED_ON = 0x0ABDF2, b"\x75\x44", b"\xeb\x44"
+ALONE_BUSTED_OFF = 0x0ABE56, b"\x75\x44", b"\xeb\x44"
 PLACE_POLICE_RETURN = 0x0A642A
 SPIKE_VTABLE = 0x263638
 HELICOPTER_VTABLE = 0x262918              # set last by the constructor; 0x2629D0 is only its base class
@@ -1556,7 +1560,7 @@ class RaceSetupTrace:
         self.quota_safe_since = None        # since when nobody chases or touches him
         self.quota_hurt = None              # this PC's human racer: (velocity, point) of the last look
         self.quota_hit = None
-        self.quota_patrol_basis = None
+        self.quota_patrol_basis = self.quota_patrol_from = None
         self.quota_siren_at = 0.0
         self.quota_grid_config = 0
         self.quota_grid_flags = []
@@ -4164,12 +4168,16 @@ class RaceSetupTrace:
         return [(x, y, -z) for x, y, z in struct_iter_unpack("<3f", raw.raw)]
 
     def _quota_police_starts(self, handle, base: int, world: int) -> dict:
-        """Grid position and matrix of each human police driver, ahead of the leading racer."""
+        """Grid position and matrix of each human police driver, ahead of the leading racer.
+
+        With no police driver the AI cops are planned as if one waited there: from the grid they would hold
+        the racers before they have started.
+        """
         self.quota_patrol_targets = {}
         self.quota_patrols_placed = set()
         self.quota_patrol_since = None
         self.quota_patrol_spawns = None
-        self.quota_patrol_basis = None
+        self.quota_patrol_basis = self.quota_patrol_from = None
         nodes = self._spline_nodes(handle, base)
         rows = {}
         for slot in range(24):
@@ -4179,8 +4187,9 @@ class RaceSetupTrace:
         police = [rows[s][5] for s in sorted(self.quota_police_slots)
                   if s in rows and rows[s][0] and rows[s][5] < 24]   # every PC plans both drivers
         racers = [rows[s][5] for s in sorted(self.quota_speeder_slots) if s in rows and rows[s][5] < 24]
-        if not nodes or not police or not racers:
+        if not nodes or not racers or not police and not self.quota_ai_police:
             return {}
+        drivers = max(1, len(police))
         def grid_point(grid):
             words = read_words(handle, world + GRID_POSITION_OFFSET + grid * 12, 3)
             return unpack("<3f", pack("<3I", *words)) if words else None
@@ -4189,8 +4198,8 @@ class RaceSetupTrace:
             return {}
         patrols = sorted(self.quota_ai_police)
         lap = sum(dist(a, b) for a, b in zip(nodes, nodes[1:] + nodes[:1]))
-        leads = [QUOTA_POLICE_LEAD + index * min(QUOTA_SECOND_DRIVER, lap / 3) for index in range(len(police))]
-        leads += [leads[index % len(police)] + QUOTA_PATROL_LEAD + index // len(police) * QUOTA_POLICE_GAP
+        leads = [QUOTA_POLICE_LEAD + index * min(QUOTA_SECOND_DRIVER, lap / 3) for index in range(drivers)]
+        leads += [leads[index % drivers] + QUOTA_PATROL_LEAD + index // drivers * QUOTA_POLICE_GAP
                   for index in range(len(patrols))]
         plans = [plan_police_starts(nodes, points, 1, lead, 0) for lead in leads]
         if None in plans:
@@ -4210,7 +4219,12 @@ class RaceSetupTrace:
             starts[grid] = (pack("<3f", x, height, z), pack("<9f", *turn_matrix(base_matrix, *turn)))
         self.quota_patrol_targets = {
             slot: (position[0], lift, position[2], *turn_matrix(base_matrix, *turn))
-            for slot, (position, turn) in zip(patrols, places[len(police):])}
+            for slot, (position, turn) in zip(patrols, places[drivers:])}
+        if not police:
+            (x, _, z), _ = places[0]
+            road = self._road_height_ahead(nodes, points, front, leads[0])
+            self.quota_patrol_from = ((x, lift if road is None else road + QUOTA_CATCH_UP_CLEARANCE, z),
+                                      road is not None)
         self.quota_patrol_basis = nodes, base_matrix, places[0][1][2]
         return starts
 
@@ -4372,6 +4386,8 @@ class RaceSetupTrace:
             motion = self._body_motion(handle, body)
             cops.append(motion[0] if motion else None)
             landed.append(motion is not None and abs(motion[1][1]) < 1.0)
+        if not cops and self.quota_patrol_from:
+            cops, landed = [self.quota_patrol_from[0]], [self.quota_patrol_from[1]]
         if not all(landed) and now - self.quota_patrol_since < QUOTA_PATROL_WAIT / 2:
             return None                                   # a police driver is still dropping
         patrols = sorted(self.quota_patrol_targets)
@@ -4636,7 +4652,9 @@ class RaceSetupTrace:
             if page:
                 _write_data(handle, page, pack("<I", cars is not None))
         # Also without a sync: the scene hides every computer car, and its end crashed the game (VA 0x4FE521).
-        self._patch(handle, base, ARREST_SCENE, cars is not None)
+        # The 5 seconds of "busted" of a lone player hid him from quota_eliminate and then put him back in the race.
+        for rule in (ARREST_SCENE, ALONE_BUSTED_ON, ALONE_BUSTED_OFF):
+            self._patch(handle, base, rule, cars is not None)
 
     def _bust_with_a_cop(self, handle, address: int, args):
         """A pursuit that ends in an arrest after its last cop has left names police slot -1 (VA 0x4AC7B1), and

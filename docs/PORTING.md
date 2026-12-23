@@ -41,6 +41,7 @@ A probe must never re-arm the instruction it stands on; re-arm it from a second 
 | Arrest bar of the chased racer, its stars | VA 0x453A55, 0x453B0C | `8B C8 33 F6 3B CE`, `8B 45 F4 8B 4D FC` | `cuffo_code` |
 | Helicopter of the other PC | VA 0x4B4391, 0x4B1A60, 0x4B2550 | `E8 7A DE FF FF`, `56 8B F1 8A 86 D4 00 00 00`, `56 8B F1 E8 68 A6 01 00` | `helicopter_code` |
 | No single-player arrest scene | VA 0x4AC417 | `0F 8F 07 01 00 00` | `90 E9 07 01 00 00` |
+| A lone player stays busted | VA 0x4ABDF2, 0x4ABE56 | `75 44` | `EB 44` |
 | Four pursuits instead of two | 37 references, `SUSPECT_REFS` | table VA 0x7030B0, limits `cmp ax, 2` | new table, limits 4 |
 
 `python tools/emulate_patches.py <exe>` runs the patches on the real code in an

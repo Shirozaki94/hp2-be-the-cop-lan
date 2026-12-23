@@ -365,6 +365,7 @@ def main() -> int:
     e, driver, cops = Emulator(path), unit(9), (unit(0), unit(1))
     for rva, original in (*tr.COP_UNITS_CODE.items(), (tr.AI_DRIVE, tr.AI_DRIVE_CODE),
                           (tr.SPIKE_IMMUNE, tr.SPIKE_IMMUNE_CODE),
+                          *((rule[0], rule[1]) for rule in (tr.ARREST_SCENE, tr.ALONE_BUSTED_ON, tr.ALONE_BUSTED_OFF)),
                           *tr.CUFFO_CODE.items(), *tr.HELICOPTER_CODE.items(),
                           *tr.RADAR_CODE.items(), *tr.SIREN_CODE.items(),
                           *tr.RACER_SPIKES_CODE.items(), *tr.RACER_PAINT_CODE.items(),
