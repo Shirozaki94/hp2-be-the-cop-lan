@@ -78,6 +78,10 @@ Things that cost us time:
 
 Not seen in a race yet:
 
+- Any track but one: every logged race ran on the same Parkland route. Nothing in the mod is made for one track,
+  and the ground files of Alpine, Medit and Tropics load with its own reader (checked offline). The point-to-point
+  tracks (Scenic Drive, Tropical Sunset, Autumn Crossing, Mediterranean Paradise) end after one run, not by laps:
+  look at the finish there.
 - Alone as a racer: an arrest by being held still, after the crash fix of 23 December. Out by damage works.
 - A second roadblock call refused while one is out, and two calls in the same moment.
 - The same paint of AI racers on both PCs, F6 during a pursuit.
