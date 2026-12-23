@@ -1045,11 +1045,40 @@ def role_police_cars(racer_ids) -> list[int]:
     return [car for car in CAR_ORDER if car in pool]
 
 
+def quota_sent_car(car: int, racer_ids) -> int:
+    """The car to ask the host for when a player picks this police car.
+
+    The host takes the cars of the Choose Car list only (VA 0x4F4AB1: the race's class, never car 7). The police
+    cars of class 1 are class 2 cars and class 5 has only car 7: a racer's car of the class stands for each of
+    them, in the order of both tables, and quota_police_version turns it back.
+    """
+    if car in racer_ids:
+        return car
+    classes = {CAR_CLASSES[other] for other in racer_ids if other in CAR_CLASSES}
+    if len(classes) != 1:
+        return car
+    car_class = classes.pop()
+    pool = POLICE_BY_CLASS.get(car_class, ()) or QUOTA_DEFAULT_POLICE
+    stands = _stand_in_cars(car_class)
+    return stands[pool.index(car)] if car in pool else car
+
+
+def _stand_in_cars(car_class: int) -> tuple[int, ...]:
+    return tuple(car for car in RACERS_BY_CLASS[car_class] if car != CROWN_VICTORIA)
+
+
 def quota_police_version(car: int, fallback: int, setting: int) -> int:
-    """The chosen car as a police car when the race's class has its police version, else the random pick."""
+    """The police car of a player who chose Police: his car, the one it stands for, else the random pick."""
     car_class = _quota_class(setting)
-    pool = (POLICE_BY_CLASS.get(car_class, ()) or QUOTA_DEFAULT_POLICE) if car_class else PLAYER_POLICE_CARS
-    return car if car in pool else fallback
+    if not car_class:
+        return car if car in PLAYER_POLICE_CARS else fallback
+    pool = POLICE_BY_CLASS.get(car_class, ()) or QUOTA_DEFAULT_POLICE
+    if car in pool:
+        return car
+    # Only where no police car is on the host's list; elsewhere a racer's car is just that.
+    if not set(pool) & set(_stand_in_cars(car_class)):
+        return dict(zip(_stand_in_cars(car_class), pool)).get(car, fallback)
+    return fallback
 
 
 def _lan_lineup_random(car_ids: tuple[int, ...], group: bytes) -> Random:
@@ -6364,10 +6393,8 @@ class RaceSetupTrace:
                 car, = read_words(handle, context.ebp - 0x54, 1) or (None,)
                 sent = car
                 if result == ROLE_POLICE:
-                    if car == CROWN_VICTORIA:
-                        # The host refuses this car (VA 0x4F4ADD) and class 5 has no other police car: ask for a
-                        # racer's. The race setup makes the class's police car of it (quota_police_version).
-                        sent = next(iter(self.role_racer_ids or ()), RACERS_BY_CLASS[5][1])
+                    if car is not None and self.role_racer_ids:
+                        sent = quota_sent_car(car, self.role_racer_ids)
                         _write_data(handle, context.ebp - 0x54, pack("<I", sent))
                     _write_data(handle, context.ebp - 0x50, pack("<I", PLAYER_POLICE_SKIN))
                 self._quota_log({"probe": "role_choice", "role": "police" if result == ROLE_POLICE else "racer",

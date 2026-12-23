@@ -1735,9 +1735,22 @@ class QuotaTick(unittest.TestCase):
                 call.eax = tr.ROLE_POLICE
                 t._role_dialog(None, BASE, "role_select", 7, call)
                 self.assertEqual(g.mem.read_words(None, stack + 0x100 - 0x54, 2), (sent, tr.PLAYER_POLICE_SKIN))
-        # And the race setup of every PC makes the police car of it.
-        police, _ = tr._quota_cars((9, 17), 42, 4, 4)
-        self.assertEqual(tr.quota_police_version(9, police[0], 42), 7)
+
+    def test_the_host_accepts_every_police_choice(self):
+        # Its rule (VA 0x4F4AB1): a car of the race's class, or any without a class, but never car 7.
+        lists = [(39 + c - 2, c, [car for car in cars if car != 7]) for c, cars in tr.RACERS_BY_CLASS.items()]
+        self.assertEqual([tr._quota_class(setting) for setting, _, _ in lists], [1, 2, 3, 4, 5])
+        for setting, car_class, racers in lists:
+            choices = tr.role_police_cars(racers)
+            self.assertTrue(choices)
+            for car in choices:
+                sent = tr.quota_sent_car(car, racers)
+                self.assertIn(sent, racers)                                     # the class's own, not 7
+                self.assertEqual(tr.quota_police_version(sent, -1, setting), car)   # the picked car in the race
+        everything = [car for car in tr.CAR_ORDER if car != 7]
+        for car in tr.role_police_cars(everything):
+            self.assertEqual(tr.quota_sent_car(car, everything), car)
+            self.assertEqual(tr.quota_police_version(car, -1, 43), car)
 
     def test_police_list_follows_the_racers_class(self):
         self.assertEqual(tr.role_police_cars([5, 6, 20, 15, 0, 13]), [13, 5, 6, 20, 0])   # class 3

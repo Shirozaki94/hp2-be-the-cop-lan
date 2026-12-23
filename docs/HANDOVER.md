@@ -60,7 +60,7 @@ them. A human racer's damage and arrest are decided on his own PC.
 ## Change something
 
 1. Change the code. Values to tune are in the [Porting guide](PORTING.md#values-to-tune).
-2. `py -3 -m unittest discover -s tests` (117 tests, 1 skipped away from Windows).
+2. `py -3 -m unittest discover -s tests` (118 tests, 1 skipped away from Windows).
 3. For a code patch also `python tools/emulate_patches.py <exe>` (needs `unicorn` and `pefile`; 35 checks).
    After a change to starts, F6 or the racing line `python tools/check_tracks.py <game folder>` (24 layouts).
 4. If two different versions must not play together, raise `QUOTA_SIGNATURE`.
@@ -90,7 +90,7 @@ Not seen in a race yet:
   ahead of the grid. Out by damage works.
 - A second roadblock call refused while one is out, and two calls in the same moment.
 - The same paint of AI racers on both PCs, F6 during a pursuit.
-- Police in class 5 (Crown Victoria), from A99A19C2 on; on two PCs also how the other PC shows it.
+- Police in class 5 (Crown Victoria) and class 1 (Diablo, Murcielago), from 8C2C022B on; on two PCs also how the other PC shows it.
 - Three or more PCs. The line-up allows eight players, but police units are exchanged between two PCs only.
 
 Known limits:
