@@ -13,7 +13,7 @@ It adds **Be the Cop** to the LAN race types of PC build 242: up to 2 human poli
 - An arrested player sees the game's "Busted!" on his own screen.
 - F6 jumps ahead of the leading racer or of your suspect.
 
-**Status, 22 December 2026, version 57FF4060:** races on two PCs run to the end at 60 fps, with two police drivers and with police against a human racer. What changed and which bugs were fixed is in the [Changelog](CHANGELOG.md); what is still open is in the [Handover](docs/HANDOVER.md#open-points).
+**Status, 23 December 2026, version B1C8B02B:** races on two PCs run to the end at 60 fps, with two police drivers and with police against a human racer. What changed and which bugs were fixed is in the [Changelog](CHANGELOG.md); what is still open is in the [Handover](docs/HANDOVER.md#open-points).
 
 The mod runs on Windows against the identified 32-bit PC 242 build. It uses Python 3.10 or later and its standard library, changes the running game and a private copy of it, and never the installed game. The game itself is not included.
 

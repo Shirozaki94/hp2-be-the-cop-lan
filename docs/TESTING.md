@@ -107,6 +107,7 @@ The log should contain `lan_race_type_menu` when the list is built and `race_fac
 - Two police drivers start about 500 m apart, on the road, each with an AI cop ahead. The race has six racers and each cop has a backup car.
 - Damage of a human racer: `lan_quota_hit` never gives more than 20 % for one hit.
 - Damage: ram an AI racer in a pursuit. Each `lan_quota_ai_damage` has the jolt, the amount and the total; from 25, 50 and 75 % on it gets slower (`lan_quota_ai_speed`), at 100 % it is arrested. Driving close past it without touching adds nothing.
+- Alone as a racer: let the cops arrest you. The computer cars stay on the road and the race goes on.
 - Arrested racer: "Busted!" flashes on his screen for 5 s (`lan_quota_busted_text`).
 - Shared support: the numbers at the top left go down on both PCs with every call of a driver or an AI cop, and show the same (`lan_quota_support`, `left`). Stars still count only the calls of the pursuit they belong to.
 - One roadblock: with two police drivers, one calls it: two cars and a strip come, on both screens. The other driver's call is refused with a beep and costs nothing. After 60 s the strip is gone, the cars follow once the caller is 350 m away, and then either can call (`lan_quota_roadblock` taken and left, `lan_quota_roadblock_cars` on both PCs).

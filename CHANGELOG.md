@@ -4,7 +4,17 @@ What was added and which bugs were fixed, newest first. The **version** is the f
 SHA-256 of `Mod/trace_hp2_race_setup.py`; `actualizeaza-mod.bat` prints it, and both PCs need the same one.
 "Confirmed" means seen in a race on two PCs, on screen or in the logs of both.
 
-## 57FF4060 (22 December 2026), latest
+## B1C8B02B (23 December 2026), latest
+
+| Bug | Cause | Fix |
+| --- | --- | --- |
+| Alone on one PC as a racer: crash a few seconds after being busted (access violation at VA 0x4FE521) | The game's single-player arrest scene was switched off only with the LAN sync running. It hid every computer car, and when it ended the pursuit had no cop left: the bust routine (VA 0x4FB470) got police slot -1 | The scene is off in every Be the Cop race. A bust without a cop is given one (`_bust_with_a_cop`) |
+| A racer out by damage was still chased | His pursuit stayed open on his own PC | It is closed with his arrest |
+
+Not played yet. From the same session: the roadblock's end after 60 s and "Busted!" on the racer's screen are
+confirmed.
+
+## 57FF4060 (22 December 2026)
 
 Commits `87313f7`, `1317358`, `7ae48a1`.
 
@@ -15,7 +25,7 @@ Commits `87313f7`, `1317358`, `7ae48a1`.
   pursuit. Confirmed: six in one race, never two at once, complete on both screens.
 - The 10 backups, 10 helicopters and 10 roadblocks are one stock for all cops of both PCs. The numbers at the
   top left are the same on both. Confirmed.
-- An arrested human racer sees the game's own flashing "Busted!" for 5 s. Not seen in a race yet.
+- An arrested human racer sees the game's own flashing "Busted!" for 5 s. Confirmed on one PC.
 
 **Fixed**
 

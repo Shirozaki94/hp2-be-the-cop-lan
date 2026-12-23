@@ -1901,6 +1901,27 @@ class QuotaTick(unittest.TestCase):
         self.t._racer_rules(None, BASE, None)
         self.assertEqual(self.game.mem.read_words(None, 0x2001_0000, 1) + self.game.mem.read_words(None, 0x2002_0000, 1), (0, 0))
 
+    def test_no_arrest_scene_without_a_sync(self):
+        patches = []
+        self.t.sync = None
+        self.t.racer_spikes_page = self.t.racer_paint_page = self.t.roadblock_call_page = None
+        with mock.patch.object(type(self.t), "_patch", lambda s, h, b, patch, on: patches.append((patch, on))):
+            self.t._racer_rules(None, BASE, (0, 5))
+            self.t._racer_rules(None, BASE, None)
+        self.assertEqual(patches, [(tr.ARREST_SCENE, True), (tr.ARREST_SCENE, False)])
+
+    def test_an_arrest_without_a_cop_names_one(self):
+        stack = 0x2003_0000
+        self.t.quota_race, self.t.quota_all_police = True, frozenset({1, 2, 3, 4})
+        self.t.quota_local_police, self.t.quota_police_slots = None, frozenset()
+        for sync, cop in ((None, 1), (mock.Mock(), 2)):
+            self.t.sync, self.t.paired_pursuit, self.t.local_patrol_slots = sync, bool(sync), {2, 4}   # with two PCs one of this PC's
+            self.game.mem.put(stack, 0xFFFFFFFF, 0, 0)
+            args = self.t._bust_with_a_cop(None, stack, (0xFFFFFFFF, 0, 0))
+            self.assertEqual((args, self.game.mem.read_words(None, stack, 1)), ((cop, 0, 0), (cop,)))
+        self.assertEqual(self.t._bust_with_a_cop(None, stack, (3, 0, 0)), (3, 0, 0))
+        self.t.sync, self.t.paired_pursuit = None, False
+
     def test_two_pcs_each_run_their_own_ai_cop(self):
         self.t.quota_ai_police = frozenset({2, 3})
         self.t.quota_police_slots = frozenset({0, 1})

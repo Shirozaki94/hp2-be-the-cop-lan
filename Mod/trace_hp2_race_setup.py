@@ -4629,6 +4629,19 @@ class RaceSetupTrace:
         for page in (self.racer_spikes_page, self.roadblock_call_page):
             if page:
                 _write_data(handle, page, pack("<I", cars is not None))
+        # Also without a sync: the scene hides every computer car, and its end crashed the game (VA 0x4FE521).
+        self._patch(handle, base, ARREST_SCENE, cars is not None)
+
+    def _bust_with_a_cop(self, handle, address: int, args):
+        """A pursuit that ends in an arrest after its last cop has left names police slot -1 (VA 0x4AC7B1), and
+        the bust routine reads that car's roster row (VA 0x4FE521): crash. Name a police car of this PC."""
+        if not self.quota_race or args is None or args[0] < 24:
+            return args
+        cop = min((slot for slot in self.quota_all_police if not self._foreign_cop(slot)),
+                  default=min(self.quota_all_police, default=0))
+        _write_data(handle, address, pack("<I", cop))
+        self._quota_log({"probe": "lan_quota_bust_without_cop", "police_slot": cop, "suspect_slot": args[1]})
+        return cop, *args[1:]
 
     def _quota_start_map(self, handle, base: int, state: int, world: int):
         """Load the map around this PC's own start: the game has only the start line's sector and its neighbours."""
@@ -5149,7 +5162,7 @@ class RaceSetupTrace:
                 or self._quota_ai_call_action(handle, base, world))
 
     def _quota_finish_action(self, handle, base: int, now: float):
-        """A racer was arrested on another PC: end the pursuits he still has in this game, then take him out here.
+        """A racer was arrested on another PC, or is out by damage: end the pursuits he still has, take him out here.
 
         Without this the driver went on chasing the parked car of a player who was already out, and arrested
         him a second time.
@@ -5662,6 +5675,7 @@ class RaceSetupTrace:
         self.quota_applied.add((QUOTA_ARREST, target))
         self.quota_arrest_pending = (police if police < 14 else -1), local
         self.quota_busted.add(local)
+        self.quota_finish[local] = police, True, now + QUOTA_FINISH_SECONDS, False      # nobody goes on chasing him
         if self.sync is not None:
             event = self.sync.report_cop_event(QUOTA_ARREST, target, now)
             if event is not None:
@@ -6570,7 +6584,8 @@ class RaceSetupTrace:
                         self.quota_finished.add(quota_lap[0])
             quota_bust_args = None
             if name == "quota_bust":
-                quota_bust_args = read_words(handle, context.esp + 4, 3)
+                quota_bust_args = self._bust_with_a_cop(handle, context.esp + 4,
+                                                        read_words(handle, context.esp + 4, 3))
                 if (quota_bust_args is not None and not self.quota_replaying
                         and self._foreign_cop(quota_bust_args[0])):
                     # The copy of another PC's police car: that PC says whom its car arrests.

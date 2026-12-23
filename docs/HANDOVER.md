@@ -1,7 +1,7 @@
 # Handover
 
-Start here to take the project over, or to move its features into your own version. State of 22 December 2026,
-version 57FF4060.
+Start here to take the project over, or to move its features into your own version. State of 23 December 2026,
+version B1C8B02B.
 
 ## What you need
 
@@ -59,7 +59,7 @@ them. A human racer's damage and arrest are decided on his own PC.
 ## Change something
 
 1. Change the code. Values to tune are in the [Porting guide](PORTING.md#values-to-tune).
-2. `py -3 -m unittest discover -s tests` (111 tests, 1 skipped away from Windows).
+2. `py -3 -m unittest discover -s tests` (113 tests, 1 skipped away from Windows).
 3. For a code patch also `python tools/emulate_patches.py <exe>` (needs `unicorn` and `pefile`; 35 checks).
 4. If two different versions must not play together, raise `QUOTA_SIGNATURE`.
 5. Play, bring the second PC's log with `upload-log.bat` and `download-log.bat`, and compare both files in
@@ -69,7 +69,8 @@ Things that cost us time:
 
 - A probe must not re-arm the instruction it stands on: the game hangs while loading.
 - Every breakpoint in a frame costs time. What runs in each frame should be a code patch.
-- Leave the single-player arrest scene off on LAN (VA 0x4AC417): it switches every computer car off.
+- Leave the single-player arrest scene off (VA 0x4AC417), also alone on one PC: it switches every computer car
+  off, and its end crashed the game.
 - Copies of the other PC's cars look idle to the game. Its own picks must skip them.
 - An address found by the disassembler can lie inside an instruction. Check the original bytes first.
 
@@ -77,9 +78,8 @@ Things that cost us time:
 
 Not seen in a race yet:
 
-- "Busted!" on an arrested human racer's screen. Log: `lan_quota_busted_text`.
-- A second roadblock call refused while one is out, its end after 60 s (so far each ended with its pursuit, the
-  longest after 48 s), and two calls in the same moment.
+- A race alone as a racer to its end, after the crash fix of 23 December.
+- A second roadblock call refused while one is out, and two calls in the same moment.
 - The same paint of AI racers on both PCs, tyre repair of a human racer, F6 during a pursuit.
 - Three or more PCs. The line-up allows eight players, but police units are exchanged between two PCs only.
 
