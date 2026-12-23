@@ -437,10 +437,10 @@ QUOTA_CATCH_UP_CHASE_LEADS = (150.0, 130.0, 170.0, 110.0, 190.0)
 COP_ARREST_DISTANCE = 15.0
 COP_ARREST_SPEED = 10.0
 COP_ARREST_STEPS = 180  # 3 seconds of game simulation
-# Human racers are busted by damage, as in the PS2 Cops vs Racers, by the rules of the AI racers below: the
+# Human racers are busted by damage, as in the PS2 Cops vs Racers, much as the AI racers below: the
 # racer's own PC watches every police car (human or AI). A hit is the jolt his car takes with a police car
 # touching it (contact starts below QUOTA_CONTACT metres between the cars' centres and ends beyond
-# QUOTA_CONTACT_END), at most AI_HIT_MOST %. Copies of the other PC's cars may push him without a jolt, so a
+# QUOTA_CONTACT_END), at most QUOTA_HIT_MOST %. Copies of the other PC's cars may push him without a jolt, so a
 # new contact counts at least QUOTA_TOUCH_RATE % per km/h of closing speed above QUOTA_HIT_FLOOR, at most
 # QUOTA_TOUCH_MOST. Being held in contact below QUOTA_PIN_SPEED adds QUOTA_PIN_RATE % a second.
 # At 100 % the racer is busted; the police car with the most damage makes the arrest.
@@ -451,7 +451,12 @@ QUOTA_TOUCH_RATE = 0.25
 QUOTA_TOUCH_MOST = 10.0
 QUOTA_TOUCH_REACH = 2.0        # metres: cars whose centres would pass farther apart than this do not touch
 QUOTA_PIN_SPEED = 8.0          # m/s, about 29 km/h
-QUOTA_PIN_RATE = 25.0
+QUOTA_PIN_RATE = 15.0
+QUOTA_HIT_RATE = 0.385         # % per km/h of jolt above AI_HIT_FLOOR: the most from 30 km/h on
+QUOTA_HIT_MOST = 10.0
+QUOTA_ROADBLOCK_DAMAGE = 15.0
+QUOTA_REPAIR_RATE = 1.5        # % a second, once nobody has chased or touched him for QUOTA_REPAIR_WAIT
+QUOTA_REPAIR_WAIT = 10.0
 COP_ARREST_MAX_GAP = 15
 # Damage of the AI racers, kept by the PC that owns them. A hit is the jolt itself: how much the racer's
 # horizontal speed changes beyond what driving can do (AI_HIT_GRIP) with a police car within
@@ -460,7 +465,7 @@ AI_HIT_GRIP = 35.0             # m/s2
 AI_HIT_WINDOW = 0.25           # seconds without a jolt that end a hit
 AI_HIT_FLOOR = 4.0             # km/h of jolt that do nothing
 AI_HIT_RATE = 0.75             # % per km/h of jolt above it
-AI_HIT_MOST = 20.0             # % of one hit
+AI_HIT_MOST = 15.0             # % of one hit
 AI_HIT_BY_AI = 0.5             # hits of AI cops and backup cars count half
 AI_ROADBLOCK_DAMAGE = 20.0     # crashing into a roadblock car; its spikes only burst tyres
 AI_ROADBLOCK_JOLT = 10.0       # km/h of jolt that make it a crash into the roadblock
@@ -1519,7 +1524,7 @@ class RaceSetupTrace:
         self.quota_damage_at = None
         self.quota_damage_logged = 0
         self.quota_damage_done = set()
-        self.quota_hurt = self.quota_hit = None
+        self.quota_hurt = self.quota_hit = self.quota_safe_since = None
         self.quota_laps = {}
         self.quota_catch_up_held = False
         self.quota_catch_up_at = float("-inf")
@@ -1548,6 +1553,7 @@ class RaceSetupTrace:
         self.radar_listed = None
         self.sirens_at = 0.0
         self.sirens_logged = None
+        self.quota_safe_since = None        # since when nobody chases or touches him
         self.quota_hurt = None              # this PC's human racer: (velocity, point) of the last look
         self.quota_hit = None
         self.quota_patrol_basis = None
@@ -3972,7 +3978,7 @@ class RaceSetupTrace:
         self.quota_damage_at = None
         self.quota_damage_logged = 0
         self.quota_damage_done = set()
-        self.quota_hurt = self.quota_hit = None
+        self.quota_hurt = self.quota_hit = self.quota_safe_since = None
         self.quota_laps = {}
         # The host sends the AI patrol's pose and the others place their copy (physical patrols).
         self.police_rows = tuple(config + 0xF8 + s * 0x54 for s in sorted(police_slots))
@@ -5647,20 +5653,24 @@ class RaceSetupTrace:
         self.quota_hit = hit
         if hit and now - hit["at"] >= AI_HIT_WINDOW:
             self.quota_hit = None
-            amount = max(min(AI_HIT_MOST, (hit["jolt"] - AI_HIT_FLOOR) * AI_HIT_RATE),
+            amount = max(min(QUOTA_HIT_MOST, (hit["jolt"] - AI_HIT_FLOOR) * QUOTA_HIT_RATE),
                          min(QUOTA_TOUCH_MOST, (hit["closing"] - QUOTA_HIT_FLOOR) * QUOTA_TOUCH_RATE), 0.0)
             if hit["blocking"] and max(hit["jolt"], hit["closing"]) >= AI_ROADBLOCK_JOLT:
-                amount = AI_ROADBLOCK_DAMAGE
+                amount = QUOTA_ROADBLOCK_DAMAGE
             elif hit["by"] not in self.quota_police_slots:
                 amount *= AI_HIT_BY_AI
             self._quota_hurt_by(hit["by"], amount, "roadblock" if hit["blocking"] else "hit", hit)
+        if self.quota_own_stars is not None or touching or self.quota_hit:
+            self.quota_safe_since = None
+        elif self.quota_safe_since is None:
+            self.quota_safe_since = now
         holding = [row for row in touching if not row[2]]       # a parked roadblock car holds nobody
         if holding and own_speed < QUOTA_PIN_SPEED and dt:
             _, nearest, _ = min(holding)
             self.quota_damage[nearest] = self.quota_damage.get(nearest, 0.0) + QUOTA_PIN_RATE * dt
-        elif self.quota_own_stars is None and not touching and not self.quota_hit and self.quota_damage:
-            total = sum(self.quota_damage.values())       # nobody chases him: repaired like the AI racers
-            keep = max(0.0, total - AI_REPAIR_RATE * dt) / total
+        elif self.quota_damage and self.quota_safe_since is not None and now - self.quota_safe_since >= QUOTA_REPAIR_WAIT:
+            total = sum(self.quota_damage.values())
+            keep = max(0.0, total - QUOTA_REPAIR_RATE * dt) / total
             self.quota_damage = {cop: part * keep for cop, part in self.quota_damage.items()} if keep else {}
         total = sum(self.quota_damage.values())
         if int(total // 10) != self.quota_damage_logged // 10 and total < 100:

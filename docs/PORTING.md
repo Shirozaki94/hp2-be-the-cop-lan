@@ -181,10 +181,13 @@ All are constants at the top of `Mod/trace_hp2_race_setup.py`.
 | `QUOTA_ROADBLOCK_SECONDS`, `QUOTA_ROADBLOCK_MOST` | 60, 75 s | longest use of the roadblock; the second while a racer is near |
 | `QUOTA_LOSE_DISTANCE`, `QUOTA_LOSE_SECONDS` | 250 m, 5 s | suspect lost |
 | `QUOTA_BUST_SPEED`, `QUOTA_BUST_TIME` | 18.6 mph, 2 s | the game's arrest; stock 10 mph, 3 s |
-| `AI_HIT_FLOOR`, `AI_HIT_RATE`, `AI_HIT_MOST` | 4 km/h, 0.75 %, 20 % | damage of a hit |
+| `AI_HIT_FLOOR`, `AI_HIT_RATE`, `AI_HIT_MOST` | 4 km/h, 0.75 %, 15 % | damage of a hit, AI racer |
+| `QUOTA_HIT_RATE`, `QUOTA_HIT_MOST` | 0.385 %, 10 % | damage of a hit, human racer |
+| `QUOTA_ROADBLOCK_DAMAGE` | 15 % | crashing into a roadblock car, human racer |
+| `QUOTA_REPAIR_RATE`, `QUOTA_REPAIR_WAIT` | 1.5 % a second, 10 s | human racer, after that long without a pursuit |
 | `AI_HIT_BY_AI` | 0.5 | hits of AI cops and backup |
-| `AI_ROADBLOCK_DAMAGE` | 20 % | crashing into a roadblock car; spikes only burst tyres |
-| `AI_REPAIR_RATE` | 1 % a second | without a pursuit |
+| `AI_ROADBLOCK_DAMAGE` | 20 % | crashing into a roadblock car, AI racer; spikes only burst tyres |
+| `AI_REPAIR_RATE` | 1 % a second | AI racer without a pursuit |
 | `AI_DAMAGE_SPEED` | 93, 85, 75 % | speed from 25, 50, 75 % damage |
 | `TYRE_REPAIR_SECONDS` | 15 s | without a pursuit |
 

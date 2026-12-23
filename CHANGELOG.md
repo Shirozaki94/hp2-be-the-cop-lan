@@ -4,7 +4,19 @@ What was added and which bugs were fixed, newest first. The **version** is the f
 SHA-256 of `Mod/trace_hp2_race_setup.py`; `actualizeaza-mod.bat` prints it, and both PCs need the same one.
 "Confirmed" means seen in a race on two PCs, on screen or in the logs of both.
 
-## B1C8B02B (23 December 2026), latest
+## 98F8D902 (24 December 2026), latest
+
+New damage values, a balance of the two sides. Not played yet.
+
+| | Before, all racers | Human racer | AI racer |
+| --- | --- | --- | --- |
+| Hit by a police driver, at most | 20 % | 10 %, from 30 km/h of jolt on | 15 % |
+| Hit by an AI cop or backup car, at most | 10 % | 5 % | 7.5 % |
+| Crash into a roadblock car | 20 % | 15 % | 20 % |
+| Held in contact below 29 km/h | 25 % a second | 15 % a second | does not apply |
+| Repair without a pursuit | 1 % a second | 1.5 % a second, after 10 s | 1 % a second |
+
+## B1C8B02B (23 December 2026)
 
 | Bug | Cause | Fix |
 | --- | --- | --- |

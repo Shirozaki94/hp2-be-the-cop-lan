@@ -1026,18 +1026,18 @@ class QuotaTick(unittest.TestCase):
             step(30.0, cop=50.0)                        # a wall, nobody near: no hit
             step(30.0, dt=0.3)
             self.assertEqual(damage(), 0.0)
-            step(22.0)                                  # rammed: 8 m/s in one step
-            step(22.0, dt=0.3)
-            self.assertAlmostEqual(damage(), ((8 - 35 / 60) * 3.6 - 4) * 0.75, places=3)
+            step(24.0)                                  # rammed: 6 m/s in one step
+            step(24.0, dt=0.3)
+            self.assertAlmostEqual(damage(), ((6 - 35 / 60) * 3.6 - 4) * 0.75, places=3)
             put(ACTORS[1] + tr.FLAT_TYRES, 1)           # spikes: a flat tyre, no damage
-            step(22.0)
-            self.assertAlmostEqual(damage(), 17.025, places=3)
+            step(24.0)
+            self.assertAlmostEqual(damage(), 11.625, places=3)
             step(2.0)                                   # rammed again, as much as one hit can do
             step(2.0, dt=0.3)
-            self.assertAlmostEqual(damage(), 17.025 + tr.AI_HIT_MOST, places=3)
+            self.assertAlmostEqual(damage(), 11.625 + tr.AI_HIT_MOST, places=3)
             self.assertEqual(shares[-1], {controller: 0.93})
             action = None
-            for speed in (10.0, 40.0, 10.0, 40.0):
+            for speed in (10.0, 40.0, 10.0, 40.0, 10.0):
                 step(speed)
                 action = step(speed, dt=0.3) or action
             self.assertEqual(shares[-1], {controller: 0.75})
@@ -1164,30 +1164,31 @@ class QuotaTick(unittest.TestCase):
         self.damage(now + 0.4)
         return sum(self.t.quota_damage.values())
 
-    def test_human_racer_is_hurt_like_an_ai_racer(self):
+    def test_human_racer_is_hurt_by_hits(self):
         self.t.quota_all_police, self.t.quota_police_slots = frozenset({0}), frozenset({0})
         self.t.quota_own_stars = 1                                          # chased: no repair
         self.assertAlmostEqual(self.hit(1.0), tr.QUOTA_TOUCH_MOST)          # 72 km/h closing, no jolt: a push
         self.t.quota_damage = {}
-        jolt = (10.0 - tr.AI_HIT_GRIP * 0.02) * 3.6
-        self.assertAlmostEqual(self.hit(2.0, pushed=10.0), min(20.0, (jolt - tr.AI_HIT_FLOOR) * tr.AI_HIT_RATE))
+        jolt = (6.0 - tr.AI_HIT_GRIP * 0.02) * 3.6
+        self.assertAlmostEqual(self.hit(2.0, police=(-8.0, 0.0, 30.0), pushed=6.0),
+                               (jolt - tr.AI_HIT_FLOOR) * tr.QUOTA_HIT_RATE)           # below the most a hit can do
         self.t.quota_damage = {}
-        self.assertEqual(self.hit(3.0, police=(-90.0, 0.0, 30.0), pushed=40.0), tr.AI_HIT_MOST)  # never a bust at once
+        self.assertEqual(self.hit(3.0, police=(-90.0, 0.0, 30.0), pushed=40.0), tr.QUOTA_HIT_MOST)  # never a bust at once
         self.t.quota_damage = {}
         self.assertEqual(self.hit(4.0, side=(4.9, 0.0, 0.0), police=(0.0, 0.0, -40.0)), 0.0)     # driving past
         self.t.quota_police_slots, self.t.quota_ai_police = frozenset(), frozenset({0})
         self.game.mem.put(BODIES[0] + tr.BODY_SHOWN, 1)
-        self.assertEqual(self.hit(5.0, pushed=40.0), tr.AI_HIT_MOST * tr.AI_HIT_BY_AI)           # an AI cop: half
+        self.assertEqual(self.hit(5.0, pushed=40.0), tr.QUOTA_HIT_MOST * tr.AI_HIT_BY_AI)        # an AI cop: half
         self.t.quota_police_slots, self.t.quota_ai_police = frozenset({0}), frozenset()
         self.t.quota_damage = {}
-        for number in range(5):
+        for number in range(10):
             self.assertIsNone(self.t.quota_arrest_pending)
             self.hit(10.0 + number, pushed=40.0)
-        self.assertEqual(self.t.quota_arrest_pending, (0, 1))               # five full hits
+        self.assertEqual(self.t.quota_arrest_pending, (0, 1))               # ten full hits
         self.assertIn((tr.QUOTA_ARREST, tr.quota_target(0, 1)), self.t.quota_applied)
 
     def test_roadblock_with_two_cars_and_spikes(self):
-        """The strip bursts tyres and costs nothing; only hitting a car costs AI_ROADBLOCK_DAMAGE."""
+        """The strip bursts tyres and costs nothing; only hitting a car costs QUOTA_ROADBLOCK_DAMAGE."""
         self.t.quota_all_police, self.t.quota_police_slots = frozenset({0, 7}), frozenset({7})
         self.t.quota_roadblock_slots = frozenset({0})
         self.t.quota_own_stars = 1
@@ -1209,7 +1210,7 @@ class QuotaTick(unittest.TestCase):
         with mock.patch.object(type(self.t), "_human_actor",
                                staticmethod(lambda h, w, slot: (0, 0) if slot == 7 else real(h, w, slot))):
             self.assertEqual(drive(3.5, 1.0), 0.0)                     # through the gap, over the spikes
-            self.assertEqual(drive(0.0, 5.0), tr.AI_ROADBLOCK_DAMAGE)  # into the car, flat tyres and all
+            self.assertEqual(drive(0.0, 5.0), tr.QUOTA_ROADBLOCK_DAMAGE)  # into the car, flat tyres and all
 
     def test_human_racer_is_repaired(self):
         self.t.quota_all_police = self.t.quota_police_slots = frozenset({0})
@@ -1222,7 +1223,16 @@ class QuotaTick(unittest.TestCase):
         self.t.quota_own_stars = None                                       # he got away
         for step in range(40):
             self.damage(1.5 + step * 0.25)
-        self.assertAlmostEqual(self.t.quota_damage[0], 20.0 - 10.0 * tr.AI_REPAIR_RATE, places=1)
+        self.assertEqual(self.t.quota_damage, {0: 20.0})                    # not yet: 10 s first
+        self.t.quota_own_stars = 0
+        self.damage(11.5)                                                   # chased again: 10 s from the start
+        self.t.quota_own_stars = None
+        for step in range(41):
+            self.damage(11.75 + step * 0.25)
+        self.assertAlmostEqual(self.t.quota_damage[0], 20.0 - 0.25 * tr.QUOTA_REPAIR_RATE, places=3)
+        for step in range(16):
+            self.damage(22.0 + step * 0.25)
+        self.assertAlmostEqual(self.t.quota_damage[0], 20.0 - 4.25 * tr.QUOTA_REPAIR_RATE, places=3)
 
     def test_human_racer_drives_on_with_flat_tyres(self):
         """The game would hold his brake 600 ticks after the tyres burst."""
@@ -1289,7 +1299,11 @@ class QuotaTick(unittest.TestCase):
         for _ in range(17):
             self.damage(now)
             now += 0.25
-        self.assertEqual(self.t.quota_arrest_pending, (0, 1))               # 25 % a second, 4 s
+        self.assertIsNone(self.t.quota_arrest_pending)                      # 4 s: not yet
+        for _ in range(12):
+            self.damage(now)
+            now += 0.25
+        self.assertEqual(self.t.quota_arrest_pending, (0, 1))               # 15 % a second, 7 s
 
     def tick(self):
         result = self.t._quota_tick(None, BASE, STATE, WORLD, 200.0)

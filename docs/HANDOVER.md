@@ -1,7 +1,7 @@
 # Handover
 
-Start here to take the project over, or to move its features into your own version. State of 23 December 2026,
-version B1C8B02B.
+Start here to take the project over, or to move its features into your own version. State of 24 December 2026,
+version 98F8D902.
 
 ## What you need
 
@@ -78,6 +78,7 @@ Things that cost us time:
 
 Not seen in a race yet:
 
+- The damage values of 24 December.
 - Any track but one: every logged race ran on the same Parkland route. Nothing in the mod is made for one track,
   and the ground files of Alpine, Medit and Tropics load with its own reader (checked offline). The point-to-point
   tracks (Scenic Drive, Tropical Sunset, Autumn Crossing, Mediterranean Paradise) end after one run, not by laps:
