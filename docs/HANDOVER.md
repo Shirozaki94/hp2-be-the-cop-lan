@@ -78,9 +78,9 @@ Things that cost us time:
 
 Not seen in a race yet:
 
-- A race alone as a racer to its end, after the crash fix of 23 December.
+- Alone as a racer: an arrest by being held still, after the crash fix of 23 December. Out by damage works.
 - A second roadblock call refused while one is out, and two calls in the same moment.
-- The same paint of AI racers on both PCs, tyre repair of a human racer, F6 during a pursuit.
+- The same paint of AI racers on both PCs, F6 during a pursuit.
 - Three or more PCs. The line-up allows eight players, but police units are exchanged between two PCs only.
 
 Known limits:

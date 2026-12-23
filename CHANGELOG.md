@@ -11,8 +11,10 @@ SHA-256 of `Mod/trace_hp2_race_setup.py`; `actualizeaza-mod.bat` prints it, and 
 | Alone on one PC as a racer: crash a few seconds after being busted (access violation at VA 0x4FE521) | The game's single-player arrest scene was switched off only with the LAN sync running. It hid every computer car, and when it ended the pursuit had no cop left: the bust routine (VA 0x4FB470) got police slot -1 | The scene is off in every Be the Cop race. A bust without a cop is given one (`_bust_with_a_cop`) |
 | A racer out by damage was still chased | His pursuit stayed open on his own PC | It is closed with his arrest |
 
-Not played yet. From the same session: the roadblock's end after 60 s and "Busted!" on the racer's screen are
-confirmed.
+Played on 23 December, alone as a racer: busted by damage, "Busted!" shown, the race went on for minutes at 60 fps
+and two AI racers were arrested after that, no crash. An arrest of the player by holding him still, which started
+the scene in the crashed race, did not happen in it. Also confirmed that day: the roadblock's end after 60 s, and
+the tyre repair of a human racer.
 
 ## 57FF4060 (22 December 2026)
 
