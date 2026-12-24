@@ -36,6 +36,8 @@ The host validates F8 against both drivers' native physics and race records for 
 
 The host's server configuration dialog fills its Race Type toggle at VA `0x484141`–`0x4842A5` with two hard-coded items: text `0x13` with value 0 and text `0x16` with value 1. On Accept, VA `0x484B43` copies the selected value into the launch configuration at `+0x38` as the race kind. The lobby names race kinds at VA `0x4987D0`: 0 Single Race, 1 Lap Knockout, 2 Tournament, 3 Time Trial, 4 and 10 Quota (text `0x2BD`, "Be the Cop"), 5 Free Run, 6 Cop vs. Perp, 7 Point to Point, 8 Endurance, 9 Pursuit and Capture, 11 Advanced Pursuit and Capture, 12 Fox and 13 Hound.
 
+On a point-to-point track (ids 2, 5, 8, 11) the dialog's paint (VA `0x4849BD`) and the host's option routine (VA `0x4F360B`, `0x4F3490`) force race kind 0. `race_type_code` changes both when the dialog first opens: the toggle stays enabled and skips Lap Knockout, and the host keeps kind 10.
+
 The race factory at VA `0x501240` dispatches LAN races (subtype 5) to VA `0x5026B0`. That table builds kind 10 with the single-player Quota constructor at VA `0x4FB400`. Kinds 4, 6 and 8 fall back to the base race at VA `0x4F9AE0`, so Cop vs. Perp has no LAN constructor on PC.
 
 `--lan-be-the-cop-menu` stops at VA `0x484288` after the stock items. It replays the Lap Knockout item block from VA `0x4841EA` once and replaces the pushed text id at VA `0x484209` with `0x2BD` and the value at VA `0x484218` with 10.

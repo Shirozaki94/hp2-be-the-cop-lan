@@ -219,6 +219,44 @@ class Emulator:
         assert self.uc.reg_read(UC_X86_REG_EDX) == self.get(cop + 0x24C)          # the radio line follows it
         return self.get(cop + 0x24C)
 
+    def race_type(self, track, *picks):
+        """(type shown, can be changed, laps) after the options dialog's paint, for each type picked in turn."""
+        dialog, tracks, types, laps, most = (0x101A0000 + i * 0x200 for i in range(5))
+        for rva, code in ((tr.TOGGLE_VALUE, "8b4118c3"), (tr.TOGGLE_SET_VALUE, "8b442404894118c20400"),
+                          (tr.GUI_ENABLE, "8b44240489411cc20400")):
+            self.write(BASE + rva, bytes.fromhex(code))
+        self.put(dialog + 0x148, most)
+        self.put(tracks + 0x18, track)
+        self.put(laps + 0x18, 3)
+        self.put(most + 0x18, 6)
+        shown = []
+        for pick in picks:
+            self.put(types + 0x18, pick)
+            for register, value in ((UC_X86_REG_ESP, STACK + 0x8000), (UC_X86_REG_ESI, dialog), (UC_X86_REG_ECX, tracks),
+                                    (UC_X86_REG_EDI, types), (UC_X86_REG_EBX, laps)):
+                self.uc.reg_write(register, value)
+            self.uc.emu_start(0x48495B, 0x4849EB, count=2000)
+            assert self.uc.reg_read(UC_X86_REG_EIP) == 0x4849EB and self.uc.reg_read(UC_X86_REG_ESP) == STACK + 0x8000
+            assert (self.uc.reg_read(UC_X86_REG_ESI), self.uc.reg_read(UC_X86_REG_EDI),
+                    self.uc.reg_read(UC_X86_REG_EBX)) == (dialog, types, laps)
+            shown.append((self.get(types + 0x18), self.get(types + 0x1C), self.get(laps + 0x18)))
+        return shown
+
+    def host_type(self, track, kind):
+        """(race type, laps) the host sets for this pick: VA 0x4F35C0 to where the type goes into the config."""
+        server, config, frame = 0x101A0000, 0x101A1000, STACK + 0x9000
+        self.write(BASE + tr.SET_RACE_OPTION, bytes.fromhex("8b442408a300f01a10c20800"))      # [0x101AF000] = value
+        self.put(server + 0x38, kind)
+        self.put(server + 0x48, 4)
+        self.put(frame - 0x10, track)
+        for register, value in ((UC_X86_REG_ESP, STACK + 0x8000), (UC_X86_REG_EBP, frame), (UC_X86_REG_EBX, server),
+                                (UC_X86_REG_ESI, config), (UC_X86_REG_EDI, 0)):
+            self.uc.reg_write(register, value)
+        self.uc.emu_start(0x4F35C0, 0x4F3619, count=2000)
+        assert self.uc.reg_read(UC_X86_REG_EIP) == 0x4F3619 and self.uc.reg_read(UC_X86_REG_ESP) == STACK + 0x8000
+        assert (self.uc.reg_read(UC_X86_REG_EBX), self.uc.reg_read(UC_X86_REG_ESI)) == (server, config)
+        return self.get(server + 0x38), self.get(0x101AF000)
+
     def paint(self, slot, count):
         """The paint number the AI spawn takes for this slot's car with so many paints; no paint of its own (type 77)."""
         record, frame = 0x101A0000, STACK + 0x9000
@@ -478,6 +516,27 @@ def main() -> int:
     check("map: remote police driver idle, chasing", [e.icon(6, 0, remote=(1,)), e.icon(6, 1, remote=(0, 0, 1))],
           [(dark, cop), (blue, cop)])
     check("map: remote racer, AI racer", [e.icon(6, 0, remote=(0, 0)), e.icon(0, 0)], [(0xFFFFFFFF, racer_icon)] * 2)
+    saved = {rva: bytes(e.uc.mem_read(BASE + rva, 16)) for rva in (tr.TOGGLE_VALUE, tr.TOGGLE_SET_VALUE, tr.GUI_ENABLE,
+                                                                    tr.SET_RACE_OPTION)}
+    check("stock: Be the Cop on a point-to-point track", e.race_type(5, 10), [(0, 0, 1)])
+    check("stock host: Be the Cop on a point-to-point track", e.host_type(5, 10), (0, 1))
+    page = 0x101C8000
+    code, jumps = tr.race_type_code(page + 0x100, BASE, page)
+    e.write(page + 0x100, code)
+    for rva, patch in jumps.items():
+        e.expect(rva, tr.RACE_TYPE_SPRINT_CODE[rva])
+        e.write(BASE + rva, patch)
+    e.put(page, -1)
+    check("the four point-to-point tracks: Be the Cop stays, one lap", [e.race_type(t, 10) for t in (2, 5, 8, 11)],
+          [[(10, 1, 1)]] * 4)
+    check("Single Race, next, next, back: Lap Knockout is passed over", e.race_type(5, 0, 1, 10, 1),
+          [(0, 1, 1), (10, 1, 1), (10, 1, 1), (0, 1, 1)])
+    check("a circuit: every type, laps free but in Lap Knockout", e.race_type(4, 10, 1, 0), [(10, 1, 3), (1, 1, 5), (0, 1, 5)])
+    check("host: Be the Cop, Lap Knockout, Single Race point to point; Be the Cop on a circuit",
+          [e.host_type(11, 10), e.host_type(8, 1), e.host_type(2, 0), e.host_type(4, 10)], [(10, 1), (0, 1), (0, 1), (10, 4)])
+    check("Lap Knockout on a circuit, then a point-to-point track", e.race_type(5, 1), [(0, 1, 1)])
+    for rva, stock in saved.items():
+        e.write(BASE + rva, stock)
     print(f"{sum(results)} of {len(results)} as expected")
     return 0 if all(results) else 1
 

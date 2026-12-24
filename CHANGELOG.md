@@ -4,7 +4,15 @@ What was added and which bugs were fixed, newest first. The **version** is the f
 SHA-256 of `Mod/trace_hp2_race_setup.py`; `actualizeaza-mod.bat` prints it, and both PCs need the same one.
 "Confirmed" means seen in a race on two PCs, on screen or in the logs of both.
 
-## A3561EA3 (24 December 2026), latest
+## FA4917D8 (24 December 2026), latest
+
+| Bug | Cause | Fix |
+| --- | --- | --- |
+| Be the Cop could not be picked on Scenic Drive, Tropical Sunset, Autumn Crossing and Mediterranean Paradise | On a point-to-point track the host's options dialog sets the race type to Single Race and locks it (VA 0x4849CF), and the host does the same on Accept (VA 0x4F3616). It is meant for Lap Knockout, which needs laps | The race type stays free there and only Lap Knockout is passed over; the host keeps Be the Cop. The race has one lap, as every race on these tracks |
+
+So no Be the Cop race has run on these four tracks yet: the earlier entries about them come from the track files.
+
+## A3561EA3 (24 December 2026)
 
 | Bug | Cause | Fix |
 | --- | --- | --- |

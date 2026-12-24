@@ -60,7 +60,7 @@ them. A human racer's damage and arrest are decided on his own PC.
 ## Change something
 
 1. Change the code. Values to tune are in the [Porting guide](PORTING.md#values-to-tune).
-2. `py -3 -m unittest discover -s tests` (122 tests, 1 skipped away from Windows).
+2. `py -3 -m unittest discover -s tests` (123 tests, 1 skipped away from Windows).
 3. For a code patch also `python tools/emulate_patches.py <exe>` (needs `unicorn` and `pefile`; 35 checks).
    After a change to starts, F6 or the racing line `python tools/check_tracks.py <game folder>` (24 layouts).
 4. If two different versions must not play together, raise `QUOTA_SIGNATURE`.
@@ -83,7 +83,7 @@ Things that cost us time:
 Not seen in a race yet:
 
 - The damage values of 24 December for a human racer in a longer pursuit; those of AI racers are confirmed.
-- Any point-to-point track (Scenic Drive, Tropical Sunset, Autumn Crossing, Mediterranean Paradise). All 24
+- From FA4917D8 on, before that they could not be picked: any point-to-point track (Scenic Drive, Tropical Sunset, Autumn Crossing, Mediterranean Paradise). All 24
   layouts pass `tools/check_tracks.py`, and circuits were raced in all four worlds. Point to point the
   game reports one lap, at the finish (VA 0x4C2E24), and that ends the race for the racer.
 - Alone as a racer, from C24909B4 on: an arrest by being held still ends his race with "Busted!", and the AI cops start

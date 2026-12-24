@@ -591,6 +591,32 @@ class RaceTypeMenu(unittest.TestCase):
         t._race_type_menu(None, BASE, "race_type_items_rearm", ctx)
         self.assertIn(BASE + tr.RACE_TYPE_ITEMS_ADDED, armed)
 
+    def test_the_type_stays_free_point_to_point(self):
+        page = 0x2000_0000
+        code, jumps = tr.race_type_code(page + 0x100, BASE, page)
+        self.assertEqual({rva: len(patch) for rva, patch in jumps.items()},
+                         {rva: len(stock) for rva, stock in tr.RACE_TYPE_SPRINT_CODE.items()})
+        g = Game(0)
+        read = lambda h, a, b, n, _: ctypes.memmove(b, bytes(g.mem.bytes[a + i] for i in range(n)), n) or 1
+        with PatchedModule(g), tempfile.TemporaryDirectory() as d, mock.patch.object(tr, "read_process", read), \
+                mock.patch.object(tr, "flush_instruction_cache", lambda *a: 1), \
+                mock.patch.object(tr, "virtual_alloc", lambda *a: page):
+            t = tr.RaceSetupTrace(Path(d) / "r.jsonl", lan_be_the_cop_menu=True)
+            for rva, stock in tr.RACE_TYPE_SPRINT_CODE.items():
+                g.mem.write_data(None, BASE + rva, stock)
+            for _ in range(2):                                   # the dialog can be opened again
+                g.mem.put(page, 10)
+                self.run_dialog(t, g, self.armed(t))
+                self.assertEqual(g.mem.read_words(None, page, 1), (0xFFFF_FFFF,))
+            for rva, patch in jumps.items():
+                self.assertEqual(bytes(g.mem.bytes[BASE + rva + i] for i in range(len(patch))), patch)
+
+    @staticmethod
+    def armed(t):
+        armed = set()
+        t._arm = lambda handle, base, offset: armed.add(base + offset)
+        return armed
+
     def test_third_item_added_once_per_dialog(self):
         g = Game(0)
         with PatchedModule(g), tempfile.TemporaryDirectory() as d:

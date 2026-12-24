@@ -100,6 +100,21 @@ RACE_TYPE_ITEM_TEXT = 0x084209       # call 0x580C50 with the item's text id at 
 RACE_TYPE_ITEM_VALUE = 0x084218      # lea ecx, [ebp-0x70] with the item's value at [esp+4]
 RACE_TYPE_ITEMS_ADDED = 0x084288     # mov ecx, [ebx+0x134] after the last stock item
 RACE_TYPE_ITEMS_NEXT = 0x08428E      # push esi
+# On a point-to-point track (ids 2, 5, 8, 11) the dialog's paint (VA 0x4849BD) puts one lap and Single Race and
+# locks both toggles, so Be the Cop could not be picked there. Only Lap Knockout needs laps: the type stays
+# free and that one item is passed over, forwards or backwards. The host's part (VA 0x4F3400) also makes a Single
+# Race of whatever is picked there, in two places; it keeps Be the Cop now.
+HOST_SPRINT, HOST_SPRINT_NEXT = 0x0F360B, 0x0F3619       # one lap; mov [ebx+0x38], edi (race type 0)
+HOST_SPRINT_LISTED = 0x0F3490                            # the same mov for a track from a list: the first one does it
+SET_RACE_OPTION = 0x1356E0           # thiscall race config, (option, value)
+RACE_TYPE_SPRINT, RACE_TYPE_SPRINT_NEXT = 0x0849CF, 0x0849E1
+RACE_TYPE_CIRCUIT, RACE_TYPE_CIRCUIT_NEXT = 0x08497D, 0x084984
+RACE_TYPE_SPRINT_CODE = {RACE_TYPE_SPRINT: bytes.fromhex("6a008bcfe888c7000" "06a008bcfe8afe21000"),
+                         RACE_TYPE_CIRCUIT: bytes.fromhex("8bcfe85cc80000"),
+                         HOST_SPRINT: bytes.fromhex("6a016a078bcee8ca200400897b38"),
+                         HOST_SPRINT_LISTED: bytes.fromhex("897b38")}
+TOGGLE_SET_VALUE = 0x091160          # thiscall toggle, (value)
+GUI_ENABLE = 0x192C90                # thiscall control, (0 or 1)
 BE_THE_COP_TEXT = 0x2BD
 BE_THE_COP_RACE_KIND = 10
 BE_THE_COP_MAX_HUMAN_COPS = 2
@@ -1380,6 +1395,26 @@ def roadblock_call_code(cave: int, base: int, data: int) -> tuple[bytes, dict]:
     return code, {rva: b"\xe8" + pack("<i", cave - (base + rva + 5)) + b"\x90"}
 
 
+def race_type_code(cave: int, base: int, data: int) -> tuple[bytes, dict]:
+    """See RACE_TYPE_SPRINT. data: +0 the race type shown last on a point-to-point track, -1 on a circuit."""
+    sprint = _cave(cave, base, (
+        "8bcf", ("e8", TOGGLE_VALUE), "83f801", "7518",                         # not Lap Knockout: keep it
+        "33c0", "833d", data, "00", "7505", "b8", BE_THE_COP_RACE_KIND,         # 0, after Single Race 10
+        "50", "8bcf", ("e8", TOGGLE_SET_VALUE),
+        "8bcf", ("e8", TOGGLE_VALUE), "a3", data,
+        "6a01", "8bcf", ("e8", GUI_ENABLE), ("e9", RACE_TYPE_SPRINT_NEXT)))
+    place = cave + len(sprint)
+    circuit = _cave(place, base, (
+        "c705", data, 0xFFFFFFFF, "8bcf", ("e8", TOGGLE_VALUE), ("e9", RACE_TYPE_CIRCUIT_NEXT)))
+    here = place + len(circuit)
+    host = _cave(here, base, (
+        "6a016a078bce", ("e8", SET_RACE_OPTION), "837b38", f"{BE_THE_COP_RACE_KIND:02x}", "7403", "897b38",
+        ("e9", HOST_SPRINT_NEXT)))
+    return sprint + circuit + host, {HOST_SPRINT_LISTED: b"\x90" * 3, **{
+        rva: (b"\xe9" + pack("<i", there - (base + rva + 5))).ljust(len(RACE_TYPE_SPRINT_CODE[rva]), b"\x90")
+        for rva, there in ((RACE_TYPE_SPRINT, cave), (RACE_TYPE_CIRCUIT, place), (HOST_SPRINT, here))}}
+
+
 def racer_paint_code(cave: int, base: int, data: int) -> tuple[bytes, dict]:
     """See RACER_PAINT_CODE. data: +0 1 in Be the Cop, +4 a number for each of the 16 slots."""
     code = _cave(cave, base, (
@@ -1673,6 +1708,7 @@ class RaceSetupTrace:
         self.copy_tyres = {}
         self.radar_page = self.siren_page = 0
         self.racer_spikes_page = self.racer_paint_page = self.roadblock_call_page = 0
+        self.race_type_page = 0                  # the host's options dialog: see RACE_TYPE_SPRINT
         self.quota_rest = {}
         self.quota_map_checked = False
         self.radar_listed = None
@@ -6109,6 +6145,12 @@ class RaceSetupTrace:
     def _race_type_menu(self, handle, base: int, name: str, context) -> None:
         """Replay the stock Lap Knockout item block once with Be the Cop's text and race kind."""
         if name == "race_type_items_added":
+            if not self.race_type_injecting:             # a new dialog
+                if self.race_type_page == 0:
+                    self.race_type_page = self._install_code(
+                        handle, base, RACE_TYPE_SPRINT_CODE, race_type_code) or None
+                if self.race_type_page:
+                    _write_data(handle, self.race_type_page, pack("<i", -1))
             if self.race_type_injecting:
                 # Second pass: the third item exists. Continue to the stock selection code.
                 self.race_type_injecting = False
