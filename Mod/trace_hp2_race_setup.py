@@ -222,8 +222,11 @@ DRIVER_VOICE_CODE = bytes.fromhex("33c05dc20400")
 COP_UNITS_CODE = {COP_BACKUP: COP_BACKUP_CODE, COP_CHANNEL: COP_CHANNEL_CODE, COP_VOICE: COP_VOICE_CODE,
                   PURSUIT_REFUSE: PURSUIT_REFUSE_CODE, DRIVER_VOICE: DRIVER_VOICE_CODE,
                   **dict.fromkeys(UNIT_PICKS, UNIT_PICK_CODE), **dict.fromkeys(UNIT_LOADS, UNIT_LOAD_CODE)}
-COP_UNITS_DATA = 0x38          # bytes of data, see cop_units_code
+COP_UNITS_DATA = 0x70          # bytes of data, see cop_units_code
 OTHER_UNITS, OTHER_DRIVERS, OTHER_UNITS_MOST = 0x18, 0x30, 6
+# The siren key takes the closest car ahead (VA 0x4C2090) and never asks whether it has been arrested: the
+# driver chased a racer who was out. StartPursuit refuses these too, right after the drivers in the list.
+CLOSED_CASES, CLOSED_CASES_MOST = 0x38, 14
 UNIT_NUMBERS = 0x2A35B0        # four radio unit numbers, one per channel, shuffled by each PC
 COP_PATROL_INDEX = 0x234       # police controller: its place in the manager's patrol list
 COP_CHANNELS = 4
@@ -1401,7 +1404,8 @@ def cop_units_code(cave: int, base: int, data: int) -> tuple[bytes, dict]:
 
     data: +0 cars in the patrol list (0: off), +4 the driver's backup index, +8 and +0xC the AI cops',
     +0x10 human drivers (0: the game's own radio numbers), +0x14 the local driver's radio channel,
-    +0x18 up to six units of the other PC, +0x30 up to two police drivers of other PCs.
+    +0x18 up to six units of the other PC, +0x30 up to two police drivers of other PCs,
+    +0x38 up to 14 racers who are out (arrested or finished).
     """
     code = bytearray()
     fixes, labels = [], {}
@@ -1467,10 +1471,10 @@ def cop_units_code(cave: int, base: int, data: int) -> tuple[bytes, dict]:
     emit("c3")
     labels["refuse"] = len(code)
     code.extend(PURSUIT_REFUSE_CODE)           # mov cl, [eax+0x254]: 1 refuses the pursuit
-    emit("3b35", data + OTHER_DRIVERS)
-    emit("7409")
-    emit("3b35", data + OTHER_DRIVERS + 4)
-    emit("7401" "c3" "b101" "c3")
+    emit("52" "ba", 2 + CLOSED_CASES_MOST)     # push edx; mov edx, 16
+    emit("3b3495", data + OTHER_DRIVERS - 4)   # next: cmp esi, [drivers + edx * 4 - 4]
+    emit("7405" "4a" "75f4")                   # je refuse; dec edx; jne next
+    emit("5a" "c3" "b101" "5a" "c3")           # pop edx; ret; refuse: mov cl, 1; pop edx; ret
     for end, target in fixes:
         there = cave + labels[target] if isinstance(target, str) else base + target
         pack_into("<i", code, end - 4, there - (cave + end))
@@ -1580,6 +1584,7 @@ class RaceSetupTrace:
         self.cop_units_page = 0
         self.ai_drive_page = 0
         self.cop_units = {}
+        self.closed_cases = None                 # who is out, as the patched code has it
         self.other_units = None
         self.quota_ai_calls = {}
         self.quota_ai_used = {}
@@ -4680,6 +4685,17 @@ class RaceSetupTrace:
                          "drivers": sum(map(bool, drivers)), "channel": self.cop_units["channel"],
                          "own": sorted(slot for slot in self.quota_ai_police if self._owns_unit(slot))})
 
+    def _quota_closed_cases(self, handle, world: int) -> None:
+        """Tell the patched code who is out, so nobody starts a pursuit of him again."""
+        if not world or not self.cop_units_page or not self.cop_units:
+            return
+        out = sorted(self.quota_speeder_slots & (self.quota_busted | self.quota_finished))
+        cases = [case for case in (self._controller_of(handle, world, slot)[0] for slot in out) if case]
+        wanted = tuple(cases[:CLOSED_CASES_MOST]) + (0,) * (CLOSED_CASES_MOST - len(cases))
+        if wanted != self.closed_cases:
+            self.closed_cases = wanted
+            _write_data(handle, self.cop_units_page + CLOSED_CASES, pack(f"<{len(wanted)}I", *wanted))
+
     def _install_code(self, handle, base: int, original: dict, make) -> int:
         """Put make(cave, base, data) into the game; data is the start of the new page. 0 if it does not fit."""
         for rva, stock in original.items():
@@ -4918,7 +4934,7 @@ class RaceSetupTrace:
             self.cop_units_page = page
         _write_data(handle, self.cop_units_page, pack("<6I", *data).ljust(COP_UNITS_DATA, b"\0"))
         self.cop_units = {"patrol_cars": data[0], "backup": data[1:4], "drivers": data[4], "channel": data[5]}
-        self.other_units = None
+        self.other_units = self.closed_cases = None
         return "set"
 
     def _quota_ai_channel(self, handle, controller: int) -> int:
@@ -5309,6 +5325,7 @@ class RaceSetupTrace:
         self.quota_stars = stars
         self._quota_bar(handle, base, state, world, chased, stars, now)
         self._quota_other_units(handle, base, world)
+        self._quota_closed_cases(handle, world)
         self._quota_sirens(handle, base, world, now)
         self._quota_tyre_tick(handle, base, state, world, now)
         return (self._quota_start_map(handle, base, state, world)

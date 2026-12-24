@@ -4,7 +4,16 @@ What was added and which bugs were fixed, newest first. The **version** is the f
 SHA-256 of `Mod/trace_hp2_race_setup.py`; `actualizeaza-mod.bat` prints it, and both PCs need the same one.
 "Confirmed" means seen in a race on two PCs, on screen or in the logs of both.
 
-## A3EE4511 (24 December 2026), latest
+## A3561EA3 (24 December 2026), latest
+
+| Bug | Cause | Fix |
+| --- | --- | --- |
+| Siren key near a racer who had just been arrested: he was chased again | The game's own pick (VA 0x4C2090) takes the closest car ahead and never asks whether it is still in the race | The racers who are out (arrested or finished) are on a list the patched StartPursuit (VA 0x4AAC3F) refuses. The siren then goes to the nearest racer still racing within 120 m, if there is one |
+
+Reported from the race of 24 December, 13:41 (Palm City Island, a Porsche Carrera GT). The arrest itself counted once.
+An older log (01:11) has a pursuit of an arrested racer too. Not played yet.
+
+## A3EE4511 (24 December 2026)
 
 | Bug | Cause | Fix |
 | --- | --- | --- |

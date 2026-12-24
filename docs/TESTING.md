@@ -79,7 +79,7 @@ With two police drivers, the race uses the paired-pursuit path of the LAN mod. E
 
 Record on both screens: who drives a police car, whether the speeders appear in the same places, and whether each police driver can call support and bust a speeder. Check that each player sees the other's pursuit, backup, roadblock and helicopter and hears the radio. Logs: `lan_sync_active` with `police_scope: paired`, `lan_pursuit_hazards_sent`, `lan_pursuit_hazards_received`, `lan_police_radio`, `lan_race_end_check` with `deferred`, and `lan_quota_race_end` on the host.
 
-Pursuit loss: start a pursuit, then let the speeder pull more than 250 m ahead (or stop the police car) for 5 seconds. The pursuit ends as an escape (radio: suspect escaped, helicopter leaves) and the log shows `lan_quota_pursuit_lost` with the suspect slot and distance. Re-activating the siren near the speeder starts a new pursuit.
+Pursuit loss: start a pursuit, then let the speeder pull more than 250 m ahead (or stop the police car) for 5 seconds. The pursuit ends as an escape (radio: suspect escaped, helicopter leaves) and the log shows `lan_quota_pursuit_lost` with the suspect slot and distance. Re-activating the siren near the speeder starts a new pursuit, but never of a racer who has been arrested.
 
 Bust: a busted AI racer stops and leaves the race (log `lan_quota_bust_applied`, then `lan_quota_arrest_applied` with `suspect_after` not `racing`); it does not reset and race on. A racer that crashes or gets stuck stays there. The log starts with `lan_quota_start_positions`.
 

@@ -402,8 +402,12 @@ def main() -> int:
     check("their states at the roadblock's second car",
           [[e.state(rva, unit(i)) for i in (2, 7, 4)] for rva in tr.UNIT_LOADS], [[0, 1, 3]] * 2)
     check("pursuit refused: the other driver, a racer", [e.refused(unit(8)), e.refused(unit(5))], [1, 0])
+    e.put(PAGE + tr.CLOSED_CASES, unit(9), *[0] * (tr.CLOSED_CASES_MOST - 2), unit(10))
+    check("pursuit refused: two arrested racers, another racer, the other driver",
+          [e.refused(unit(i)) for i in (9, 10, 5, 8)], [1, 1, 0, 1])
     check("voices of driver 2 and the AI cops", [e.voice(c) for c in (driver, *cops)], [1, 2, 3])
-    e.put(PAGE, *([0] * 14))
+    e.put(PAGE, *([0] * (tr.COP_UNITS_DATA // 4)))
+    check("nobody listed: a pursuit of anyone", [e.refused(unit(i)) for i in (9, 10, 8)], [0, 0, 0])
     check("switched off: stock again", (e.backup(driver), e.voice(cops[0])), (0, -1))
     e.write(DRIVE + 0x800, tr.ai_drive_code(DRIVE + 0x800, BASE, DRIVE))
     table = [(0x111, 0.93), (0x222, 0.75)]

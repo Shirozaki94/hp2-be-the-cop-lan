@@ -136,7 +136,7 @@ Four pursuits: the suspects live in a static array of two 0x74-byte C++ entries 
 
 One-pursuit lock: VA 0x4AAC10 refuses a pursuit on a Quota-style suspect while the byte at VA 0x70319A (or 0x70319B) is set and sets it when such a pursuit starts, so once the AI patrol chased a racer the police driver could not start his own. The siren assist clears both bytes before its request. After its own arrest an AI cop asks for nobody for 10 s (`QUOTA_AI_REST_SECONDS`): in a pile-up one arrested four racers within half a minute.
 
-Siren assist: the police driver's own target pick (VA 0x4C2090) runs once per key press and takes only a car ahead within a narrow angle. While the siren is on (actor+0x62B) without a pursuit, the mod asks through VA 0x4C1C90 for the nearest free racer within 120 m, in any direction. Log: `lan_quota_ai_pursuit`. A pursuit is lost when the racer stays 250 m from every car of that pursuit.
+Siren assist: the police driver's own target pick (VA 0x4C2090) runs once per key press and takes only a car ahead within a narrow angle. While the siren is on (actor+0x62B) without a pursuit, the mod asks through VA 0x4C1C90 for the nearest free racer within 120 m, in any direction. The game's pick does not leave out arrested cars, so the mod keeps the controllers of all racers who are out in the patched code's data (`_quota_closed_cases`, +0x38) and StartPursuit (VA 0x4AAC3F) refuses them. Log: `lan_quota_ai_pursuit`. A pursuit is lost when the racer stays 250 m from every car of that pursuit.
 
 
 ## Cops vs racers

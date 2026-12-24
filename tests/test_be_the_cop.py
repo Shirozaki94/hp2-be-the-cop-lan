@@ -2033,6 +2033,24 @@ class QuotaTick(unittest.TestCase):
             self.assertEqual(self.t._set_cop_units(None, BASE, (5, 2, 3, 4, 1, 0)), "set")
         self.assertEqual(self.game.mem.read_words(None, 0x2000_0000, 5), (5, 2, 3, 4, 1))
 
+    def test_an_arrested_racer_is_not_chased_again(self):
+        """The game's siren key takes the closest car ahead, arrested or not: the patched code gets the list."""
+        page = 0x2000_0000
+        self.game.mem.put(page, *([0] * (tr.COP_UNITS_DATA // 4)))
+        self.t.cop_units_page, self.t.cop_units = page, {"patrol_cars": 5}
+        self.t.quota_speeder_slots, self.t.quota_busted, self.t.quota_finished = frozenset({8, 9, 10}), {8}, {10}
+        closed = lambda: [word for word in self.game.mem.read_words(None, page + tr.CLOSED_CASES,
+                                                                    tr.CLOSED_CASES_MOST) if word]
+        with mock.patch.object(tr.RaceSetupTrace, "_controller_of", lambda s, h, w, slot: (0x1000 + slot, None)):
+            self.t._quota_closed_cases(None, WORLD)
+            self.assertEqual(closed(), [0x1008, 0x100A])
+            self.t.quota_busted = {8, 9}
+            self.t._quota_closed_cases(None, WORLD)
+            self.assertEqual(closed(), [0x1008, 0x1009, 0x100A])
+            self.t.quota_busted, self.t.quota_finished = set(), set()
+            self.t._quota_closed_cases(None, WORLD)
+            self.assertEqual(closed(), [])
+
     def test_sirens_and_map_cars_of_the_other_pc(self):
         self.t.quota_all_police = self.t.quota_police_slots = frozenset({0, 1})
         self.t.quota_local_police = 0
