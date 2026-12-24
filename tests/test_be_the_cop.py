@@ -1736,6 +1736,133 @@ class QuotaTick(unittest.TestCase):
                 t._role_dialog(None, BASE, "role_select", 7, call)
                 self.assertEqual(g.mem.read_words(None, stack + 0x100 - 0x54, 2), (sent, tr.PLAYER_POLICE_SKIN))
 
+    def test_the_car_list_follows_the_class_the_host_sets_next(self):
+        """Every class after every other one: the dialog lists, and asks for, a car the host's rule takes."""
+        car_list, toggle, transmission, stack = 0x1E15_0000, 0x1E20_0000, 0x1E30_0000, 0x1E40_0100
+        vtable, records = 0x1E60_0000, 0x1E70_0000
+        clear, add, get, select = 0x1111_0000, 0x1111_0010, 0x1111_0020, 0x1111_0030
+        items = car_list + tr.CAR_LIST_ITEMS
+        g = Game(0)
+        m, shown = g.mem, []
+
+        def fill(cars):
+            shown[:] = cars
+            m.put(items + 0x10, len(shown))
+            for index, car in enumerate(shown):
+                m.put(records + index * 0x40 + 0x18, car)
+
+        def native(call):
+            routine, args = call.eip, m.read_words(None, call.esp + 4, 3)
+            if routine == BASE + tr.TOGGLE_VALUE:
+                return self.role
+            if routine == BASE + tr.CAR_ITEM_NEW:
+                m.put(call.ecx + 0x18, args[1])
+            elif routine == clear:
+                fill([])
+            elif routine == add:
+                fill([*shown, *m.read_words(None, args[0] + 0x18, 1)])
+            elif routine == get:
+                return records + args[0] * 0x40
+            else:
+                self.assertIn(routine, (select, BASE + tr.GUI_NOTIFY))
+            return 0
+
+        def switch(t, dialog, role):
+            """The toggle shows another item: the game tells the dialog, the mod changes the list."""
+            self.role = role
+            m.put(stack + 4, toggle, 0x44)
+            context = tr.Wow64Context()
+            context.ecx, context.esp, context.eip = dialog, stack, BASE + tr.CHOOSECAR_NOTIFY
+            context = t._role_dialog(None, BASE, "role_notify", 7, context)
+            while context.eip != BASE + tr.CHOOSECAR_NOTIFY:
+                context.eax = native(context)
+                context = t._role_dialog(None, BASE, "role_chain_return", 7, context)
+
+        def choose_car(t, dialog, car_class, role):
+            """One Choose Car dialog, from the game's own list to the car the host is asked for."""
+            stock = [car for car in tr.CAR_ORDER if car in tr.RACERS_BY_CLASS[car_class] and car != 7]
+            fill(stock)
+            m.put(dialog + tr.DIALOG_TRANSMISSION, transmission)
+            m.put(dialog + tr.DIALOG_CAR_LIST, car_list)
+            m.put(toggle + tr.GUI_STYLE, 0x206)
+            context = tr.Wow64Context()
+            context.edi, context.esp, context.ebp, context.eip = dialog, stack, stack + 0x100, BASE + tr.CHOOSECAR_END
+            call = t._role_dialog(None, BASE, "role_dialog_end", 7, context)
+            call.eax = toggle
+            replay = t._role_dialog(None, BASE, "role_dialog_end", 7, call)
+            switch(t, dialog, tr.ROLE_RACER)                    # the toggle's first item
+            t._role_dialog(None, BASE, "role_dialog_end", 7, replay)
+            self.assertEqual(shown, stock)                      # the game's list for this class, as it was
+            if role == tr.ROLE_POLICE:
+                switch(t, dialog, role)
+                self.assertEqual(shown, tr.role_police_cars(stock))
+            row = tr.Wow64Context()
+            row.esp, row.ebp, row.eip = stack, stack + 0x100, BASE + tr.CHOOSECAR_SELECT
+            m.put(stack + 0x100 - 0x54, shown[-1], 0)
+            call = t._role_dialog(None, BASE, "role_select", 7, row)
+            call.eax = role
+            t._role_dialog(None, BASE, "role_select", 7, call)
+            return m.read_words(None, stack + 0x100 - 0x54, 1)[0]
+
+        m.put(stack - 0x100, *[0] * 0x80)
+        m.put(items, vtable)
+        m.put(vtable + 4, clear)
+        m.put(vtable + 0x20, add, get, select)
+        with PatchedModule(g), tempfile.TemporaryDirectory() as d, \
+                mock.patch.object(tr, "virtual_alloc", lambda *a: 0x1E50_0000), \
+                mock.patch.object(tr, "read_process", lambda *a: 1):
+            t = tr.RaceSetupTrace(Path(d) / "r.jsonl", lan_be_the_cop_menu=True)
+            t._arm = lambda h, b, offset: None
+            dialog = 0x1E10_0000
+            for before in tr.RACERS_BY_CLASS:
+                for after in tr.RACERS_BY_CLASS:
+                    for role in (tr.ROLE_POLICE, tr.ROLE_RACER):
+                        choose_car(t, dialog, before, tr.ROLE_POLICE)
+                        sent = choose_car(t, dialog + 0x1000, after, role)
+                        with self.subTest(before=before, after=after, role=role):
+                            self.assertIn(sent, tr.RACERS_BY_CLASS[after])
+                            self.assertNotEqual(sent, 7)
+
+    def test_a_car_list_at_the_old_toggle_address_is_left_alone(self):
+        g = Game(0)
+        dialog, control, stack = 0x1E10_0000, 0x1E20_0000, 0x1E40_0100
+        g.mem.put(dialog + tr.DIALOG_CAR_LIST, control)
+        g.mem.put(stack + 4, control, 0x44)
+        with PatchedModule(g), tempfile.TemporaryDirectory() as d:
+            t = tr.RaceSetupTrace(Path(d) / "r.jsonl", lan_be_the_cop_menu=True)
+            t._arm = lambda h, b, offset: None
+            t.role_control = control
+            context = tr.Wow64Context()
+            context.ecx, context.esp, context.eip = dialog, stack, BASE + tr.CHOOSECAR_NOTIFY
+            after = t._role_dialog(None, BASE, "role_notify", 7, context)
+        self.assertEqual(after.eip, BASE + tr.CHOOSECAR_NOTIFY)
+
+    def test_a_refused_car_says_why(self):
+        g = Game(0)
+        request, frame, server, config, option = 0x1E10_0000, 0x1E40_0100, 0x1E50_0000, 0x1E60_0000, 0x1E80_0000
+        g.mem.put(STATE + 0x48, config)
+        g.mem.put(BASE + tr.GAME_STATE_POINTER, STATE)
+        g.mem.put(config + tr.RACE_OPTION_VALUES + 4 * tr.CAR_CLASS_OPTION, option)
+        g.mem.put(option, 4)
+        g.mem.put(request + 0x40, 9, tr.PLAYER_POLICE_SKIN)
+        g.mem.put(frame + 0xC, 1)
+        g.mem.put(frame - 0x50, 1)
+        g.mem.put(frame - 0x10, server)
+        g.mem.put(server + 0xC, 3)
+        with PatchedModule(g), tempfile.TemporaryDirectory() as d:
+            report = Path(d) / "r.jsonl"
+            t = tr.RaceSetupTrace(report, lan_be_the_cop_menu=True)
+            armed = []
+            t._arm = lambda h, b, offset: armed.append(offset)
+            context = tr.Wow64Context()
+            context.esi, context.ebp, context.eip = request, frame, BASE + tr.CAR_REFUSED
+            t._role_dialog(None, BASE, "role_refused", 7, context)
+            t._role_dialog(None, BASE, "role_refused_rearm", 7, context)
+            row = json.loads(report.read_text(encoding="utf-8").splitlines()[-1])
+        self.assertEqual(armed, [tr.CAR_REFUSED_NEXT, tr.CAR_REFUSED])
+        self.assertEqual(row, {"probe": "role_refused", "car": 9, "skin": 16, "car_class": 5, "class": 4,
+                               "player_found": True, "lock_taken": True, "phase": 3})
+
     def test_the_host_accepts_every_police_choice(self):
         # Its rule (VA 0x4F4AB1): a car of the race's class, or any without a class, but never car 7.
         lists = [(39 + c - 2, c, [car for car in cars if car != 7]) for c, cars in tr.RACERS_BY_CLASS.items()]

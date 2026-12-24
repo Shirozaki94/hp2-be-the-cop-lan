@@ -130,6 +130,10 @@ ROLE_TEXT_SECOND = 0x0DF31E      # after push 1 (text)
 ROLE_VALUE_SECOND = 0x0DF33A     # after push esi (value 0)
 CHOOSECAR_SELECT = 0x0DF9A5      # Choose Car: row being built at [ebp-0x90], skin at [ebp-0x50]; esi = dialog
 CHOOSECAR_SELECT_NEXT = 0x0DF9AA
+CAR_REFUSED = 0x0F4C65           # the host turns a car request down: esi = request, [ebp+0xC] = lock taken
+CAR_REFUSED_NEXT = 0x0F4C68
+RACE_OPTION_VALUES = 0x1910C     # race config: a pointer to each option's value (VA 0x536270)
+CAR_CLASS_OPTION = 0xF           # the host's car class: 1-5, 6 = any
 GUI_FIND_CONTROL = 0x18F4E0      # thiscall dialog, (name) -> control
 TOGGLE_VALUE = 0x0911E0          # thiscall toggle -> selected item's value
 DIALOG_TRANSMISSION = 0x12C
@@ -700,6 +704,8 @@ VEHICLE_PROBES = {
     CHOOSECAR_NOTIFY_NEXT: (b"\x8b", "role_notify_rearm"),
     ROLE_CHAIN_RETURN: (b"\x89", "role_chain_return"),
     CHOOSECAR_SELECT_NEXT: (b"\x89", "role_select_rearm"),
+    CAR_REFUSED: (b"\x8b", "role_refused"),
+    CAR_REFUSED_NEXT: (b"\x53", "role_refused_rearm"),
     START_GRID_BUILD: (b"\x55", "quota_start_grid"),
     START_GRID_RETURNS[0]: (b"\x8b", "quota_start_grid_done"),
     START_GRID_RETURNS[1]: (b"\x8b", "quota_start_grid_done"),
@@ -6330,7 +6336,10 @@ class RaceSetupTrace:
         if name == "role_notify":
             self._arm(handle, base, CHOOSECAR_NOTIFY_NEXT)
             words = read_words(handle, context.esp + 4, 2) or (0, 0)
-            if (self.role_control and words == (self.role_control, 0x44) and self.role_chain is None):
+            car_list = read_words(handle, context.ecx + DIALOG_CAR_LIST, 1)
+            # The last dialog's toggle is gone: this one's car list may have its address now.
+            if (self.role_control and words == (self.role_control, 0x44) and car_list != (self.role_control,)
+                    and self.role_chain is None):
                 self.role_chain = self._role_switch(handle, base, context.ecx)
                 self.role_chain_context = Wow64Context.from_buffer_copy(bytes(context))
                 return self._role_chain_step(handle, base, tid, context, first=True)
@@ -6351,6 +6360,9 @@ class RaceSetupTrace:
                 if not result:
                     self._arm(handle, base, CHOOSECAR_END_NEXT)
                     return context
+                # A new dialog: the game has just listed the cars of the host's class. Filling the toggle selects its
+                # first item, and the last dialog's role and cars must not come back into this list with it.
+                self.role_racer_ids, self.role_shown = None, ROLE_RACER
                 self.role_transmission, = read_words(handle, dialog + DIALOG_TRANSMISSION, 1) or (0,)
                 _write_data(handle, dialog + DIALOG_TRANSMISSION, pack("<I", result))
                 for offset in (ROLE_TEXT_FIRST, ROLE_VALUE_FIRST, ROLE_TEXT_SECOND, ROLE_VALUE_SECOND,
@@ -6367,8 +6379,6 @@ class RaceSetupTrace:
                 style, = read_words(handle, self.role_control + GUI_STYLE, 1) or (0,)
                 _write_data(handle, self.role_control + GUI_STYLE, pack("<I", style & ~GS_HIDE))
                 self._quota_log({"probe": "role_filled", **self._role_items(handle)})
-                self.role_racer_ids = None
-                self.role_shown = ROLE_RACER
                 self._arm(handle, base, CHOOSECAR_NOTIFY)
                 self._arm(handle, base, CHOOSECAR_END_NEXT)
                 return context
@@ -6398,7 +6408,8 @@ class RaceSetupTrace:
                         _write_data(handle, context.ebp - 0x54, pack("<I", sent))
                     _write_data(handle, context.ebp - 0x50, pack("<I", PLAYER_POLICE_SKIN))
                 self._quota_log({"probe": "role_choice", "role": "police" if result == ROLE_POLICE else "racer",
-                                 "value": result, "car": car, "sent": sent, **self._role_items(handle)})
+                                 "value": result, "car": car, "sent": sent, "class": self._car_class_option(handle, base),
+                                 **self._role_items(handle)})
                 self._arm(handle, base, CHOOSECAR_SELECT_NEXT)
                 return context
             if not self.role_control:
@@ -6408,7 +6419,30 @@ class RaceSetupTrace:
                                           TOGGLE_VALUE, self.role_control, (), "value")
         elif name == "role_select_rearm":
             self._arm(handle, base, CHOOSECAR_SELECT)
+        elif name == "role_refused":
+            self._quota_log({"probe": "role_refused", **self._refused_car(handle, base, context)})
+            self._arm(handle, base, CAR_REFUSED_NEXT)
+        elif name == "role_refused_rearm":
+            self._arm(handle, base, CAR_REFUSED)
         return context
+
+    def _car_class_option(self, handle, base: int):
+        state, = read_words(handle, base + GAME_STATE_POINTER, 1) or (0,)
+        config, = (read_words(handle, state + 0x48, 1) if state else None) or (0,)
+        value, = (read_words(handle, config + RACE_OPTION_VALUES + 4 * CAR_CLASS_OPTION, 1) if config else None) or (0,)
+        option, = (read_words(handle, value, 1) if value else None) or (None,)
+        return option
+
+    def _refused_car(self, handle, base: int, context) -> dict:
+        """Everything the host's rule (VA 0x4F4AB1-0x4F4B2B) looks at, for the log."""
+        car, skin = read_words(handle, context.esi + 0x40, 2) or (None, None)
+        lock, = read_words(handle, context.ebp + 0xC, 1) or (None,)
+        player, = read_words(handle, context.ebp - 0x50, 1) or (None,)
+        server, = read_words(handle, context.ebp - 0x10, 1) or (0,)
+        phase, = (read_words(handle, server + 0xC, 1) if server else None) or (None,)
+        return {"car": car, "skin": skin, "car_class": CAR_CLASSES.get(car),
+                "class": self._car_class_option(handle, base), "player_found": bool(player),
+                "lock_taken": bool(lock), "phase": None if phase is None else phase & 0xFFFF}
 
     def _arm(self, handle, base: int, offset: int) -> None:
         if offset == GRID_COMPLETE:
@@ -6596,6 +6630,7 @@ class RaceSetupTrace:
                 self._arm(handle, base, RACE_TYPE_ITEMS_ADDED)
                 self._arm(handle, base, CHOOSECAR_END)
                 self._arm(handle, base, CHOOSECAR_SELECT)
+                self._arm(handle, base, CAR_REFUSED)
                 self._arm(handle, base, HUD_MESSAGE_EVENT)
                 self._arm(handle, base, TRACK_LOADED)
             return

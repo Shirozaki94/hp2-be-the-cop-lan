@@ -98,6 +98,7 @@ The log should contain `lan_race_type_menu` when the list is built and `race_fac
 1. Start with a start script; the log's `role_gui` line says `added` the first time, `present` after.
 2. In the Choose Car dialog, check the new "Cop vs. Perp" toggle under Transmission: Racer or Police. Log: `role_toggle` with a non-zero control.
 3. Pick Police and a car, then Choose Car. Log: `role_choice` police. In the race the roster entry lists you as `police`. Do it once in class 5 (one car, "Police Crown Victoria") and class 1 (Diablo, Murcielago) too: you drive the one you picked.
+   After a race as Police, change the class and the track in the options and pick Police again: the list shows the new class at once and the countdown starts. No `role_refused` in the log.
 4. Pick Racer: you race against the AI police (and a friend who picked Police). Let a police car hit or box you in: `lan_quota_damage` rises; at 100 % `lan_quota_damage_bust` and you are out of the race.
 
 - Police catch-up: fall behind the racers and press F6: you land about 300 m ahead of the leading racer, in a pursuit about 150 m ahead of the chased one. Again within 10 s: refused (`lan_quota_catch_up` status `wait`).

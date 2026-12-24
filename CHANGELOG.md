@@ -4,7 +4,21 @@ What was added and which bugs were fixed, newest first. The **version** is the f
 SHA-256 of `Mod/trace_hp2_race_setup.py`; `actualizeaza-mod.bat` prints it, and both PCs need the same one.
 "Confirmed" means seen in a race on two PCs, on screen or in the logs of both.
 
-## 8C2C022B (24 December 2026), latest
+## A3EE4511 (24 December 2026), latest
+
+| Bug | Cause | Fix |
+| --- | --- | --- |
+| After the host changed the car class, no car was accepted, Police or Racer, on any track, until a dialog was closed without Police | The mod's own. When Choose Car opened, filling the Racer / Police toggle put the cars of the *last* dialog back in the list if that one had ended on Police. The player picked from the old class and the host refused the car | A new dialog starts without the last one's role and cars, so the list is the game's own for the class now set. A test goes from every class to every other one, as Police and as Racer |
+
+In the logs of 24 December: the 01:11 session raced in class 4, then the host set class 5, and eight dialogs on Wine
+Country, Calypso Coast, Coastal Parklands and National Forest still listed the cars of class 4. The 02:09 session was the
+other way round, from class 5 to class 4 on National Forest. Races that kept their class were never affected. The fault
+was in the mod from the first version with the toggle on.
+
+New in the log: `role_choice` has the class the host set (`class`), and `role_refused` on the host's PC says why a car
+was turned down. Not played yet.
+
+## 8C2C022B (24 December 2026)
 
 | Bug | Cause | Fix |
 | --- | --- | --- |
