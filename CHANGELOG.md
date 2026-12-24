@@ -16,7 +16,12 @@ other way round, from class 5 to class 4 on National Forest. Races that kept the
 was in the mod from the first version with the toggle on.
 
 New in the log: `role_choice` has the class the host set (`class`), and `role_refused` on the host's PC says why a car
-was turned down. Not played yet.
+was turned down.
+
+Played on 24 December, 02:45, alone as the police driver, with a new class for each race: National Forest in class 1
+(Murcielago), Island Outskirts in class 2 (Diablo) and Palm City Island in class 3. Every choice was taken the first
+time, no `role_refused`. All 18 racers were arrested, 14 by the player and 4 by the AI cops, no crash, 60 frames per
+second outside loading. That also confirms the police cars of class 1 and the two circuits of Tropics.
 
 ## 8C2C022B (24 December 2026)
 
