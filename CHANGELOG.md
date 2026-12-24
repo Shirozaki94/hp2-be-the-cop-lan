@@ -10,8 +10,11 @@ SHA-256 of `Mod/trace_hp2_race_setup.py`; `actualizeaza-mod.bat` prints it, and 
 | --- | --- | --- |
 | Class 1 (McLaren F1, CLK-GTR and others): the same refusal as in class 5 below | Its police cars, the Diablo and the Murcielago, are class 2 cars, and the host takes cars of the race's class only (VA 0x4F4AB1) | A racer's car of the class stands for each police car the host would refuse, and becomes the picked one at the race setup. A test goes through every police car of every class |
 
-Not played yet. Classes 2, 3 and 4 were never affected. Also looked up in the track files that day: all 24 layouts
-have one helicopter, roadblock points and police spawn points.
+Played on 24 December, 02:09, alone as the police driver: Calypso Coast (the first race in Medit) in the Crown
+Victoria and National Forest in class 4, all six racers arrested in both, no crash, no stutter. The start was 300 m
+ahead in both, and all seven F6 jumps landed on the racing line, 1 m above the road. Not played yet: class 1, a
+point-to-point track, the fixes for a lone racer. Classes 2, 3 and 4 were never affected. Also looked up in the
+track files that day: all 24 layouts have one helicopter, roadblock points and police spawn points.
 
 ## A99A19C2 (24 December 2026)
 

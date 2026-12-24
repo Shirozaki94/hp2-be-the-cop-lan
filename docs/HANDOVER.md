@@ -83,14 +83,14 @@ Things that cost us time:
 Not seen in a race yet:
 
 - The damage values of 24 December for a human racer in a longer pursuit; those of AI racers are confirmed.
-- Medit and Tropics, and any point-to-point track (Scenic Drive, Tropical Sunset, Autumn Crossing, Mediterranean
-  Paradise). All 24 layouts pass `tools/check_tracks.py`, but races ran in Parkland and Alpine only. Point to point the
+- Tropics, and any point-to-point track (Scenic Drive, Tropical Sunset, Autumn Crossing, Mediterranean
+  Paradise). All 24 layouts pass `tools/check_tracks.py`, but races ran in Parkland, Alpine and Medit (Calypso Coast) only. Point to point the
   game reports one lap, at the finish (VA 0x4C2E24), and that ends the race for the racer.
 - Alone as a racer, from C24909B4 on: an arrest by being held still ends his race with "Busted!", and the AI cops start
   ahead of the grid. Out by damage works.
 - A second roadblock call refused while one is out, and two calls in the same moment.
 - The same paint of AI racers on both PCs, F6 during a pursuit.
-- Police in class 5 (Crown Victoria) and class 1 (Diablo, Murcielago), from 8C2C022B on; on two PCs also how the other PC shows it.
+- Police in class 1 (Diablo, Murcielago), from 8C2C022B on. Class 5 (Crown Victoria) works alone; how the other PC shows it is open.
 - Three or more PCs. The line-up allows eight players, but police units are exchanged between two PCs only.
 
 Known limits:
