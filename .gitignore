@@ -1,6 +1,9 @@
 /Joc/
 /Python/
 /HP2 LAN Sync.ini
+/HP2?LAN?Sync*.ini
+/*.ini.vechi
+!/HP2 LAN Sync.example.ini
 /.env*
 *.exe
 *.dll

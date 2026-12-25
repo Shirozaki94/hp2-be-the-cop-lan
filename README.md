@@ -41,6 +41,7 @@ The mod runs on Windows against the identified 32-bit PC 242 build. It uses Pyth
 
 - `setup-hp2-cop.bat`: clones `main` into an empty folder, copies the game into `Joc\` (read-only from Program Files), checks the exe SHA-256 and runs the tests.
 - `start-be-the-cop.bat`: the one start script, alone or over LAN. With a set-up `HP2 LAN Sync.ini` (from `setup-lan-host.bat` on the host, same file on the other PC) the LAN sync runs; without it, or alone in the lobby, the game runs without sync.
+- `joaca-in-doi.bat`: for a race with two PCs, start it on both: updates the mod, checks the key file and the firewall, tests the connection and starts the game only when the PCs see each other.
 - `curata-folder.bat`: moves old session logs into `logs\` and removes the old start scripts and shortcuts.
 - `setup-lan-host.bat`: on the host, writes `HP2 LAN Sync.ini` with this PC's LAN and Radmin IPv4 and a key (keeps an existing key). Copy that file to the other PC, privately.
 - `permite-firewall.bat`: once on each PC, lets the sync (port 47852) through Windows Firewall from the home network and Radmin VPN. Asks for administrator rights.

@@ -9,11 +9,11 @@ from tempfile import NamedTemporaryFile
 from time import monotonic, sleep
 from zipfile import ZIP_DEFLATED, ZipFile
 
-from lan_vehicle_sync import (BUSTED, PORT, PURSUIT, UNKNOWN_PLAYER, LanVehicleSync, hosts_of, link_name,
-                              load_settings, own_addresses)
+from lan_vehicle_sync import (BUSTED, PORT, PURSUIT, UNKNOWN_PLAYER, LanVehicleSync, hosts_of, key_mark, link_name,
+                              load_settings, mod_version, own_addresses, settings_file)
 
 
-PROBE_TRACK = b"HP2 portable connection check v1"
+PROBE_TRACK = b"HP2 portable connection check v1" + mod_version().encode()     # two versions do not pass
 PROBE_PLAYER = 0
 
 
@@ -168,19 +168,21 @@ def connection_test(hosting: bool, settings: tuple[str, bytes], *,
         sync.close()
 
 
-def test_link(root: Path) -> int:
+def test_link(root: Path, seconds: float = 60) -> int:
     """testeaza-conexiunea.bat: the same file on both PCs, each one knows from its own address what it is."""
-    settings = load_settings(root / "HP2 LAN Sync.ini")
+    settings = load_settings(settings_file(root))
     if settings is None:
         print('Lipseste "HP2 LAN Sync.ini". Pe PC-ul gazda ruleaza setup-lan-host.bat si copiaza fisierul aici.')
         return 1
+    print(f"Mod {mod_version()}   cheie {key_mark(settings[1])}   folder {root}")
     hosting = bool(set(hosts_of(settings[0])) & set(own_addresses()))
     print(f"Acesta e PC-ul {'gazda' if hosting else 'care intra la gazda'}. Porneste acelasi fisier si pe celalalt PC.")
-    print("Caut celalalt PC, cel mult un minut...", flush=True)
+    print(f"Caut celalalt PC, cel mult {seconds / 60:.0f} minute...", flush=True)
     found = {}
-    if connection_test(hosting, settings, timeout=60, found=found):
+    if connection_test(hosting, settings, timeout=seconds, found=found):
         ping = "" if found["ping"] is None else f", ping {found['ping'] * 1000:.0f} ms"
         print(f"Gata: PC-urile se vad ({found['over']}{ping}).")
+        print("Porneste jocul cu start-be-the-cop.bat din ACELASI folder. Mod si cheie trebuie sa fie la fel pe ambele PC-uri.")
         return 0
     if "other key" in found["problems"]:
         print('Pachetele ajung, dar cheia difera: copiaza "HP2 LAN Sync.ini" de pe gazda pe celalalt PC.')
@@ -194,14 +196,14 @@ def test_link(root: Path) -> int:
 
 def main() -> None:
     root = Path(__file__).resolve().parent.parent
-    if sys.argv[1:] == ["test"]:
+    if sys.argv[1:2] == ["test"]:
         try:
-            raise SystemExit(test_link(root))
+            raise SystemExit(test_link(root, *map(float, sys.argv[2:3])))
         except (OSError, ValueError) as error:
             raise SystemExit(str(error)) from None
         except KeyboardInterrupt:
             raise SystemExit(1) from None
-    settings_path = root / "HP2 LAN Sync.ini"
+    settings_path = settings_file(root)
     actions = (
         "Schimbă adresa gazdei",
         "Arată ultimul raport în Explorer",

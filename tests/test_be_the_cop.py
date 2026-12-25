@@ -275,6 +275,21 @@ class SyncLayer(unittest.TestCase):
             self.assertEqual(guest["over"], "this pc" if right else None)
             self.assertEqual("other key" in host["problems"], not right)
 
+    def test_the_same_settings_whatever_the_chat_program_did_to_the_name(self):
+        text = f"[LAN]\nhost = 192.168.1.10, 26.1.2.3\nkey = {KEY.hex()}\n"
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            self.assertIsNone(lvs.load_settings(lvs.settings_file(root)))
+            (root / "HP2 LAN Sync.example.ini").write_text(text)
+            self.assertIsNone(lvs.load_settings(lvs.settings_file(root)))
+            (root / "HP2_LAN_Sync.ini").write_text(text)
+            self.assertEqual(lvs.load_settings(lvs.settings_file(root)), ("192.168.1.10, 26.1.2.3", KEY))
+            (root / "HP2 LAN Sync.ini").write_text(text.replace("10,", "11,"))
+            self.assertEqual(lvs.load_settings(lvs.settings_file(root))[0], "192.168.1.11, 26.1.2.3")
+        self.assertRegex(lvs.key_mark(KEY), "^[0-9A-F]{4}$")
+        self.assertNotEqual(lvs.key_mark(KEY), lvs.key_mark(bytes(32)))
+        self.assertRegex(lvs.mod_version(), "^[0-9A-F]{8}$")
+
     def test_host_addresses_and_networks(self):
         self.assertEqual(lvs.hosts_of("192.168.1.10, 26.1.2.3"), ("192.168.1.10", "26.1.2.3"))
         with self.assertRaises(ValueError):

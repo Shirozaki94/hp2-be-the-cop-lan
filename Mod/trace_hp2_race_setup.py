@@ -30,7 +30,7 @@ from lan_vehicle_sync import (
     POLICE_RADIO, RADIO_BANK_COUNT, RADIO_LEAD, RADIO_MAX_AGE_MS, SESSION_TIMEOUT,
     COP_ARREST, COP_EVENTS, COP_SIREN_OFF, COP_SIREN_ON,
     NOT_CHASED, QUOTA_ARREST, QUOTA_BUST, QUOTA_EVENTS, quota_slots, quota_target,
-    NO_SKID_HEIGHT, WHEEL_FX_MAX_AGE, link_name, load_settings, valid_pose,
+    NO_SKID_HEIGHT, WHEEL_FX_MAX_AGE, key_mark, link_name, load_settings, mod_version, settings_file, valid_pose,
 )
 
 
@@ -817,6 +817,13 @@ def _write_byte(handle, address: int, value: bytes) -> None:
     require(write_process(handle, address, raw, 1, None))
     memory.wrote(address, value[:1])
     require(flush_instruction_cache(handle, address, 1))
+
+
+def warning_sound() -> None:
+    """Windows' own error sound, heard over the game: nobody looks at the Tab screen right after the start."""
+    message_beep = getattr(getattr(C, "windll", None), "user32", None)
+    if message_beep is not None:
+        message_beep.MessageBeep(0x10)
 
 
 def _write_data(handle, address: int, data: bytes) -> None:
@@ -2939,6 +2946,9 @@ class RaceSetupTrace:
             self.last_sync_status = status
             with self.report.open("a", encoding="utf-8") as file:
                 file.write(json.dumps({"probe": "lan_sync_status", "status": status}) + "\n")
+            if not (self.sync.peers or self.sync.heard is not None) and now - self.sync_started >= SYNC_PATIENCE:
+                print(f"{status}: fiecare PC joaca singur. Opriti cursa si rulati testeaza-conexiunea.bat.", flush=True)
+                warning_sound()
         if not self.sync.hosting and self.sync.snapshot_count and now >= self.sync_metrics_at:
             self.sync_metrics_at = now + 5.0
             buffer = self.sync.pose_buffer
@@ -7541,7 +7551,7 @@ def main() -> None:
     try:
         if game.name.casefold() != "hp2ramptest.exe" or sha256(game.read_bytes()).hexdigest() != BUILD_SHA256:
             raise ValueError("requires the identified PC 242 executable in an isolated test copy")
-        settings_path = args.lan_sync_settings or game.parent.parent / "HP2 LAN Sync.ini"
+        settings_path = args.lan_sync_settings or settings_file(game.parent.parent)
         sync_note = None
         try:
             sync_settings = load_settings(settings_path) if not args.quick_race else None
@@ -7550,9 +7560,15 @@ def main() -> None:
                 raise
             # One launcher for both: without a set-up HP2 LAN Sync.ini, play without LAN sync.
             sync_settings, sync_note = None, str(error)
+        mark = key_mark(sync_settings[1]) if sync_settings else "lipseste, fara sincronizare"
+        print(f"\n  Mod {mod_version()}   cheie {mark}\n  Folder {Path(__file__).resolve().parent.parent}\n"
+              "  Mod si cheie trebuie sa fie la fel pe ambele PC-uri.\n", flush=True)
         with report.open("x", encoding="utf-8") as file:
             file.write(json.dumps({"build_sha256": BUILD_SHA256,
                                    "lan_mod_revision": 39,
+                                   "mod_version": mod_version(),
+                                   "mod_folder": Path(__file__).resolve().parent.parent.name,
+                                   "key_mark": sync_settings and key_mark(sync_settings[1]),
                                    "lan_police_scope": "paired_when_two_pilots",
                                    "lan_radio_scope": "bidirectional",
                                    "lan_sync": sync_settings is not None,

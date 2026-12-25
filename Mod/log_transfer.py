@@ -18,7 +18,7 @@ import sys
 from time import monotonic, sleep, time
 from zipfile import ZIP_DEFLATED, BadZipFile, ZipFile
 
-from lan_vehicle_sync import PORT, allowed_peer, hosts_of, load_settings
+from lan_vehicle_sync import PORT, allowed_peer, hosts_of, load_settings, settings_file
 
 HELLO = b"HP2LOG1\n"
 SIZE = Struct(">Q")
@@ -182,7 +182,7 @@ def download(root: Path, settings, port: int = PORT, wait: float = WAIT_SECONDS)
 def main() -> int:
     root = Path(__file__).resolve().parent.parent
     try:
-        settings = load_settings(root / "HP2 LAN Sync.ini")
+        settings = load_settings(settings_file(root))
     except ValueError as error:
         print(error)
         return 1

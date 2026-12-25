@@ -4,7 +4,23 @@ What was added and which bugs were fixed, newest first. The **version** is the f
 SHA-256 of `Mod/trace_hp2_race_setup.py`; `actualizeaza-mod.bat` prints it, and both PCs need the same one.
 "Confirmed" means seen in a race on two PCs, on screen or in the logs of both.
 
-## AF1EED41 (26 December 2026), latest
+## C85A5A9F (26 December 2026), latest
+
+The two races over Radmin on 26 December, 00:50, were again not synchronised, and this time the host's log says why:
+`LAN Sync: other key`. The packets of the other PC arrived over Radmin, so finding each other works, but its game had been
+started from an older copy of the mod with another key, while the connection test had passed in the new folder.
+
+| Bug | Cause | Fix |
+| --- | --- | --- |
+| Nothing showed that the game ran from another folder than the test | | The mod prints its version, four characters that stand for the key, and its folder at the start, and writes them in the log (`mod_version`, `key_mark`, `mod_folder`). The connection test prints the same, and fails for two versions |
+| The players noticed only in the race that they were not connected | It was on the Tab screen only | Also the Windows error sound, 8 s after the start |
+| `HP2_LAN_Sync.ini` was not found | Chat programs replace the spaces | That name is accepted too |
+
+New: `joaca-in-doi.bat`, for both PCs: updates the mod, puts the newest received key file in place, checks the game and the
+firewall, tests the connection for up to 5 minutes, and starts the game only when the PCs see each other. Not run on
+Windows yet, only its steps with stand-ins.
+
+## AF1EED41 (26 December 2026)
 
 | Bug | Cause | Fix |
 | --- | --- | --- |

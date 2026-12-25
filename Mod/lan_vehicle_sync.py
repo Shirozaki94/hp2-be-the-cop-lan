@@ -192,6 +192,23 @@ def private_host(value: str) -> str:
     return str(host)
 
 
+def settings_file(root: Path) -> Path:
+    """Chat programs turn the spaces of the name into something else on the way to the other PC."""
+    path = root / "HP2 LAN Sync.ini"
+    others = (root / f"HP2{space}LAN{space}Sync.ini" for space in "_.-")
+    return path if path.is_file() else next((other for other in others if other.is_file()), path)
+
+
+def key_mark(key: bytes) -> str:
+    """Four characters to compare over the phone; they do not give the key away."""
+    return digest(key, b"HP2 LAN key mark", "sha256")[:2].hex().upper()
+
+
+def mod_version() -> str:
+    """As actualizeaza-mod.bat prints it."""
+    return sha256(Path(__file__).with_name("trace_hp2_race_setup.py").read_bytes()).hexdigest()[:8].upper()
+
+
 def load_settings(path: Path) -> tuple[str, bytes] | None:
     if not path.is_file():
         return None

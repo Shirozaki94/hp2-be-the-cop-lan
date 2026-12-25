@@ -19,6 +19,7 @@ version 98F8D902.
 3. `start-be-the-cop.bat` on both PCs. The host chooses Be the Cop under Race Type; everybody picks Racer or
    Police in Choose Car. Run `permite-firewall.bat` once on each PC
    (UDP 47852, and TCP 47852 for the logs) and check the link with `testeaza-conexiunea.bat`, over a router or Radmin VPN.
+   `joaca-in-doi.bat` on both PCs does all of this, the update included, and starts the game.
 4. After a change: `actualizeaza-mod.bat` on each PC. Both must print the same version.
 
 The script messages are in Romanian; the game text, log and documentation are in English.
@@ -61,7 +62,7 @@ them. A human racer's damage and arrest are decided on his own PC.
 ## Change something
 
 1. Change the code. Values to tune are in the [Porting guide](PORTING.md#values-to-tune).
-2. `py -3 -m unittest discover -s tests` (130 tests, 1 skipped away from Windows).
+2. `py -3 -m unittest discover -s tests` (131 tests, 1 skipped away from Windows).
 3. For a code patch also `python tools/emulate_patches.py <exe>` (needs `unicorn` and `pefile`; 44 checks).
    After a change to starts, F6 or the racing line `python tools/check_tracks.py <game folder>` (24 layouts).
 4. If two different versions must not play together, raise `QUOTA_SIGNATURE`.
@@ -83,7 +84,7 @@ Things that cost us time:
 
 Not seen in a race yet:
 
-- From AF1EED41 on: a race over Radmin with the sync connected (Tab: `1 peer` / `live`), and the map kept around the car
+- `joaca-in-doi.bat` on Windows, and from AF1EED41 on a race over Radmin with the sync connected (Tab: `1 peer` / `live`), and the map kept around the car
   all race (`lan_quota_map_load`).
 - The damage values of 24 December for a human racer in a longer pursuit; those of AI racers are confirmed.
 - From FA4917D8 on, before that they could not be picked: any point-to-point track (Scenic Drive, Tropical Sunset, Autumn Crossing, Mediterranean Paradise). All 24
