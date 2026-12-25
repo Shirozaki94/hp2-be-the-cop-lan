@@ -2760,6 +2760,34 @@ class QuotaTick(unittest.TestCase):
             self.assertEqual((action[2], action[4][0]), ((tr.SUSPECT_GOT_AWAY,), "quota_drop"))
             self.t.quota_eliminate.clear()
 
+    def test_slow_rules_leave_the_game_its_time(self):
+        """26 December, a friend's PC: the rules took 8 to 12 ms of every frame there, 1 ms on others."""
+        for cost, share in ((0.003, 0.08), (0.025, 0.15), (0.2, 0.7)):
+            clock, spent, done, longest = [0.0], [0.0], {"upkeep": 0, "decide": 0}, 0.0
+
+            def work(name):
+                def run(*_):
+                    clock[0] += cost / 2
+                    spent[0] += cost / 2
+                    done[name] += 1
+                return run
+            self.t.quota_slow_at, self.t.quota_slow_gap = float("-inf"), tr.QUOTA_SLOW_SECONDS
+            self.t.quota_slow_cost, self.t.quota_slow_turn = 0.0, False
+            with mock.patch.object(tr, "monotonic", lambda: clock[0]), \
+                    mock.patch.object(type(self.t), "_quota_upkeep", lambda s, *a: work("upkeep")()), \
+                    mock.patch.object(type(self.t), "_quota_decide", lambda s, *a: work("decide")()):
+                for frame in range(1800):
+                    now = clock[0]
+                    if frame == 600:
+                        begun, spent[0] = now, 0.0
+                    if not 0 <= now - self.t.quota_slow_at < self.t.quota_slow_gap:
+                        self.t._quota_paced_tick(None, BASE, STATE, WORLD, now)
+                        longest = max(longest, clock[0] - now) if frame > 600 else 0.0
+                    clock[0] += 1 / 60
+            self.assertLess(spent[0] / (clock[0] - begun), share)
+            self.assertAlmostEqual(done["upkeep"], done["decide"], delta=1)
+            self.assertAlmostEqual(longest, cost if cost < tr.QUOTA_SLOW_WHOLE else cost / 2, places=4)
+
     def test_frame_cost_is_logged(self):
         self.t.quota_race = True
         for i in range(700):
@@ -2767,6 +2795,7 @@ class QuotaTick(unittest.TestCase):
             self.t._log_frame_cost(i / 60 + (0.2 if i > 300 else 0))
         line = next(json.loads(l) for l in self.t.report.read_text().splitlines() if "lan_frame_cost" in l)
         self.assertAlmostEqual(line["frames_per_second"], 60, delta=2)
+        self.assertTrue({"rules", "read_us", "write_us", "cpu_percent"} <= set(line))
         self.assertEqual(line["over_50_ms"], 1)
         self.assertAlmostEqual(line["longest_ms"], 216.7, delta=1)
         self.t.quota_race = False

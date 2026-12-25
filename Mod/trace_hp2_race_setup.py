@@ -9,17 +9,20 @@ from datetime import datetime
 from hashlib import sha256
 import json
 from math import cos, dist, hypot, isfinite, sin, sqrt, tau
+import os
 from pathlib import Path, PureWindowsPath
 from random import Random
 from struct import error as StructError, pack, pack_into, unpack, unpack_from
 from queue import Queue
 from threading import Thread
+import sys
+from time import process_time
 from time import perf_counter as monotonic  # monotonic() moves in steps of 15.6 ms on Windows: half a metre at speed
 from zlib import crc32
 
 from capture_hp2_crash import (
     BREAKPOINTS, CREATE_PROCESS, EXCEPTION, EXIT_PROCESS, Wow64Context, _api, capture,
-    close, get_context, memory, open_thread, read_process, read_words, require,
+    close, full_speed, get_context, memory, open_thread, read_process, read_words, require,
 )
 from lan_vehicle_sync import (
     BACKUP, BUSTED, EVENT_LABELS, HELICOPTER, POLICE, PURSUIT, RACER, ROADBLOCK,
@@ -338,6 +341,9 @@ CUFFO_NATIVE, CUFFO_READ, CUFFO_METER, CUFFO_STARS_NEXT = 0x053A5B, 0x053A8C, 0x
 CUFFO_FULL = 100
 FRAME_COST_SECONDS = 10.0
 QUOTA_SLOW_SECONDS = 0.045     # most of the Be the Cop rules need no more than twenty looks a second
+QUOTA_SLOW_SHARE = 8           # on a PC where they take long: one part of the time for them, seven for the game
+QUOTA_SLOW_MOST = 0.3
+QUOTA_SLOW_WHOLE = 0.006       # above this the rules are done in two halves, in different frames
 QUOTA_FINISH_SECONDS = 6.0     # a pursuit of a racer arrested on another PC ends within this
 SUPPORT_TYPES = (3, 7, 8)
 SUPPORT_KINDS = ("backup", "helicopter", "roadblock")
@@ -814,7 +820,10 @@ get_key_state.restype = C.c_short
 
 def _write_byte(handle, address: int, value: bytes) -> None:
     raw = C.create_string_buffer(value)
+    begun = monotonic()
     require(write_process(handle, address, raw, 1, None))
+    memory.writes += 1
+    memory.write_seconds += monotonic() - begun
     memory.wrote(address, value[:1])
     require(flush_instruction_cache(handle, address, 1))
 
@@ -828,7 +837,10 @@ def warning_sound() -> None:
 
 def _write_data(handle, address: int, data: bytes) -> None:
     raw = C.create_string_buffer(data)
+    begun = monotonic()
     require(write_process(handle, address, raw, len(data), None))
+    memory.writes += 1
+    memory.write_seconds += monotonic() - begun
     memory.wrote(address, data)
 
 
@@ -1682,6 +1694,8 @@ class RaceSetupTrace:
         self.this_frame, self.longest_frame, self.tick_parts, self.frame_passed = {}, (0.0, {}), {}, False
         self.checked_probes = set()
         self.quota_slow_at = float("-inf")
+        self.quota_slow_gap, self.quota_slow_cost, self.quota_slow_turn = QUOTA_SLOW_SECONDS, 0.0, False
+        self.frame_cpu = 0.0
         self.quota_finish = {}
         self.quota_support_mark = None
         self.quota_stars = 0
@@ -5390,7 +5404,30 @@ class RaceSetupTrace:
         return QUOTA_END_ROUTINE, race, (QUOTA_END_SECONDS,), None, ("quota_end", UNKNOWN_PLAYER, race, 0)
 
     def _quota_slow_tick(self, handle, base: int, state: int, world: int, now: float):
+        self._quota_upkeep(handle, base, state, world, now)
+        return self._quota_decide(handle, base, state, world, now)
+
+    def _quota_paced_tick(self, handle, base: int, state: int, world: int, now: float):
+        """_quota_slow_tick as often as this PC can afford: in halves and less often where it takes long."""
+        self.quota_slow_at = now
+        whole = self.quota_slow_cost < QUOTA_SLOW_WHOLE
+        self.quota_slow_turn = not self.quota_slow_turn
+        begun, action = monotonic(), None
+        if whole or self.quota_slow_turn:
+            self._quota_upkeep(handle, base, state, world, now)
+        if whole or not self.quota_slow_turn:
+            action = self._quota_decide(handle, base, state, world, now)
+        cost = (monotonic() - begun) * (1 if whole else 2)
+        self.quota_slow_cost += 0.1 * (cost - self.quota_slow_cost)
+        self.quota_slow_gap = min(QUOTA_SLOW_MOST, max(QUOTA_SLOW_SECONDS, self.quota_slow_cost * QUOTA_SLOW_SHARE))
+        if self.quota_slow_cost >= QUOTA_SLOW_WHOLE:
+            self.quota_slow_gap /= 2
+        return action
+
+    def _quota_upkeep(self, handle, base: int, state: int, world: int, now: float) -> None:
+        clock = monotonic()
         self._quota_hold_resets(handle, base, world)
+        clock = self._part("rule:resets", clock)
         chased = self._quota_chased_actor(handle, world)
         used = self._quota_support_used(handle, base)
         left = self.quota_support_left = self._quota_share_support(handle, base, used)
@@ -5407,20 +5444,36 @@ class RaceSetupTrace:
         if stars != self.quota_stars:
             self._quota_log({"probe": "lan_quota_stars", "stars": stars, "support_used": used})
         self.quota_stars = stars
+        clock = self._part("rule:support", clock)
         self._quota_bar(handle, base, state, world, chased, stars, now)
+        clock = self._part("rule:bar", clock)
         self._quota_other_units(handle, base, world)
         self._quota_closed_cases(handle, world)
+        clock = self._part("rule:units", clock)
         self._quota_sirens(handle, base, world, now)
+        clock = self._part("rule:sirens", clock)
         self._quota_tyre_tick(handle, base, state, world, now)
-        return (self._quota_map_action(handle, state, world, now)
-                or self._quota_end_action(handle, base) or self._quota_finish_action(handle, base, now)
-                or self._quota_escape_action(handle, base)
-                or self._quota_show_action(handle, base) or self._quota_siren_action(handle, base, world)
-                or self._quota_patrol_place_action(handle, base, world)
-                or self._quota_hunt_action(handle, base, world)
-                or self._quota_helicopter_action(handle, base)
-                or self._quota_roadblock_action(handle, base, world)
-                or self._quota_ai_call_action(handle, base, world))
+        self._part("rule:tyres", clock)
+
+    def _quota_decide(self, handle, base: int, state: int, world: int, now: float):
+        """The first rule that needs a call into the game gets it."""
+        clock = monotonic()
+        for rule, look in (("map", lambda: self._quota_map_action(handle, state, world, now)),
+                           ("end", lambda: self._quota_end_action(handle, base)),
+                           ("finish", lambda: self._quota_finish_action(handle, base, now)),
+                           ("escape", lambda: self._quota_escape_action(handle, base)),
+                           ("show", lambda: self._quota_show_action(handle, base)),
+                           ("siren", lambda: self._quota_siren_action(handle, base, world)),
+                           ("patrols", lambda: self._quota_patrol_place_action(handle, base, world)),
+                           ("hunt", lambda: self._quota_hunt_action(handle, base, world)),
+                           ("helicopter", lambda: self._quota_helicopter_action(handle, base)),
+                           ("roadblock", lambda: self._quota_roadblock_action(handle, base, world)),
+                           ("ai calls", lambda: self._quota_ai_call_action(handle, base, world))):
+            action = look()
+            clock = self._part("rule:" + rule, clock)
+            if action:
+                return action
+        return None
 
     def _quota_finish_action(self, handle, base: int, now: float):
         """A racer was arrested on another PC, or is out by damage: end the pursuits he still has, take him out here.
@@ -5467,10 +5520,11 @@ class RaceSetupTrace:
         self.quota_replaying = False
         self._arm(handle, base, QUOTA_LAP_CALLBACK)
         action = None
-        if not 0 <= now - self.quota_slow_at < QUOTA_SLOW_SECONDS:      # not needed in every frame
-            self.quota_slow_at = now
-            action = self._quota_slow_tick(handle, base, state, world, now)
+        if not 0 <= now - self.quota_slow_at < self.quota_slow_gap:      # not needed in every frame
+            action = self._quota_paced_tick(handle, base, state, world, now)
+        clock = monotonic()
         action = action or self._quota_ai_damage_action(handle, base, state, world, now)
+        self._part("rule:ai damage", clock)
         if action:
             return action
         if self.quota_bust_queue:
@@ -5495,7 +5549,9 @@ class RaceSetupTrace:
                         ("quota_arrest", suspect, race, (police, record)))
         local = self._local_lan_slot(handle, state)
         if local in self.quota_speeder_humans:
+            clock = monotonic()
             self._quota_damage_tick(handle, base, state, world, local, now)
+            self._part("rule:damage", clock)
         if local in self.quota_police_slots:
             jump = self._quota_catch_up(handle, base, state, world, local, now)
             if jump:
@@ -6683,7 +6739,8 @@ class RaceSetupTrace:
         inside, self.this_frame = self.this_frame, {}
         if self.frame_costs_at is None or gap is None or gap > 5:          # a new race
             self.frame_costs_at, self.frame_costs, self.frame_gaps, self.tick_parts = now, {}, [], {}
-            self.longest_frame, memory.reads = (0.0, {}), 0
+            self.longest_frame = 0.0, {}
+            self._count_from_here()
             return
         self.frame_gaps.append(gap)
         if gap > self.longest_frame[0]:
@@ -6703,10 +6760,25 @@ class RaceSetupTrace:
             "mod_percent": round(sum(cost for _, cost in self.frame_costs.values()) / seconds * 100, 1),
             "stops_per_second": round(sum(count for count, _ in self.frame_costs.values()) / seconds),
             "top": {name: [round(count / seconds), round(cost / seconds * 1000, 1)] for name, (count, cost) in top},
-            "tick_parts": {name: round(cost / seconds * 1000, 1) for name, cost in self.tick_parts.items()},
+            "tick_parts": {name: round(cost / seconds * 1000, 1) for name, cost in self.tick_parts.items()
+                           if not name.startswith("rule:")},
+            "rules": {name[5:]: round(cost / seconds * 1000, 1) for name, cost in sorted(
+                self.tick_parts.items(), key=lambda row: -row[1]) if name.startswith("rule:")},
+            "rules_every_ms": round(self.quota_slow_gap * 1000),
+            # Microseconds for one call into the game's memory, and the share of the time this program really computed.
+            "read_us": round(memory.read_seconds / max(1, memory.reads) * 1e6, 1),
+            "write_us": round(memory.write_seconds / max(1, memory.writes) * 1e6, 1),
+            "writes_per_frame": round(memory.writes / len(gaps), 1),
+            "cpu_percent": round((process_time() - self.frame_cpu) / seconds * 100, 1),
             "pages_per_frame": round(memory.reads / len(gaps), 1)})
+        self._count_from_here()
         self.frame_costs_at, self.frame_costs, self.frame_gaps, self.tick_parts = now, {}, [], {}
-        self.longest_frame, memory.reads = (0.0, {}), 0
+        self.longest_frame = 0.0, {}
+
+    def _count_from_here(self) -> None:
+        memory.reads = memory.writes = 0
+        memory.read_seconds = memory.write_seconds = 0.0
+        self.frame_cpu = process_time()
 
     def _observe(self, event, handle, base: int) -> None:
         if event.code == EXIT_PROCESS:
@@ -7567,6 +7639,9 @@ def main() -> None:
             file.write(json.dumps({"build_sha256": BUILD_SHA256,
                                    "lan_mod_revision": 39,
                                    "mod_version": mod_version(),
+                                   "python": sys.version.split()[0],
+                                   "cores": os.cpu_count(),
+                                   "scheduling": full_speed(),
                                    "mod_folder": Path(__file__).resolve().parent.parent.name,
                                    "key_mark": sync_settings and key_mark(sync_settings[1]),
                                    "lan_police_scope": "paired_when_two_pilots",

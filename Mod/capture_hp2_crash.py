@@ -8,6 +8,7 @@ import json
 from pathlib import Path
 from struct import unpack, unpack_from
 import subprocess
+from time import perf_counter
 
 
 EXCEPTION = 1
@@ -68,6 +69,24 @@ read_process = _api("ReadProcessMemory", W.BOOL, W.HANDLE, C.c_void_p, C.c_void_
                     C.c_size_t, C.POINTER(C.c_size_t))
 
 
+class PowerThrottling(C.Structure):
+    _fields_ = [("version", W.DWORD), ("control", W.DWORD), ("state", W.DWORD)]
+
+
+def full_speed() -> str:
+    """Windows 11 may put a program behind a full-screen game on the slow cores, and the game waits for this one at
+    every stop. Ask for the opposite. The mod only runs while the game stands still, so it takes nothing from it."""
+    try:
+        this = _api("GetCurrentProcess", W.HANDLE)()
+        throttling = PowerThrottling(1, 1 | 4, 0)          # execution speed and timer resolution: not reduced
+        fast = _api("SetProcessInformation", W.BOOL, W.HANDLE, C.c_int, C.c_void_p, W.DWORD)(
+            this, 4, C.byref(throttling), C.sizeof(throttling))
+        first = _api("SetPriorityClass", W.BOOL, W.HANDLE, W.DWORD)(this, 0x80)
+        return f"{'full speed' if fast else 'speed not set'}, {'high priority' if first else 'priority not set'}"
+    except (AttributeError, OSError) as error:             # before Windows 10 1709
+        return f"not set: {error}"
+
+
 def require(result):
     if not result:
         raise C.WinError(C.get_last_error())
@@ -81,6 +100,8 @@ class PageCache:
         self.on = False
         self.pages = {}
         self.reads = 0
+        self.read_seconds = self.write_seconds = 0.0
+        self.writes = 0
 
     def start(self) -> None:
         self.pages.clear()
@@ -95,7 +116,10 @@ class PageCache:
         if start not in self.pages:
             self.reads += 1
             data = C.create_string_buffer(PAGE)
-            self.pages[start] = bytearray(data.raw) if read_process(process_handle, start, data, PAGE, None) else None
+            begun = perf_counter()
+            whole = read_process(process_handle, start, data, PAGE, None)
+            self.read_seconds += perf_counter() - begun
+            self.pages[start] = bytearray(data.raw) if whole else None
         return self.pages[start]
 
     def wrote(self, address: int, data: bytes) -> None:
@@ -124,7 +148,11 @@ def read_words(process_handle: int, address: int, count: int) -> tuple[int, ...]
             if page is not None:
                 return unpack_from(f"<{count}I", page, address - start)
     data = C.create_string_buffer(4 * count)
-    if not read_process(process_handle, address, data, len(data), None):
+    begun = perf_counter()
+    done = read_process(process_handle, address, data, len(data), None)
+    memory.reads += 1
+    memory.read_seconds += perf_counter() - begun
+    if not done:
         return None
     return unpack(f"<{count}I", data.raw)
 

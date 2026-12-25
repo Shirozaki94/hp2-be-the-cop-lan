@@ -62,7 +62,7 @@ them. A human racer's damage and arrest are decided on his own PC.
 ## Change something
 
 1. Change the code. Values to tune are in the [Porting guide](PORTING.md#values-to-tune).
-2. `py -3 -m unittest discover -s tests` (131 tests, 1 skipped away from Windows).
+2. `py -3 -m unittest discover -s tests` (132 tests, 1 skipped away from Windows).
 3. For a code patch also `python tools/emulate_patches.py <exe>` (needs `unicorn` and `pefile`; 44 checks).
    After a change to starts, F6 or the racing line `python tools/check_tracks.py <game folder>` (24 layouts).
 4. If two different versions must not play together, raise `QUOTA_SIGNATURE`.
@@ -84,7 +84,9 @@ Things that cost us time:
 
 Not seen in a race yet:
 
-- `joaca-in-doi.bat` on Windows, and from AF1EED41 on a race over Radmin with the sync connected (Tab: `1 peer` / `live`), and the map kept around the car
+- From 9D834848 on: whether the second PC still stutters. The `rules`, `read_us`, `write_us` and `cpu_percent` of its
+  `lan_frame_cost` say where its time goes.
+- A whole race over Radmin with the sync connected (only its first minute has been seen), and the map kept around the car
   all race (`lan_quota_map_load`).
 - The damage values of 24 December for a human racer in a longer pursuit; those of AI racers are confirmed.
 - From FA4917D8 on, before that they could not be picked: any point-to-point track (Scenic Drive, Tropical Sunset, Autumn Crossing, Mediterranean Paradise). All 24

@@ -70,7 +70,7 @@ Two static suspect entries (VA 0x7030B0 and 0x703124, 0x74 bytes each) describe 
 
 The Quota bust handler (vtable slot 31, VA 0x4FB470) takes (police, suspect, time) but books the arrest on the police car's record only, so an AI racer that was busted reset onto the track and raced on. After it runs (probe at its entry; the arrest is queued and handled on the next client tick), the PC that owns the AI (solo or LAN host) calls the LAN race's busted routine VA 0x503EE0 for the suspect: bust count +0x20 and DNF time +0x374 on the racer record, then VA 0x5006C0 takes the car out of the race, as an eliminated car in Lap Knockout. The race-end call it can make is deferred by the Be the Cop end rule.
 
-AI cars reset themselves in VA 0x4C3B80 / 0x4C3CF0 when (race clock - controller+0x25C) exceeds `Racer.ManualResetTime` (AI tunables at [0x83C024]+0x4C, +0x14A1C; `Racer.ResetSpeedMPH` +0x14A20, `Racer.FastResetDist` +0x14A24). Each client tick writes the race clock to +0x25C of every AI racer's controller, so a crashed or stuck racer stays where it is and can be arrested. AI police keep resetting normally.
+AI cars reset themselves in VA 0x4C3B80 / 0x4C3CF0 when (race clock - controller+0x25C) exceeds `Racer.ManualResetTime` (AI tunables at [0x83C024]+0x4C, +0x14A1C; `Racer.ResetSpeedMPH` +0x14A20, `Racer.FastResetDist` +0x14A24). Twenty times a second (less on a slow PC, `_quota_paced_tick`) the mod writes the race clock to +0x25C of every AI racer's controller, so a crashed or stuck racer stays where it is and can be arrested. AI police keep resetting normally.
 
 The speeders are enabled once at the start (VA 0x4CC920); after that the game hides and shows far cars itself. The first tick logs `lan_quota_start_positions` (police driver and racers).
 

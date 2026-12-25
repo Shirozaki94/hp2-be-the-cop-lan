@@ -4,7 +4,19 @@ What was added and which bugs were fixed, newest first. The **version** is the f
 SHA-256 of `Mod/trace_hp2_race_setup.py`; `actualizeaza-mod.bat` prints it, and both PCs need the same one.
 "Confirmed" means seen in a race on two PCs, on screen or in the logs of both.
 
-## C85A5A9F (26 December 2026), latest
+## 9D834848 (26 December 2026), latest
+
+The race of 26 December, 01:06, was the first one connected over Radmin: `LAN Sync: live` / `1 peer`, no snapshot lost,
+ping 4 to 18 ms. The friend's PC stuttered (49 pictures a second, 25 waits over 50 ms in ten seconds).
+
+| Bug | Cause | Fix |
+| --- | --- | --- |
+| Stutter on one of the two PCs | Not the network: the Be the Cop rules took 8 to 12 ms of every frame there, about 1 ms on the other PC with the same version. Why that PC takes so long is not known yet; the log did not measure it | The mod asks Windows for full speed and high priority: it runs behind a full-screen game, where Windows 11 may use the slow cores. Where the rules take over 6 ms they run in two halves and less often, for about an eighth of the time |
+
+New in the log, to find the rest: `rules` (ms a second for each rule), `read_us`, `write_us`, `writes_per_frame`,
+`cpu_percent`, `rules_every_ms` in `lan_frame_cost`, and `python`, `cores`, `scheduling` in the first line. Not played yet.
+
+## C85A5A9F (26 December 2026)
 
 The two races over Radmin on 26 December, 00:50, were again not synchronised, and this time the host's log says why:
 `LAN Sync: other key`. The packets of the other PC arrived over Radmin, so finding each other works, but its game had been
