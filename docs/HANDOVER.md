@@ -17,7 +17,8 @@ version 98F8D902.
 2. `setup-lan-host.bat` on the host writes `HP2 LAN Sync.ini` with its address and a new key. Copy that file to
    the other PC and never publish it.
 3. `start-be-the-cop.bat` on both PCs. The host chooses Be the Cop under Race Type; everybody picks Racer or
-   Police in Choose Car. Allow Python in the firewall (UDP 47852, and TCP 47852 for the logs).
+   Police in Choose Car. Run `permite-firewall.bat` once on each PC
+   (UDP 47852, and TCP 47852 for the logs) and check the link with `testeaza-conexiunea.bat`, over a router or Radmin VPN.
 4. After a change: `actualizeaza-mod.bat` on each PC. Both must print the same version.
 
 The script messages are in Romanian; the game text, log and documentation are in English.
@@ -60,7 +61,7 @@ them. A human racer's damage and arrest are decided on his own PC.
 ## Change something
 
 1. Change the code. Values to tune are in the [Porting guide](PORTING.md#values-to-tune).
-2. `py -3 -m unittest discover -s tests` (123 tests, 1 skipped away from Windows).
+2. `py -3 -m unittest discover -s tests` (130 tests, 1 skipped away from Windows).
 3. For a code patch also `python tools/emulate_patches.py <exe>` (needs `unicorn` and `pefile`; 35 checks).
    After a change to starts, F6 or the racing line `python tools/check_tracks.py <game folder>` (24 layouts).
 4. If two different versions must not play together, raise `QUOTA_SIGNATURE`.
@@ -82,6 +83,8 @@ Things that cost us time:
 
 Not seen in a race yet:
 
+- From AF1EED41 on: a race over Radmin with the sync connected (Tab: `1 peer` / `live`), and the map kept around the car
+  all race (`lan_quota_map_load`).
 - The damage values of 24 December for a human racer in a longer pursuit; those of AI racers are confirmed.
 - From FA4917D8 on, before that they could not be picked: any point-to-point track (Scenic Drive, Tropical Sunset, Autumn Crossing, Mediterranean Paradise). All 24
   layouts pass `tools/check_tracks.py`, and circuits were raced in all four worlds. Point to point the

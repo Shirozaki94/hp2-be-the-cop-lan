@@ -9,7 +9,7 @@ from itertools import islice
 from math import dist, hypot, isfinite
 from pathlib import Path
 from secrets import randbits
-from socket import AF_INET, SOCK_DGRAM, socket
+from socket import AF_INET, SO_BROADCAST, SOCK_DGRAM, SOL_SOCKET, gethostbyname_ex, gethostname, socket
 from struct import Struct
 from time import perf_counter as monotonic, time_ns  # monotonic() moves in steps of 15.6 ms on Windows: half a metre at speed
 
@@ -29,6 +29,7 @@ GUEST_PURSUIT = 10
 GUEST_COP_EVENT = 11
 CHASES = 12           # sirens, flat tyres and support calls (CAR_STATE), then who is chased: rows of (human slot, stars or
                       # NOT_CHASED, damage in %), both ways
+BEACON = 13           # the host without a peer: here I am, answered with a HELLO
 RADIO_LEAD = 0.085
 PURSUIT = 1
 BUSTED = 2
@@ -142,7 +143,8 @@ SNAPSHOT_INTERVAL = 0.05
 PURSUIT_INTERVAL = SNAPSHOT_INTERVAL
 EXTRAPOLATION_TIME = 0.10
 PLAYBACK_DELAY = 0.18
-MAX_POSE_AGE = 0.35
+PLAYBACK_DELAY_MOST = 0.30    # over the internet: as late as the poses really come, see PoseBuffer
+MAX_POSE_AGE = 0.50
 PLAYBACK_INTERVAL = 1 / 250  # every drawn frame: 1 / 60 skips some at 60 fps
 
 
@@ -152,6 +154,35 @@ RADMIN_NETWORK = IPv4Network("26.0.0.0/8")
 def allowed_peer(address: IPv4Address) -> bool:
     return ((address.is_private or address in RADMIN_NETWORK)
             and not address.is_multicast and not address.is_unspecified)
+
+
+def link_name(address: str) -> str:
+    """The kind of connection, for the log, which must not hold addresses."""
+    address = IPv4Address(address)
+    return "this pc" if address.is_loopback else "radmin" if address in RADMIN_NETWORK else "lan"
+
+
+def hosts_of(value: str) -> tuple[str, ...]:
+    """`host =` holds one address, or the LAN and the Radmin address of the same PC with a comma between."""
+    return tuple(dict.fromkeys(private_host(part) for part in value.split(",")))
+
+
+def own_addresses() -> tuple[str, ...]:
+    try:
+        return tuple(gethostbyname_ex(gethostname())[2])
+    except OSError:
+        return ()
+
+
+def broadcasts(addresses) -> tuple[str, ...]:
+    """Where the other PC can hear this one without knowing it: its own networks, and Radmin's."""
+    found = {}
+    for address in map(IPv4Address, addresses):
+        if address in RADMIN_NETWORK:
+            found["26.255.255.255"] = None
+        elif address.is_private and not address.is_loopback:
+            found[str(IPv4Network((address, 24), strict=False).broadcast_address)] = None
+    return (*found, "255.255.255.255")
 
 
 def private_host(value: str) -> str:
@@ -168,7 +199,7 @@ def load_settings(path: Path) -> tuple[str, bytes] | None:
     try:
         with path.open(encoding="utf-8-sig") as file:
             settings.read_file(file)
-        host = private_host(settings["LAN"]["host"])
+        host = ", ".join(hosts_of(settings["LAN"]["host"]))
         key = bytes.fromhex(settings["LAN"]["key"])
     except (ConfigError, KeyError, ValueError) as error:
         raise ValueError(f"invalid HP2 LAN Sync.ini: {error}") from error
@@ -348,6 +379,8 @@ class PoseBuffer:
         self.last_playback = float("-inf")
         self.last_target = float("-inf")
         self.velocities = {}        # slot -> metres a second, of the poses that playback() gave last
+        self.delay = PLAYBACK_DELAY
+        self.lateness = 0.0         # how old the newest pose gets before the next one comes
 
     def push(self, captured: float, arrived: float, actors: list, sequence_steps: int) -> None:
         if self.samples:
@@ -375,9 +408,14 @@ class PoseBuffer:
         if (now - self.last_arrival > MAX_POSE_AGE
                 or host_now - self.samples[-1][0] > MAX_POSE_AGE):
             return []
+        # A slow or uneven link: play a little later, so there is always a next pose to move towards.
+        elapsed = min(0.1, max(0.0, now - self.last_playback))
+        self.lateness = max(host_now - self.samples[-1][0], self.lateness - 0.02 * elapsed)
+        wanted = min(PLAYBACK_DELAY_MOST, max(PLAYBACK_DELAY, self.lateness + 0.01))
+        self.delay += min(0.1 * elapsed, max(-0.02 * elapsed, wanted - self.delay))
         self.last_playback = now
         self.velocities = {}
-        target = max(self.last_target, host_now - PLAYBACK_DELAY)
+        target = max(self.last_target, host_now - self.delay)
         self.last_target = target
         older_time, older = self.samples[0]
         for newer_time, newer in self.samples:
@@ -422,8 +460,13 @@ class LanVehicleSync:
     def __init__(self, hosting: bool, settings: tuple[str, bytes], cars: tuple[int, ...],
                  track: bytes, port: int = PORT):
         self.hosting = hosting
-        host, self.key = settings
-        self.host = (host, port)
+        named, self.key = settings
+        self.named = [(host, port) for host in hosts_of(named)]
+        self.host = self.named[0]        # guest: the host's address once it has answered
+        self.heard = None                # guest: when the host last answered
+        self.nearby = [(address, port) for address in broadcasts(own_addresses())]
+        self.beacon_sent = float("-inf")
+        self.problems = {}               # what came from this port and was not for this race: reason -> packets
         self.signature = roster_signature(cars, track)
         self.nonce = randbits(64)
         self.stream = (randbits(64) or 1) if hosting else 0
@@ -482,7 +525,13 @@ class LanVehicleSync:
         self.cop_events_seen = set()      # host: (kind, target) already announced
         self.socket = socket(AF_INET, SOCK_DGRAM)
         try:
-            self.socket.bind(self.host if hosting else ("", 0))
+            self.socket.setsockopt(SOL_SOCKET, SO_BROADCAST, 1)
+            try:
+                # Every address of this PC: the other one may come over the router or over Radmin. The guest
+                # takes the same port, so that each side has already sent to where the other one sends from.
+                self.socket.bind(("", port))
+            except OSError:
+                self.socket.bind(self.host if hosting else ("", 0))      # both on one PC
             self.socket.setblocking(False)
         except OSError:
             self.socket.close()
@@ -791,18 +840,54 @@ class LanVehicleSync:
         for _ in range(32):
             try:
                 packet, address = self.socket.recvfrom(MAX_PACKET + 1)
-            except OSError:
+            except BlockingIOError:
                 return
+            except OSError:
+                continue                 # Windows reports an address that nobody answers here; the queue goes on
             if not HEADER.size + TAG_SIZE <= len(packet) <= MAX_PACKET:
                 continue
             if not allowed_peer(IPv4Address(address[0])):
                 continue
             data, tag = packet[:-TAG_SIZE], packet[-TAG_SIZE:]
-            if not compare_digest(tag, digest(self.key, data, "sha256")[:TAG_SIZE]):
-                continue
             magic, opcode, signature, nonce, sequence = HEADER.unpack_from(data)
-            if magic == MAGIC and signature == self.signature:
-                yield opcode, nonce, sequence, data[HEADER.size:], address
+            if not compare_digest(tag, digest(self.key, data, "sha256")[:TAG_SIZE]):
+                if magic == MAGIC:
+                    self._problem("other key")
+                continue
+            if magic != MAGIC or signature != self.signature:
+                self._problem("other race or version")
+                continue
+            yield opcode, nonce, sequence, data[HEADER.size:], address
+
+    def _problem(self, reason: str) -> None:
+        self.problems[reason] = self.problems.get(reason, 0) + 1
+
+    @property
+    def round_trip(self) -> float | None:
+        return min((row[1] for row in self.clock_samples), default=None)
+
+    def _hello_targets(self, now: float) -> tuple:
+        """The host that answers, else everywhere it can be."""
+        if self.heard is not None and now - self.heard < SESSION_TIMEOUT:
+            return (self.host,)
+        return tuple(dict.fromkeys((self.host, *self.named, *self.nearby)))
+
+    def _heard_host(self, address, opcode: int, nonce: int, now: float) -> bool:
+        """Is this from the host of this guest? The first one that answers our own random number is."""
+        if opcode == BEACON:
+            if address not in self.named and len(self.named) < 8:
+                self.named.append(address)
+                self.last_send = float("-inf")
+            return False
+        if nonce != self.nonce:
+            return False
+        searching = self.heard is None or now - self.heard >= SESSION_TIMEOUT
+        if searching and opcode in (CLOCK_REPLY, SNAPSHOT):
+            self.host = address
+        if address != self.host or opcode == HELLO:
+            return False
+        self.heard = now
+        return True
 
     def _snapshot_for_peer(self, actor_payload, acknowledged, now, captured):
         masks = self.tire_masks.copy()
@@ -932,6 +1017,8 @@ class LanVehicleSync:
             for opcode, nonce, ping, body, address in self._receive():
                 if opcode == HELLO and len(body) == EVENT_ACK.size:
                     old = self.peers.get(address)
+                    if any(peer[0] == nonce for other, peer in self.peers.items() if other != address):
+                        continue                     # the same PC, over its other network too
                     if old is None and len(self.peers) >= 16:
                         continue
                     stream, acknowledged, tire_slot, wheels, skid_ack = EVENT_ACK.unpack(body)
@@ -979,6 +1066,10 @@ class LanVehicleSync:
                         self.guest_reported.add(slot)
                         self.note(BUSTED, slot)
                         fresh.append(self.events[-1])
+            if not self.peers and now - self.beacon_sent >= PING_INTERVAL:
+                self.beacon_sent = now
+                for address in self.nearby:
+                    self._send(BEACON, 0, 0, b"", address)
             if self.peers and self._due(now - self.last_send, settled):
                 self.last_send = now
                 self.sequence += 1
@@ -994,14 +1085,14 @@ class LanVehicleSync:
             return latest, fresh
 
         for opcode, nonce, sequence, body, address in self._receive():
-            if address != self.host or nonce != self.nonce:
+            if not self._heard_host(address, opcode, nonce, now):
                 continue
             if opcode == CLOCK_REPLY and len(body) == CLOCK.size and sequence in self.clock_pings:
                 self.clock_pings.remove(sequence)
                 sent = sequence / 1_000_000_000
                 round_trip = now - sent
                 host_time, = CLOCK.unpack(body)
-                if 0 <= round_trip <= 0.25 and isfinite(host_time):
+                if 0 <= round_trip <= 0.6 and isfinite(host_time):
                     self.clock_samples.append((now, round_trip, host_time - (sent + now) / 2))
                 continue
             if opcode == WHEEL_EFFECTS:
@@ -1077,9 +1168,9 @@ class LanVehicleSync:
             self.last_send = now
             ping = round(now * 1_000_000_000)
             self.clock_pings.append(ping)
-            self._send(HELLO, self.nonce, ping,
-                       EVENT_ACK.pack(self.stream, self.event_seen, self.tire_slot, self.pending_tires, self.skid_seen),
-                       self.host)
+            hello = EVENT_ACK.pack(self.stream, self.event_seen, self.tire_slot, self.pending_tires, self.skid_seen)
+            for address in self._hello_targets(now):
+                self._send(HELLO, self.nonce, ping, hello, address)
             if self.stream and self.pending_busted is not None:
                 payload = STREAM_ID.pack(self.stream) + bytes((self.pending_busted,))
                 self._send(GUEST_BUSTED, self.nonce, 0, payload, self.host)

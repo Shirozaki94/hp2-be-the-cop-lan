@@ -22,13 +22,15 @@ Show ([bool]($keys | Where-Object { Test-Path $_ -ErrorAction SilentlyContinue }
 
 $ini = Join-Path $root 'HP2 LAN Sync.ini'
 $text = if (Test-Path -LiteralPath $ini) { Get-Content -LiteralPath $ini -Raw } else { '' }
-$hostIp = if ($text -match '(?m)^\s*host\s*=\s*([0-9.]+)') { $Matches[1] } else { '' }
+$hostIp = if ($text -match '(?m)^\s*host\s*=\s*([0-9., ]+)') { $Matches[1].Trim() } else { '' }
 Show ($text -match '(?m)^\s*key\s*=\s*[0-9A-Fa-f]{64}\s*$' -and $hostIp -and $hostIp -ne '127.0.0.1') "LAN configurat, host: $hostIp" 'LAN neconfigurat. Pe PC ruleaza setup-lan-host.bat si copiaza "HP2 LAN Sync.ini" aici.'
 if ($hostIp -and $hostIp -ne '127.0.0.1') {
     $reply = $false
-    try { $reply = Test-Connection -ComputerName $hostIp -Count 2 -Quiet -ErrorAction SilentlyContinue } catch { }
+    foreach ($address in $hostIp -split '[,\s]+') {
+        try { $reply = $reply -or (Test-Connection -ComputerName $address -Count 2 -Quiet -ErrorAction SilentlyContinue) } catch { }
+    }
     if ($reply) { Write-Host "[OK]  PC-ul raspunde la $hostIp" -ForegroundColor Green }
-    else { Write-Host "[??]  $hostIp nu raspunde la ping. Poate fi doar firewall-ul; verifica sa fie pornit PC-ul, pe acelasi router." -ForegroundColor Yellow }
+    else { Write-Host "[??]  $hostIp nu raspunde la ping. Poate fi doar firewall-ul; verifica sa fie pornit PC-ul, pe acelasi router sau in aceeasi retea Radmin." -ForegroundColor Yellow }
 }
 
 Write-Host ''

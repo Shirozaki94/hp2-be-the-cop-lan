@@ -4,7 +4,24 @@ What was added and which bugs were fixed, newest first. The **version** is the f
 SHA-256 of `Mod/trace_hp2_race_setup.py`; `actualizeaza-mod.bat` prints it, and both PCs need the same one.
 "Confirmed" means seen in a race on two PCs, on screen or in the logs of both.
 
-## FA4917D8 (24 December 2026), latest
+## AF1EED41 (26 December 2026), latest
+
+| Bug | Cause | Fix |
+| --- | --- | --- |
+| Over Radmin VPN racers, police, arrests and roadblocks were different on the two PCs | The two mods never connected: both logs of 25 December say "LAN Sync: waiting" in all three races. The host listened only on its router address, the one in `HP2 LAN Sync.ini`, and the other PC sent only there. Each PC ran its own race | The host listens on all its addresses. The guest looks for it at the addresses in the file and by broadcast on its own networks and Radmin's, the host makes itself known the same way, and the first one that answers with the right key is taken. After a loss it searches again |
+| Nothing said that the PCs were not connected | The Tab screen kept saying "waiting" | After 8 s it says `NOT CONNECTED`, `other key` or `other race or version`; so does the log |
+| Part of the map was missing for one player at the start | The game draws one map part and its two neighbours, and does not follow a car that is put farther on. The mod looked at this once, on the first frame of the race, and in the two-player races of 25 December it found nothing to do although the police driver starts in the next part. Which way that one look went wrong is not in the log | The mod looks twice a second during the whole race and loads the map around the car when it is not there (`lan_quota_map_load`) |
+
+Also for a slow or uneven connection: cars of the other PC are played 0.18 s late as before, and up to 0.30 s when their
+positions come later than that; the last known position is used for 0.5 s instead of 0.35 s; clock samples count up to
+0.6 s round trip instead of 0.25 s.
+
+New: `permite-firewall.bat` (opens port 47852 for the home network and Radmin only) and `testeaza-conexiunea.bat` (run on
+both PCs with the game closed; says whether they see each other, over what, the ping, or what is wrong).
+`setup-lan-host.bat` writes the router and the Radmin address. The log has the connection (`over`), `ping_ms` and the real
+`playback_delay_ms`, never an address. Not played yet: tested with two copies of the sync on one PC.
+
+## FA4917D8 (24 December 2026)
 
 | Bug | Cause | Fix |
 | --- | --- | --- |

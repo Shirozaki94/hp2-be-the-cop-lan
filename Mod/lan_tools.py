@@ -3,12 +3,14 @@
 from configparser import ConfigParser, Error as ConfigError
 import json
 from pathlib import Path
+import sys
 from subprocess import Popen
 from tempfile import NamedTemporaryFile
 from time import monotonic, sleep
 from zipfile import ZIP_DEFLATED, ZipFile
 
-from lan_vehicle_sync import BUSTED, PORT, PURSUIT, UNKNOWN_PLAYER, LanVehicleSync, load_settings, private_host
+from lan_vehicle_sync import (BUSTED, PORT, PURSUIT, UNKNOWN_PLAYER, LanVehicleSync, hosts_of, link_name,
+                              load_settings, own_addresses)
 
 
 PROBE_TRACK = b"HP2 portable connection check v1"
@@ -22,7 +24,7 @@ def latest_report(root: Path) -> Path | None:
 
 
 def update_host(settings_path: Path, text: str) -> str:
-    address = private_host(text)
+    address = ", ".join(hosts_of(text))
     if not settings_path.is_file():
         raise ValueError("Lipsește HP2 LAN Sync.ini. Ia fișierul din același pachet ca gazda.")
     settings = ConfigParser(interpolation=None)
@@ -134,7 +136,7 @@ def race_summary(path: Path) -> list[str]:
 
 
 def connection_test(hosting: bool, settings: tuple[str, bytes], *,
-                    timeout: float, port: int = PORT) -> bool:
+                    timeout: float, port: int = PORT, found: dict | None = None) -> bool:
     # A distinct signature ensures the packets are ignored by real races.
     sync = LanVehicleSync(hosting, settings, (), PROBE_TRACK, port)
     try:
@@ -160,11 +162,45 @@ def connection_test(hosting: bool, settings: tuple[str, bytes], *,
             sleep(0.025)
         return completed_at is not None
     finally:
+        if found is not None:
+            address = next(iter(sync.peers), None) if hosting else sync.host if sync.heard is not None else None
+            found.update(problems=sync.problems, ping=sync.round_trip, over=address and link_name(address[0]))
         sync.close()
+
+
+def test_link(root: Path) -> int:
+    """testeaza-conexiunea.bat: the same file on both PCs, each one knows from its own address what it is."""
+    settings = load_settings(root / "HP2 LAN Sync.ini")
+    if settings is None:
+        print('Lipseste "HP2 LAN Sync.ini". Pe PC-ul gazda ruleaza setup-lan-host.bat si copiaza fisierul aici.')
+        return 1
+    hosting = bool(set(hosts_of(settings[0])) & set(own_addresses()))
+    print(f"Acesta e PC-ul {'gazda' if hosting else 'care intra la gazda'}. Porneste acelasi fisier si pe celalalt PC.")
+    print("Caut celalalt PC, cel mult un minut...", flush=True)
+    found = {}
+    if connection_test(hosting, settings, timeout=60, found=found):
+        ping = "" if found["ping"] is None else f", ping {found['ping'] * 1000:.0f} ms"
+        print(f"Gata: PC-urile se vad ({found['over']}{ping}).")
+        return 0
+    if "other key" in found["problems"]:
+        print('Pachetele ajung, dar cheia difera: copiaza "HP2 LAN Sync.ini" de pe gazda pe celalalt PC.')
+    elif found["problems"]:
+        print("Pachetele ajung, dar mod-ul difera: ruleaza actualizeaza-mod.bat pe ambele PC-uri.")
+    else:
+        print("Nu a ajuns nimic. Pe ambele PC-uri: Radmin pornit in aceeasi retea (sau acelasi router), jocul inchis,")
+        print("permite-firewall.bat rulat o data, apoi incearca din nou.")
+    return 1
 
 
 def main() -> None:
     root = Path(__file__).resolve().parent.parent
+    if sys.argv[1:] == ["test"]:
+        try:
+            raise SystemExit(test_link(root))
+        except (OSError, ValueError) as error:
+            raise SystemExit(str(error)) from None
+        except KeyboardInterrupt:
+            raise SystemExit(1) from None
     settings_path = root / "HP2 LAN Sync.ini"
     actions = (
         "Schimbă adresa gazdei",

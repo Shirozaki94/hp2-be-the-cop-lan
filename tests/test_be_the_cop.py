@@ -46,6 +46,7 @@ import trace_hp2_race_setup as tr  # noqa: E402
 import capture_hp2_crash as crash  # noqa: E402
 SessionLog, tr.LogWriter = tr.LogWriter, lambda path: path     # the other tests read the log at once
 import log_transfer  # noqa: E402
+import lan_tools  # noqa: E402
 
 KEY = bytes(range(32))
 BASE = 0x400000
@@ -211,6 +212,104 @@ class SyncLayer(unittest.TestCase):
         host, guest = pair(**kw)
         self.socks += [host, guest]
         return host, guest
+
+    def race(self, guest_host="127.0.0.1", guest_key=KEY, guest_cars=(3, 5), nearby=()):
+        """A host as in the race of 25 December, set up for the router, and a guest with these settings."""
+        port, track = free_port(), pack("<7I", *range(7))
+        with mock.patch.object(lvs, "own_addresses", lambda: ()):
+            host = lvs.LanVehicleSync(True, ("192.168.1.10", KEY), (3, 5), track, port=port)
+            guest = lvs.LanVehicleSync(False, (guest_host, guest_key), guest_cars, track, port=port)
+        host.nearby, guest.nearby = [], [(address, port) for address in nearby]
+        self.socks += [host, guest]
+        return host, guest
+
+    def test_the_guest_finds_the_host_at_another_address(self):
+        """25 December, over Radmin: both had the host's address at home, and no packet ever arrived."""
+        for wrong, nearby in (("192.0.2.1", ("127.0.0.1",)), ("192.0.2.1, 127.0.0.1", ())):
+            host, guest = self.race(wrong, nearby=nearby)
+            pump(host, guest)
+            self.assertEqual(len(host.peers), 1)
+            self.assertTrue(guest.stream)
+            self.assertEqual(guest.host[0], "127.0.0.1")
+            self.assertEqual(guest._hello_targets(guest.heard), (guest.host,))         # found: only there
+            self.assertGreater(len(guest._hello_targets(guest.heard + lvs.SESSION_TIMEOUT)), 1)
+
+    def test_the_host_makes_itself_known(self):
+        host, guest = self.race("192.0.2.1")
+        host.nearby = [("127.0.0.1", guest.socket.getsockname()[1])]
+        pump(host, guest)
+        self.assertEqual((len(host.peers), guest.host[0]), (1, "127.0.0.1"))
+
+    def test_one_guest_over_two_networks_is_one_peer(self):
+        host, guest = self.race("127.0.0.1", nearby=("127.0.0.2",))
+        pump(host, guest)
+        self.assertEqual(len(host.peers), 1)
+        self.assertTrue(guest.stream)
+
+    def test_what_keeps_two_pcs_apart_is_named(self):
+        for change, reason in (({"guest_key": bytes(32)}, "other key"), ({"guest_cars": (3, 6)}, "other race or version")):
+            host, guest = self.race(**change)
+            pump(host, guest)
+            self.assertFalse(host.peers)
+            self.assertIn(reason, host.problems)
+            with tempfile.TemporaryDirectory() as d:
+                t = tr.RaceSetupTrace(Path(d) / "r.jsonl", sync_settings=("127.0.0.1", KEY))
+                t.sync, t.sync_started = host, 100.0
+                self.assertEqual(t._sync_status(101.0), "LAN Sync: waiting")
+                self.assertEqual(t._sync_status(110.0), f"LAN Sync: {reason}")
+                host.problems = {}
+                self.assertEqual(t._sync_status(110.0), "LAN Sync: NOT CONNECTED")
+
+    def test_the_connection_test_says_what_is_wrong(self):
+        from threading import Thread
+        for key, right in ((KEY, True), (bytes(32), False)):
+            port, host, guest, done = free_port(), {}, {}, []
+            with mock.patch.object(lvs, "own_addresses", lambda: ()):
+                other = Thread(target=lambda: done.append(lan_tools.connection_test(
+                    True, ("127.0.0.1", KEY), timeout=3, port=port, found=host)))
+                other.start()
+                sleep(0.2)
+                done.append(lan_tools.connection_test(False, ("127.0.0.1", key), timeout=2, port=port, found=guest))
+                other.join()
+            self.assertEqual(done, [right, right])
+            self.assertEqual(guest["over"], "this pc" if right else None)
+            self.assertEqual("other key" in host["problems"], not right)
+
+    def test_host_addresses_and_networks(self):
+        self.assertEqual(lvs.hosts_of("192.168.1.10, 26.1.2.3"), ("192.168.1.10", "26.1.2.3"))
+        with self.assertRaises(ValueError):
+            lvs.hosts_of("192.168.1.10, 8.8.8.8")
+        self.assertEqual(lvs.broadcasts(("127.0.0.1", "192.168.1.9", "26.4.5.6", "8.8.8.8")),
+                         ("192.168.1.255", "26.255.255.255", "255.255.255.255"))
+        self.assertEqual([lvs.link_name(a) for a in ("26.1.2.3", "10.0.0.2", "127.0.0.1")], ["radmin", "lan", "this pc"])
+
+    def test_a_slow_link_is_played_later_and_stays_smooth(self):
+        """A car at 60 m/s seen over the internet: 150 ms late, up to 40 ms uneven, one packet of twenty lost."""
+        import random
+        still = {}
+        for late, uneven in ((0.005, 0.002), (0.15, 0.04)):
+            rng, buffer = random.Random(7), lvs.PoseBuffer()
+            turn = (1.0, 0, 0, 0, 1.0, 0, 0, 0, 1.0)
+            arrivals = sorted((n * 0.05 + late + rng.random() * uneven, n) for n in range(600) if rng.random() > 0.05)
+            seen, last, stops, frames = 0, None, 0, 0
+            for frame in range(60, 1700):
+                now = frame / 60
+                while arrivals and arrivals[0][0] <= now:
+                    arrived, n = arrivals.pop(0)
+                    if n > seen:
+                        buffer.push(n * 0.05, arrived, [(8, lvs.POLICE, 1, (3.0 * n, 0.0, 0.0, *turn))], n - seen)
+                        seen = n
+                rows = buffer.playback(now, now)
+                if rows and frame > 600:
+                    place = rows[0][3][0]
+                    frames += 1
+                    stops += last is not None and place - last < 0.3        # a metre a frame is right
+                    last = place
+            self.assertGreater(frames, 1000)
+            self.assertLess(stops, 12)
+            still[late] = buffer.delay
+        self.assertEqual(still[0.005], lvs.PLAYBACK_DELAY)                  # the router at home: as before
+        self.assertGreater(still[0.15], 0.22)
 
     def test_chases_reach_the_other_pc_and_expire(self):
         host, guest = self.connect()
@@ -2170,24 +2269,49 @@ class QuotaTick(unittest.TestCase):
             now[0] = 110.5
             self.assertIsNotNone(self.t._quota_hunt_action(None, BASE, WORLD))
 
-    def test_map_is_loaded_around_the_start(self):
-        track = 0x2200_0000
-        self.t.ground_track, self.t.ground_parts = track, [(0, "a"), (2, "c")]
-        self.game.mem.put(track + tr.TRACK_SECTOR, 0)
+    def test_map_is_kept_around_the_car(self):
+        track, count = 0x2200_0000, 24
+        self.t.ground_track, self.t.ground_parts = track, [(index, index) for index in range(count)]
+        self.game.mem.put(track + 4, count)
         self.game.mem.put(track + 8, 1)
-        self.game.place(0, (227.0, -72.0, -926.5), (0.0, 0.0, 0.0))
-        slot = [None]
-        with mock.patch.object(tr, "ground_heights", lambda data, x, z: [-72.5] if data == "c" else []), \
+        self.game.place(0, (0.0, 1.0, 0.0), (0.0, 0.0, 0.0))
+        slot, road = [None], [2]
+        loaded = lambda sector: self.game.mem.put(track + tr.TRACK_SECTOR, sector)
+        move = lambda sector: (tr.TRACK_MOVE_PLAYER, track, (0, sector), None, None)
+        with mock.patch.object(tr, "ground_heights", lambda data, x, z: [0.5] if data in road else []), \
                 mock.patch.object(type(self.t), "_local_lan_slot", lambda *a: slot[0]):
-            start = lambda: self.t._quota_start_map(None, BASE, STATE, WORLD)
-            self.assertIsNone(start())                                          # not in the race yet: asked again
+            look = lambda now: self.t._quota_map_action(None, STATE, WORLD, now)
+            loaded(0)
+            self.assertIsNone(look(10.0))                       # not in the race yet: asked again
             slot[0] = 0
-            self.assertEqual(start(), (tr.TRACK_MOVE_PLAYER, track, (0, 2), None, None))
+            self.assertEqual(look(10.1), move(2))
             self.assertEqual(self.game.mem.bytes[track + 8], 0)
-            self.assertIsNone(start())                                          # once a race
-            self.t.quota_map_checked = False
-            self.game.mem.put(track + tr.TRACK_SECTOR, 2)
-            self.assertIsNone(start())                                          # it is there already
+            loaded(2)
+            self.assertIsNone(look(14.0))
+            # 25 December: right at the first look, the start line's again a moment later, and never seen.
+            self.t.quota_map_since, self.t.quota_map_at, self.t.quota_map_loads = None, 0.0, 0
+            self.assertIsNone(look(20.0))
+            loaded(1)
+            self.assertIsNone(look(20.6))                       # the game may be moving it itself
+            self.assertIsNone(look(20.7))
+            self.assertEqual(look(21.2), move(2))
+            loaded(1)                                           # the neighbours are drawn too
+            self.assertIsNone(look(40.0))
+            self.assertIsNone(look(41.0))
+            loaded(23)
+            self.assertIsNone(look(42.0))
+            self.assertEqual(look(43.0), move(2))
+            road[:] = [0]                                       # over the end of the lap
+            self.assertIsNone(look(50.0))
+            self.assertIsNone(look(51.0))
+            road[:] = [5, 22]                                   # a seam: the road is in both
+            self.assertIsNone(look(52.0))
+            self.assertIsNone(look(53.0))
+            road[:] = [5]
+            self.t.quota_busted = {0}                           # the camera is on somebody else's car
+            self.assertIsNone(look(54.0))
+            self.assertIsNone(look(55.0))
+        self.assertEqual(self.t.report.read_text().count("lan_quota_map_load"), 3)
 
     def test_ai_racers_have_the_same_paint_on_every_pc(self):
         tables = []

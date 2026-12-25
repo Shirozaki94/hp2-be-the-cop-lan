@@ -8,6 +8,7 @@ from hashlib import sha256
 from hmac import compare_digest, digest
 from io import BytesIO
 from ipaddress import IPv4Address
+from itertools import cycle
 from pathlib import Path
 import re
 from secrets import token_bytes
@@ -17,7 +18,7 @@ import sys
 from time import monotonic, sleep, time
 from zipfile import ZIP_DEFLATED, BadZipFile, ZipFile
 
-from lan_vehicle_sync import PORT, allowed_peer, load_settings
+from lan_vehicle_sync import PORT, allowed_peer, hosts_of, load_settings
 
 HELLO = b"HP2LOG1\n"
 SIZE = Struct(">Q")
@@ -126,9 +127,10 @@ def upload(root: Path, settings, port: int = PORT, wait: float = WAIT_SECONDS) -
     print(f"Trimit {len(logs)} fisiere ({len(blob) / 1024:.0f} KB) la {host}.")
     print("Pe PC porneste download-log.bat. Astept...", flush=True)
     deadline = monotonic() + wait
+    addresses = cycle(hosts_of(host))
     while monotonic() < deadline:
         try:
-            with create_connection((host, port), timeout=5) as link:
+            with create_connection((next(addresses), port), timeout=5) as link:
                 link.settimeout(60)
                 if give(link, key, blob):
                     print("Gata. Logurile sunt pe PC.")
@@ -145,10 +147,10 @@ def upload(root: Path, settings, port: int = PORT, wait: float = WAIT_SECONDS) -
 
 
 def download(root: Path, settings, port: int = PORT, wait: float = WAIT_SECONDS) -> int:
-    host, key = settings
+    _, key = settings
     folder = root / "logs" / "laptop"
     with socket(AF_INET, SOCK_STREAM) as server:
-        server.bind((host, port))
+        server.bind(("", port))                    # over the router or over Radmin
         server.listen(1)
         print("Pe laptop porneste upload-log.bat. Astept...", flush=True)
         deadline = monotonic() + wait
@@ -187,7 +189,7 @@ def main() -> int:
     if settings is None:
         print('Lipseste "HP2 LAN Sync.ini". Pe PC ruleaza setup-lan-host.bat si copiaza fisierul pe laptop.')
         return 1
-    here = this_pc(settings[0])
+    here = any(this_pc(host) for host in hosts_of(settings[0]))
     if sys.argv[1:] == ["upload"]:
         if here:
             print("Acesta e PC-ul gazda: aici se ruleaza download-log.bat, iar upload-log.bat pe laptop.")

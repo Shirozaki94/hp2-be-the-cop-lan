@@ -3,9 +3,9 @@
 ## Setup
 
 1. On each PC, put your own isolated HP2 PC 242 copy in `Joc/`. The mod expects its executable to be named `Joc/HP2RampTest.exe` and verifies the supported executable hash at launch.
-2. Copy `HP2 LAN Sync.example.ini` to `HP2 LAN Sync.ini` on both PCs. In `host`, set the actual Radmin IPv4 address of the PC hosting this session. Keep PC1 as host for the baseline. If the host changes, set the new host address on both machines before starting the game.
+2. Copy `HP2 LAN Sync.example.ini` to `HP2 LAN Sync.ini` on both PCs. In `host`, set the IPv4 address of the PC hosting this session; the router and the Radmin address may both stand there with a comma between, as `setup-lan-host.bat` writes them. If it is wrong, the PCs still look for each other by broadcast. Keep PC1 as host for the baseline. If the host changes, set the new host address on both machines before starting the game.
 3. Generate one fresh 32-byte key with `py -3 -c "import secrets; print(secrets.token_hex(32))"`. Enter the same 64 hexadecimal characters into `key` on both PCs. Exchange the key privately.
-4. Connect both PCs to the same Radmin network. The mod uses UDP 47852. With the game closed, verify the link with `py -3 Mod/lan_tools.py`. Select **5** on both machines, then **1** on the host and **2** on the client. A successful test confirms traffic in both directions.
+4. Connect both PCs to the same router or Radmin network and run `permite-firewall.bat` once on each (UDP 47852). With the game closed, run `testeaza-conexiunea.bat` on both. A successful test confirms traffic in both directions.
 
 ## Launch and reproduce
 

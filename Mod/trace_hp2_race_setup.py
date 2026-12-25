@@ -25,12 +25,12 @@ from lan_vehicle_sync import (
     BACKUP, BUSTED, EVENT_LABELS, HELICOPTER, POLICE, PURSUIT, RACER, ROADBLOCK,
     HELICOPTER_OBJECT, HELICOPTER_SLOTS, ROADBLOCK_POLICE, SPIKE_OBJECT, SPIKE_SLOTS,
     SPIKES, TRAFFIC, UNKNOWN_PLAYER, LanVehicleSync,
-    LIVE_EFFECT_MS, PLAYBACK_DELAY, PROJECTILE_EVENTS, PROJECTILE_IMPACT, TIRE_PUNCTURE,
+    LIVE_EFFECT_MS, PROJECTILE_EVENTS, PROJECTILE_IMPACT, TIRE_PUNCTURE,
     PROJECTILE_LAUNCH, PROJECTILE_OBJECT, PROJECTILE_SLOTS,
     POLICE_RADIO, RADIO_BANK_COUNT, RADIO_LEAD, RADIO_MAX_AGE_MS, SESSION_TIMEOUT,
     COP_ARREST, COP_EVENTS, COP_SIREN_OFF, COP_SIREN_ON,
     NOT_CHASED, QUOTA_ARREST, QUOTA_BUST, QUOTA_EVENTS, quota_slots, quota_target,
-    NO_SKID_HEIGHT, WHEEL_FX_MAX_AGE, load_settings, valid_pose,
+    NO_SKID_HEIGHT, WHEEL_FX_MAX_AGE, link_name, load_settings, valid_pose,
 )
 
 
@@ -87,6 +87,7 @@ POLICE_LIVERY = 0x0F           # the police appearance (VA 0x430610: car record 
 # Crown Victoria is a dedicated police model: it has the police livery only, so it fails as a racer.
 CROWN_VICTORIA = 7
 PLAYER_POLICE_CARS = frozenset(car for cars in POLICE_BY_CLASS.values() for car in cars if car != 7)
+SYNC_PATIENCE = 8.0             # seconds until the Tab screen says that the PCs are not connected
 COP_SLOT = 0
 SUSPECT_SLOT = 1
 COP_SIGNATURE = b"be-the-cop-controls-v1"
@@ -187,6 +188,10 @@ GROUND_MESH = 0x1C
 TRACK_MOVE_PLAYER = 0x0396A0
 TRACK_SECTOR = 0x30             # track manager: the first local player's compartment index
 GROUND_MESHES = 64
+QUOTA_MAP_CHECK = 0.5           # seconds between two looks at the loaded map
+QUOTA_MAP_START = 15.0          # so long after the start it must be loaded around the car's own compartment
+QUOTA_MAP_PAUSE = 3.0           # after a load, which stops the game for a moment
+QUOTA_MAP_LOADS = 6             # a race
 HUD_MESSAGE_NEXT = 0x076E61     # mov ebp, esp: re-arms the entry once the handler runs
 CHOOSECAR_NOTIFY_NEXT = 0x0DF741
 ROLE_CHAIN_RETURN = 0x0DF3F3
@@ -1710,7 +1715,7 @@ class RaceSetupTrace:
         self.racer_spikes_page = self.racer_paint_page = self.roadblock_call_page = 0
         self.race_type_page = 0                  # the host's options dialog: see RACE_TYPE_SPRINT
         self.quota_rest = {}
-        self.quota_map_checked = False
+        self.quota_map_since, self.quota_map_at, self.quota_map_wrong, self.quota_map_loads = None, 0.0, None, 0
         self.radar_listed = None
         self.sirens_at = 0.0
         self.sirens_logged = None
@@ -1803,6 +1808,7 @@ class RaceSetupTrace:
         self.busted = False
         self.prepared_grid = None
         self.sync_settings = sync_settings
+        self.sync_started = 0.0
         self.sync = None
         self.sync_config = 0
         self.sync_cars = ()
@@ -1892,15 +1898,22 @@ class RaceSetupTrace:
             count = len(self.sync.peers)
             if count:
                 return f"LAN Sync: {count} {'peer' if count == 1 else 'peers'}"
-            return "LAN Sync: waiting"
+            return self._sync_waiting(now)
         received = self.sync.last_received
         if received is None:
-            return "LAN Sync: waiting"
+            return self._sync_waiting(now)
         if now - received >= SESSION_TIMEOUT:
             return "LAN Sync: signal lost"
         if self.sync_last_pose is None or now - self.sync_last_pose >= SESSION_TIMEOUT:
             return "LAN Sync: no poses"
         return "LAN Sync: live"
+
+    def _sync_waiting(self, now: float) -> str:
+        """Nobody has answered: right after the start that is normal, later the players have to know."""
+        if now - self.sync_started < SYNC_PATIENCE:
+            return "LAN Sync: waiting"
+        problems = self.sync.problems
+        return f"LAN Sync: {max(problems, key=problems.get)}" if problems else "LAN Sync: NOT CONNECTED"
 
     def _start_sync(self, handle, base: int, state: int) -> dict:
         if not (self.sync_settings and self.sync_config and self.sync_cars and state):
@@ -1931,6 +1944,7 @@ class RaceSetupTrace:
             track += QUOTA_SIGNATURE   # peers must run the same Be the Cop race code
         try:
             self.sync = LanVehicleSync(bool(hosting), self.sync_settings, self.sync_cars, track)
+            self.sync_started = monotonic()
         except OSError as error:
             return {"status": "socket unavailable", "error": str(error)}
         first_row = self.sync_config + 0xF8
@@ -2677,7 +2691,7 @@ class RaceSetupTrace:
             if self.sync.wheel_effects:
                 for key, (received, row) in self.sync.wheel_effects.items():
                     # Mod-controlled car poses already go through the client playback buffer.
-                    delay = PLAYBACK_DELAY if not self.sync.hosting and key // 4 in self.sync_actors else 0.
+                    delay = self.sync.pose_buffer.delay if not self.sync.hosting and key // 4 in self.sync_actors else 0.
                     self.wheel_fx_playback.append((received + delay, row[:5]))
                 self.sync.wheel_effects.clear()
         applied = 0
@@ -2938,7 +2952,8 @@ class RaceSetupTrace:
                     "event_seen": self.sync.event_seen,
                     "event_duplicates": self.sync.event_duplicates,
                     "jitter_ms": round(buffer.jitter * 1000),
-                    "playback_delay_ms": round(PLAYBACK_DELAY * 1000),
+                    "playback_delay_ms": round(buffer.delay * 1000),
+                    "ping_ms": None if self.sync.round_trip is None else round(self.sync.round_trip * 1000),
                     "pose_capture_age_ms": max(0, round((self.sync.pose_host_time(now) - self.sync.last_capture) * 1000)),
                     "remote_poses": len(buffer.samples[-1][1]) if buffer.samples else 0,
                     "applied_poses": self.sync_applied_count,
@@ -2953,7 +2968,9 @@ class RaceSetupTrace:
             self.sync_reported = True
             with self.report.open("a", encoding="utf-8") as file:
                 file.write(json.dumps({"probe": "lan_sync_active", "applied_poses": applied,
-                                       "peer_count": len(self.sync.peers)}) + "\n")
+                                       "peer_count": len(self.sync.peers),
+                                       "over": sorted({link_name(address[0]) for address in (
+                                           self.sync.peers if self.sync.hosting else (self.sync.host,))})}) + "\n")
         cop_action = (self._cop_tick(handle, base, state, world, phase, now)
                       if self.cop_controls and on_game_tick else None)
         clock = self._part("events", clock)
@@ -2976,7 +2993,7 @@ class RaceSetupTrace:
         position = (x, y, z)
         deadline = now + (LIVE_EFFECT_MS - age) / 1000
         # Keep launch and burst at the same host time on the buffered world timeline.
-        ready = now + max(0., PLAYBACK_DELAY - age / 1000)
+        ready = now + max(0., self.sync.pose_buffer.delay - age / 1000)
         if kind == PROJECTILE_LAUNCH:
             self.projectile_effects.append((ready, deadline, "sound", 0x32, position))
             return
@@ -4130,7 +4147,7 @@ class RaceSetupTrace:
         self.quota_speeder_humans = frozenset(d["slot"] for d in drivers if d["role"] == "speeder")
         self.quota_all_police = frozenset((*self.quota_police_slots, *police_slots))
         self.quota_rest = {}
-        self.quota_map_checked = False
+        self.quota_map_since, self.quota_map_at, self.quota_map_wrong, self.quota_map_loads = None, 0.0, None, 0
         self._racer_rules(handle, base, tuple(row[15] for row in rows))
         self.quota_local_racer = next((d["slot"] for d in drivers if d["role"] == "speeder" and d["local"]), None)
         self.copy_tyres = {}
@@ -4855,22 +4872,43 @@ class RaceSetupTrace:
         self._quota_log({"probe": "lan_quota_bust_without_cop", "police_slot": cop, "suspect_slot": args[1]})
         return cop, *args[1:]
 
-    def _quota_start_map(self, handle, base: int, state: int, world: int):
-        """Load the map around this PC's own start: the game has only the start line's sector and its neighbours."""
-        if self.quota_map_checked or not world or not self.ground_parts:
+    def _quota_map_action(self, handle, state: int, world: int, now: float):
+        """Keep the map around this PC's own car: the game draws one compartment and its two neighbours, and moves
+        them only to a neighbour. A car put farther on, at the start or later, stays without a map (VA 0x43A1A5).
+
+        At the start it must be the car's own compartment, later one of the three; both are looked at twice, as the
+        game's own move takes a moment. A car that is out is left alone: the camera is on somebody else's then.
+        """
+        if not world or not self.ground_parts or now < self.quota_map_at:
             return None
         slot = self._local_lan_slot(handle, state)
         point = self._body_point(handle, self._human_actor(handle, world, slot)[1]) if slot is not None else None
-        if point is None:
+        if point is None or slot in self.quota_busted | self.quota_finished:
             return None
-        self.quota_map_checked = True
+        first, self.quota_map_at = self.quota_map_since is None, now + QUOTA_MAP_CHECK
+        if first:
+            self.quota_map_since = now
         road = [(abs(y - point[1]), index) for index, data in self.ground_parts
                 for y in ground_heights(data, point[0], point[2])]
-        loaded = read_words(handle, self.ground_track + TRACK_SECTOR, 1)
-        if not road or loaded is None or loaded[0] == min(road)[1]:
+        count, = read_words(handle, self.ground_track + 4, 1) or (0,)
+        loaded, = read_words(handle, self.ground_track + TRACK_SECTOR, 1) or (0,)
+        if not road or not count:
             return None
-        sector = min(road)[1]
-        self._quota_log({"probe": "lan_quota_start_map", "loaded": loaded[0], "start": sector})
+        height, sector = min(road)
+        here = {index for other, index in road if other < height + 1.0}      # at a seam both have the road
+        away = min(min((index - loaded) % count, (loaded - index) % count) for index in here)
+        starting = now - self.quota_map_since < QUOTA_MAP_START and not self.quota_map_loads
+        wrong = away > (0 if starting else 1)
+        if first:
+            self._quota_log({"probe": "lan_quota_start_map", "loaded": loaded, "start": sector, "slot": slot,
+                             "position": [round(x, 1) for x in point]})
+        seen, self.quota_map_wrong = self.quota_map_wrong, sector if wrong else None
+        if not wrong or not (first or seen == sector) or self.quota_map_loads >= QUOTA_MAP_LOADS:
+            return None
+        self.quota_map_loads += 1
+        self.quota_map_wrong, self.quota_map_at = None, now + QUOTA_MAP_PAUSE
+        self._quota_log({"probe": "lan_quota_map_load", "loaded": loaded, "car": sector,
+                         "seconds": round(now - self.quota_map_since, 1)})
         _write_data(handle, self.ground_track + 8, b"\x00")   # 1 would skip the load (VA 0x43912B)
         return TRACK_MOVE_PLAYER, self.ground_track, (0, sector), None, None
 
@@ -5364,7 +5402,7 @@ class RaceSetupTrace:
         self._quota_closed_cases(handle, world)
         self._quota_sirens(handle, base, world, now)
         self._quota_tyre_tick(handle, base, state, world, now)
-        return (self._quota_start_map(handle, base, state, world)
+        return (self._quota_map_action(handle, state, world, now)
                 or self._quota_end_action(handle, base) or self._quota_finish_action(handle, base, now)
                 or self._quota_escape_action(handle, base)
                 or self._quota_show_action(handle, base) or self._quota_siren_action(handle, base, world)

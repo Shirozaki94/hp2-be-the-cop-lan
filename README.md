@@ -42,7 +42,9 @@ The mod runs on Windows against the identified 32-bit PC 242 build. It uses Pyth
 - `setup-hp2-cop.bat`: clones `main` into an empty folder, copies the game into `Joc\` (read-only from Program Files), checks the exe SHA-256 and runs the tests.
 - `start-be-the-cop.bat`: the one start script, alone or over LAN. With a set-up `HP2 LAN Sync.ini` (from `setup-lan-host.bat` on the host, same file on the other PC) the LAN sync runs; without it, or alone in the lobby, the game runs without sync.
 - `curata-folder.bat`: moves old session logs into `logs\` and removes the old start scripts and shortcuts.
-- `setup-lan-host.bat`: on the host, writes `HP2 LAN Sync.ini` with this PC's LAN IPv4 and a key (keeps an existing key). Copy that file to the other PC.
+- `setup-lan-host.bat`: on the host, writes `HP2 LAN Sync.ini` with this PC's LAN and Radmin IPv4 and a key (keeps an existing key). Copy that file to the other PC, privately.
+- `permite-firewall.bat`: once on each PC, lets the sync (port 47852) through Windows Firewall from the home network and Radmin VPN. Asks for administrator rights.
+- `testeaza-conexiunea.bat`: on both PCs at the same time, game closed: says whether the two mods reach each other, and if not, why.
 - `fa-arhiva-laptop.bat`: on the host, writes the LAN settings and packs the mod and your own game copy into `arhiva\HP2-Be-the-Cop-laptop.zip` for your second PC. The archive holds your game and LAN key: do not share it.
 - `actualizeaza-mod.bat`: gets the latest version of the mod from GitHub and prints its number; both PCs need the same one. It leaves the game, the LAN settings and the logs alone.
 - `upload-log.bat` on the second PC and `download-log.bat` on the host: bring the second PC's logs into `logs\laptop` on the host, straight over the LAN. Start both, in any order.
