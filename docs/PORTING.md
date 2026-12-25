@@ -2,7 +2,7 @@
 
 What another Hot Pursuit 2 mod needs to rebuild these features. The full story of each one is in
 [Implementation](IMPLEMENTATION.md); this page is the map. To run or change the mod itself, start with the
-[Handover](HANDOVER.md).
+[Handover](HANDOVER.md). To bring only the police to Single Race: [Single Race police](SINGLE-RACE-POLICE.md).
 
 **Build.** All addresses are for the PC 242 executable, SHA-256
 `3a08f1051319dc83341a63e61e7184496d3b92f7843712b195456d86b7f262c8`, image base `0x400000`. The text uses
@@ -149,7 +149,7 @@ Clear the bytes at VA 0x70319A and 0x70319B before a second pursuit of racers, o
 | One roadblock, shared, 60 s | `_quota_roadblock_action`, `_share_roadblock` | tick |
 | A driver's roadblock is always two cars and a strip | `roadblock_call_code` | VA 0x4C24BF |
 | Spikes for AI racers, their paint on every PC | `racer_spikes_code`, `racer_paint_code` | VA 0x4A5075, 0x4C9ED7 |
-| Map around a driver's start | `_quota_start_map` | tick |
+| Map kept around this PC's car | `_quota_map_action` | tick |
 | Police cars on the map | `radar_code` | VA 0x4742EC, 0x4742FC, 0x47430F |
 | AI cops hunt racers | `_quota_hunt_action` | tick |
 | AI cops call support | `_quota_ai_call_action` | tick |

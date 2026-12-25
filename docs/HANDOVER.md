@@ -62,7 +62,7 @@ them. A human racer's damage and arrest are decided on his own PC.
 
 1. Change the code. Values to tune are in the [Porting guide](PORTING.md#values-to-tune).
 2. `py -3 -m unittest discover -s tests` (130 tests, 1 skipped away from Windows).
-3. For a code patch also `python tools/emulate_patches.py <exe>` (needs `unicorn` and `pefile`; 35 checks).
+3. For a code patch also `python tools/emulate_patches.py <exe>` (needs `unicorn` and `pefile`; 44 checks).
    After a change to starts, F6 or the racing line `python tools/check_tracks.py <game folder>` (24 layouts).
 4. If two different versions must not play together, raise `QUOTA_SIGNATURE`.
 5. Play, bring the second PC's log with `upload-log.bat` and `download-log.bat`, and compare both files in
